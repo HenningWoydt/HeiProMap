@@ -143,7 +143,13 @@ namespace HeiProMap {
                 }
             }
 
-            std::vector<std::pair<partition_t, int64_t> > around; // blocks of the neighbors of u (not a) and their counts
+            struct AroundEntry {
+                partition_t block = NO_ID;
+                int64_t count = 0;
+                int64_t cut_a = 0;
+                f64 dist_a = 0.0;
+            };
+            std::vector<AroundEntry> around; // blocks of the neighbors of u (not a) and their counts
             std::vector<partition_t> touched;
             std::vector<vertex_t> next_boundary;
             std::vector<char> is_in_boundary(g.n, 0);
@@ -163,49 +169,59 @@ namespace HeiProMap {
                     }
 
                     around.clear();
-                    bool boundary = false;
+                    int64_t to_a = 0;
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const partition_t c = p_manager.partition[g.edges_v[j]];
-                        if (c == a) { continue; }
-                        boundary = true;
+                        if (c == a) {
+                            ++to_a;
+                            continue;
+                        }
                         bool found = false;
                         for (auto &e: around) {
-                            if (e.first == c) {
-                                ++e.second;
+                            if (e.block == c) {
+                                ++e.count;
                                 found = true;
                                 break;
                             }
                         }
-                        if (!found) { around.emplace_back(c, 1); }
+                        if (!found) {
+                            around.push_back({c, 1, 0, 0.0});
+                        }
                     }
-                    if (!boundary) {
+                    if (around.empty()) {
                         is_in_boundary[u] = 0;
                         continue; // No longer boundary
                     }
 
+                    // Precompute cut(a, c) and dist(a, c) for each foreign neighbor block c
+                    for (auto &e: around) {
+                        e.cut_a = cut.get(key(a, e.block));
+                        e.dist_a = dist(a, e.block);
+                    }
+
                     f64 best_delta = -config.min_gain;
                     partition_t best = NO_ID;
-                    for (const auto &[b, to_b]: around) {
+                    for (const auto &cand: around) {
+                        const partition_t b = cand.block;
+                        const int64_t to_b = cand.count;
                         if (p_manager.bweights[b] + w > p_manager.lmax[b]) { continue; }
                         // neighbor cells and hops of the cut edges
                         f64 delta = 0.0;
                         int64_t pairs = 0;
-                        int64_t to_a = 0;
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            if (p_manager.partition[g.edges_v[j]] == a) { ++to_a; }
-                        }
                         // the pair (a,b)
                         {
-                            const int64_t before = cut.get(key(a, b)), after = before - to_b + to_a;
+                            const int64_t before = cand.cut_a, after = before - to_b + to_a;
                             pairs += (after > 0) - (before > 0);
-                            delta += config.hop_weight * dist(a, b) * static_cast<f64>(to_a - to_b);
+                            delta += config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
                         }
-                        for (const auto &[c, n_c]: around) {
-                            if (c == b) { continue; }
-                            const int64_t before_a = cut.get(key(a, c)), after_a = before_a - n_c;
+                        for (const auto &other: around) {
+                            if (other.block == b) { continue; }
+                            const partition_t c = other.block;
+                            const int64_t n_c = other.count;
+                            const int64_t before_a = other.cut_a, after_a = before_a - n_c;
                             const int64_t before_b = cut.get(key(b, c)), after_b = before_b + n_c;
                             pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                            delta += config.hop_weight * static_cast<f64>(n_c) * (dist(b, c) - dist(a, c));
+                            delta += config.hop_weight * static_cast<f64>(n_c) * (dist(b, c) - other.dist_a);
                         }
                         delta += 2.0 * weights.message * static_cast<f64>(pairs);
 
@@ -231,13 +247,16 @@ namespace HeiProMap {
                     }
 
                     // apply move
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const partition_t c = p_manager.partition[g.edges_v[j]];
-                        if (c != a) { cut.add(key(a, c), -1); }
+                    for (const auto &e: around) {
+                        cut.add(key(a, e.block), -e.count);
                     }
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const partition_t c = p_manager.partition[g.edges_v[j]];
-                        if (c != best) { cut.add(key(best, c), 1); }
+                    if (to_a > 0) {
+                        cut.add(key(best, a), to_a);
+                    }
+                    for (const auto &e: around) {
+                        if (e.block != best) {
+                            cut.add(key(best, e.block), e.count);
+                        }
                     }
                     tracker.move(u, a, best);
                     p_manager.move_serial(u, w, a, best);
