@@ -225,7 +225,16 @@ namespace HeiProMap {
                         }
                         delta += 2.0 * weights.message * static_cast<f64>(pairs);
 
-                        // regions and values, from the tracker
+                        // Lower bound filter: the change in internal load is 2 * (to_b - to_a).
+                        // Value send/receive cost changes are strictly bounded by deg(u) * (w.send_value + w.receive_value).
+                        // If delta + min_possible_load_delta >= best_delta, this candidate CANNOT beat best_delta!
+                        const f64 delta_internal = weights.local_nnz * static_cast<f64>(2 * (to_b - to_a));
+                        const f64 max_value_savings = static_cast<f64>(g.neighborhoods[u + 1] - g.neighborhoods[u]) * (weights.send_value + weights.receive_value);
+                        if (delta + delta_internal - max_value_savings >= best_delta) {
+                            continue;
+                        }
+
+                        // Exact tracker evaluation for promising candidates
                         tracker.clear_dirty();
                         tracker.move(u, a, b);
                         touched = tracker.dirty_blocks();
