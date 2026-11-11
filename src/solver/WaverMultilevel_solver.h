@@ -132,6 +132,10 @@ namespace HeiProMap {
 
         // ---- initial placement ----
         SpectralTracker spectral; // the spectral placement of the coarsest level, a candidate besides the greedy ones
+        std::vector<f64> dp_coords_x;
+        std::vector<f64> dp_coords_y;
+        u64 dp_last_W = 0;
+        u64 dp_last_H = 0;
 
     public:
         WaverMultilevelSolver(graph_t &&g, graph_t &&t_topology, const WaverHeiProMapConfiguration &t_ac) {
@@ -612,6 +616,10 @@ namespace HeiProMap {
             if (replace) {
                 for (vertex_t u = 0; u < g.n; ++u) p_manager.partition[u] = part[u];
                 p_manager.recalculate_weights(g);
+                dp_coords_x = cx;
+                dp_coords_y = cy;
+                dp_last_W = W;
+                dp_last_H = H;
             }
 
             timings.spectral_ms += get_milli_seconds(p, get_time_point());
@@ -826,6 +834,7 @@ namespace HeiProMap {
             TopologyUncoarsener(graphs.back(), p_manager, d_oracle, costs, coarse_to_fine).run_from_assignment(assignment);
 
             if (ac.global_split) { try_global_split(); }
+            if (ac.intermediate_dreamplace) { try_intermediate_dreamplace(); }
             dump_partition("split" + std::to_string(ac.k) + "_n" + std::to_string(graphs.back().n) + "_raw");
             timings.uncontraction_ms += get_milli_seconds(p, get_time_point());
         }
@@ -848,6 +857,107 @@ namespace HeiProMap {
                 p_manager.recalculate_weights(g);
             }
             timings.spectral_ms += get_milli_seconds(p, get_time_point());
+        }
+
+        bool try_intermediate_dreamplace() {
+            auto p = get_time_point();
+            HEIPROMAP_PROFILE_SCOPE("partition", "partition", "intermediate_dreamplace");
+
+            const graph_t &g = graphs.back();
+            const u64 W = d_oracle.current_W();
+            const u64 k = ac.k;
+            const u64 H = (k + W - 1) / W;
+
+            const pid_t pid = getpid();
+            const std::string in_file = "/tmp/dp_int_" + std::to_string(pid) + ".graph";
+            const std::string init_xy_file = "/tmp/dp_int_init_" + std::to_string(pid) + ".xy";
+            const std::string out_file = "/tmp/dp_int_" + std::to_string(pid) + ".xy";
+
+            // Dump intermediate graph
+            {
+                std::ofstream ofs(in_file);
+                if (!ofs.is_open()) return false;
+                ofs << g.n << " " << g.m << "\n";
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        ofs << u << " " << v << " " << g.edge_w(j) << "\n";
+                    }
+                }
+            }
+
+            // Dump prolonged continuous coordinates if available and matching graph size
+            const bool has_warm_start = (dp_coords_x.size() == g.n && dp_last_W > 0 && dp_last_H > 0);
+            if (has_warm_start) {
+                const f64 scale_x = static_cast<f64>(W) / static_cast<f64>(dp_last_W);
+                const f64 scale_y = static_cast<f64>(H) / static_cast<f64>(dp_last_H);
+                std::ofstream ofs(init_xy_file);
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    ofs << (dp_coords_x[u] * scale_x) << " " << (dp_coords_y[u] * scale_y) << "\n";
+                }
+            }
+
+            // Run dreamplace: 50 iterations warm-started relaxation if coords present, else 300 cold
+            const std::string init_arg = has_warm_start ? init_xy_file : "none";
+            const std::string iter_arg = has_warm_start ? "50" : "300";
+            const std::string cmd = "/home/henning/anaconda3/bin/python3 /home/henning/Projects/wse-spmv/tools/dreamplace_coarse_bridge.py "
+                                  + in_file + " " + out_file + " "
+                                  + std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(k)
+                                  + " " + init_arg + " " + iter_arg;
+            int ret = std::system(cmd.c_str());
+            std::remove(in_file.c_str());
+            if (has_warm_start) std::remove(init_xy_file.c_str());
+
+            if (ret != 0) {
+                std::remove(out_file.c_str());
+                return false;
+            }
+
+            std::vector<f64> cx(g.n), cy(g.n);
+            {
+                std::ifstream ifs(out_file);
+                if (!ifs.is_open()) return false;
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    if (!(ifs >> cx[u] >> cy[u])) {
+                        std::remove(out_file.c_str());
+                        return false;
+                    }
+                }
+            }
+            std::remove(out_file.c_str());
+
+            // Recursive coordinate bisection onto intermediate grid
+            std::vector<partition_t> part;
+            SpectralTracker::Vec vcx, vcy;
+            vcx.initialize(g.n);
+            vcy.initialize(g.n);
+            for (vertex_t u = 0; u < g.n; ++u) {
+                vcx[u] = cx[u];
+                vcy[u] = cy[u];
+            }
+            spectral.place_with(g, d_oracle.current_topology(), W, vcx, vcy, part);
+
+            const f64 current_cost = SpectralTracker::message_cost(g, p_manager.partition, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+            const f64 dp_cost = SpectralTracker::message_cost(g, part, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+            const bool replace = dp_cost < current_cost;
+
+            if (ac.verbose || ac.level_stats) {
+                std::cout << "  [intermediate dreamplace k=" << k << (has_warm_start ? " warm" : " cold")
+                          << "] local cost: " << current_cost << ", dreamplace cost: " << dp_cost
+                          << " -> " << (replace ? "ACCEPTED" : "REJECTED") << std::endl;
+            }
+
+            if (replace) {
+                for (vertex_t u = 0; u < g.n; ++u) p_manager.partition[u] = part[u];
+                p_manager.recalculate_weights(g);
+                dp_coords_x = std::move(cx);
+                dp_coords_y = std::move(cy);
+                dp_last_W = W;
+                dp_last_H = H;
+            }
+
+            timings.spectral_ms += get_milli_seconds(p, get_time_point());
+            return replace;
         }
 
         // Places the vertices of a coarse PE on its h x w child cells by a k-way partition of the subgraph they induce
@@ -1450,6 +1560,21 @@ namespace HeiProMap {
                     n_different += (u_id != p_manager[finer.edges_v[i]]);
                 }
                 bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
+            }
+
+            // Prolong continuous coordinates if present
+            if (dp_coords_x.size() == graphs.back().n) {
+                std::vector<f64> fine_cx(finer.n), fine_cy(finer.n);
+                for (vertex_t u = 0; u < finer.n; ++u) {
+                    const vertex_t coarse_u = mappings.back().get(u);
+                    fine_cx[u] = dp_coords_x[coarse_u];
+                    fine_cy[u] = dp_coords_y[coarse_u];
+                }
+                dp_coords_x = std::move(fine_cx);
+                dp_coords_y = std::move(fine_cy);
+            } else {
+                dp_coords_x.clear();
+                dp_coords_y.clear();
             }
 
             graphs.pop_back();

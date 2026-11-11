@@ -263,6 +263,7 @@ namespace HeiProMap {
             {"--spectral-rotations", "", "Multilevel mode: turns of the two smoothest vectors tried in the spectral placement of the coarsest level, evenly over a quarter turn (1: no turn).", "", "", false},
             {"--initial-dreamplace", "", "Multilevel mode: run DREAMPlace electrostatic placement on coarsest level as competing initial placement candidate (0/1).", "0", "", false},
             {"--global-split", "", "Multilevel mode: at every topology split also place the whole current graph spectrally onto the finer grid, and keep it if its message cost is lower than that of the local splits (0/1).", "", "", false},
+            {"--intermediate-dreamplace", "", "Multilevel mode: at intermediate topology splits, run DREAMPlace electrostatic placement as competing placement candidate (0/1).", "0", "", false},
             {"--terminal-propagation", "", "Multilevel mode: when a coarse PE is split, pull the placement of its vertices towards their neighbors in the neighboring cells (0/1).", "", "", false},
             {"--split-refine-passes", "", "Multilevel mode: right after a coarse PE is split into its child cells, its vertices move between them for up to this many passes while that lowers the message cost, before the next PE is split (0: off).", "0", "", false},
             {"--split-kway", "", "Multilevel mode: the local split of a coarse PE cuts its vertices into one block per child cell with KaMinPar (minimum edge cut) and maps the blocks 1-1 onto the child cells by message cost, including the edges to the outside neighbors, instead of the spectral placement (0/1).", "0", "", false},
@@ -336,6 +337,7 @@ namespace HeiProMap {
         u64 spectral_rotations = 1;        // multilevel: turns of the two smoothest vectors tried in the coarsest spectral placement
         bool initial_dreamplace = false;   // multilevel: run DREAMPlace electrostatic placement on coarsest level
         bool global_split = false;         // multilevel: a global spectral placement competes with the local splits
+        bool intermediate_dreamplace = false; // multilevel: DREAMPlace competes at intermediate topology splits
         u64 split_refine_passes = 0;       // multilevel: passes of vertex moves over the child cells right after a coarse PE is split
         std::string split_partitioner = "kaminpar";
         bool split_kway = false;           // multilevel: the local split is a k-way partition and a 1-1 mapping
@@ -823,6 +825,7 @@ namespace HeiProMap {
             if (is_set("--spectral-rotations")) spectral_rotations = std::stoull(get("--spectral-rotations"));
             if (is_set("--initial-dreamplace")) initial_dreamplace = std::stoull(get("--initial-dreamplace")) != 0;
             if (is_set("--global-split")) global_split = std::stoull(get("--global-split")) != 0;
+            if (is_set("--intermediate-dreamplace")) intermediate_dreamplace = std::stoull(get("--intermediate-dreamplace")) != 0;
             if (is_set("--split-refine-passes")) split_refine_passes = std::stoull(get("--split-refine-passes"));
             if (is_set("--split-partitioner")) {
                 split_partitioner = get("--split-partitioner");
