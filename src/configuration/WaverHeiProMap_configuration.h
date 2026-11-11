@@ -538,6 +538,12 @@ namespace HeiProMap {
             waver_chain_refinement_config.max_rounds = 1;
             waver_chain_refinement_config.max_depth = 2;
 
+            waver_smooth_refinement_config.enabled = true;
+            waver_smooth_refinement_config.max_rounds = 1;
+
+            waver_busy_refinement_config.enabled = true;
+            waver_busy_refinement_config.max_rounds = 1;
+
             waver_long_message_refinement_config.enabled = false;
             waver_long_message_refinement_config.padding = 2;
 
