@@ -937,6 +937,33 @@ namespace HeiProMap {
             }
             spectral.place_with(g, d_oracle.current_topology(), W, vcx, vcy, part);
 
+            // Refine candidate partition with message refinement before cost evaluation
+            if (ac.waver_message_refinement_config.enabled) {
+                PartitionManager cand_pm;
+                cand_pm.initialize(p_manager.n, k, g.g_weight);
+                cand_pm.copy_from(p_manager);
+                for (vertex_t u = 0; u < g.n; ++u) cand_pm.partition[u] = part[u];
+                cand_pm.recalculate_weights(g);
+
+                BoundaryVertexManager cand_bv;
+                cand_bv.initialize(g.n, k);
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t u_id = cand_pm[u];
+                    size_t n_diff = 0;
+                    for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                        n_diff += (u_id != cand_pm[g.edges_v[i]]);
+                    }
+                    cand_bv.add_boundary_vertex_from_count(u, u_id, n_diff);
+                }
+
+                graph_t &mut_g = graphs.back();
+                WaverMessageRefinement::refine(mut_g, cand_pm, cand_bv, d_oracle,
+                                               ac.waver_message_refinement_config,
+                                               ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+
+                for (vertex_t u = 0; u < g.n; ++u) part[u] = cand_pm.partition[u];
+            }
+
             const f64 current_cost = SpectralTracker::message_cost(g, p_manager.partition, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
             const f64 dp_cost = SpectralTracker::message_cost(g, part, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
             const bool replace = dp_cost < current_cost;
