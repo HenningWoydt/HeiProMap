@@ -113,7 +113,7 @@ namespace HeiProMap {
         // Number of coarsenings applied so far.
         size_t depth() const { return m_levels.size() - 1; }
 
-        bool can_coarsen() const { return m_levels.back().topology.n > 64; }
+        bool can_coarsen(const size_t min_k = 64) const { return m_levels.back().topology.n > min_k; }
 
         // Push one coarser level onto the stack. Every axis is merged in blocks of its smallest prime factor (see
         // block_size), so a W x H grid becomes ceil(W / bx) x ceil(H / by); each coarse cell has up to bx * by children.

@@ -261,6 +261,7 @@ namespace HeiProMap {
             {"--dump-hierarchy", "", "Multilevel mode: write the cluster of every input vertex on every graph level to <prefix>_<level>.txt (level 1 is the first coarse graph).", "", "", false},
             {"--dump-state", "", "Multilevel mode: write the graph, the partition and the parameters of every level to <prefix>_<call>.graph/.meta and <prefix>_<call>_<tag>.part, just before (pre_group) and after (post_group) the scatter, chain and split refinements.", "", "", false},
             {"--spectral-rotations", "", "Multilevel mode: turns of the two smoothest vectors tried in the spectral placement of the coarsest level, evenly over a quarter turn (1: no turn).", "", "", false},
+            {"--coarsest-grid-min-k", "", "Multilevel mode: stop coarsening the topology grid once cell count is <= this value (default 64, e.g. 100 for 10x10, 400 for 20x20 on 40x40).", "64", "", false},
             {"--initial-dreamplace", "", "Multilevel mode: run DREAMPlace electrostatic placement on coarsest level as competing initial placement candidate (0/1).", "0", "", false},
             {"--global-split", "", "Multilevel mode: at every topology split also place the whole current graph spectrally onto the finer grid, and keep it if its message cost is lower than that of the local splits (0/1).", "", "", false},
             {"--intermediate-dreamplace", "", "Multilevel mode: at intermediate topology splits, run DREAMPlace electrostatic placement as competing placement candidate (0/1).", "0", "", false},
@@ -335,6 +336,7 @@ namespace HeiProMap {
         std::string dump_state;            // multilevel: prefix of the files the state before and after the group refinements is written to
         std::string dump_hierarchy;        // multilevel: prefix of the files the clusters of every level are written to
         u64 spectral_rotations = 1;        // multilevel: turns of the two smoothest vectors tried in the coarsest spectral placement
+        u64 coarsest_grid_min_k = 64;      // multilevel: stop coarsening topology when k <= this value
         bool initial_dreamplace = false;   // multilevel: run DREAMPlace electrostatic placement on coarsest level
         bool global_split = false;         // multilevel: a global spectral placement competes with the local splits
         bool intermediate_dreamplace = false; // multilevel: DREAMPlace competes at intermediate topology splits
@@ -823,6 +825,7 @@ namespace HeiProMap {
             if (is_set("--dump-hierarchy")) dump_hierarchy = get("--dump-hierarchy");
             if (is_set("--dump-state")) dump_state = get("--dump-state");
             if (is_set("--spectral-rotations")) spectral_rotations = std::stoull(get("--spectral-rotations"));
+            if (is_set("--coarsest-grid-min-k")) coarsest_grid_min_k = std::stoull(get("--coarsest-grid-min-k"));
             if (is_set("--initial-dreamplace")) initial_dreamplace = std::stoull(get("--initial-dreamplace")) != 0;
             if (is_set("--global-split")) global_split = std::stoull(get("--global-split")) != 0;
             if (is_set("--intermediate-dreamplace")) intermediate_dreamplace = std::stoull(get("--intermediate-dreamplace")) != 0;
