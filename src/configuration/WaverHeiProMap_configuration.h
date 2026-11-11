@@ -489,6 +489,9 @@ namespace HeiProMap {
             // time, 10 iterations -12.6% for 3.9x), so fast uses 3. The spectral mode keeps 1.
             if (mode == "multilevel" && config_name == "fast") {
                 waver_message_refinement_config.max_iters = 3;
+                split_refine_passes = 2;
+                waver_corner_refinement_config.enabled = true;
+                waver_corner_refinement_config.max_rounds = 3;
                 waver_corner_refinement_config.swap_top = 0.2; // swaps into full PEs only where the single move is cheap: -12% time, same makespan
             }
 
