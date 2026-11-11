@@ -196,6 +196,10 @@ namespace HeiProMap {
                 print_level("greedy partition");
                 spectral_placement();
                 print_level("initial partition (greedy / spectral)");
+                if (ac.initial_dreamplace) {
+                    dreamplace_placement();
+                    print_level("initial partition (+ dreamplace)");
+                }
             }
             finish_initial_partition();
             print_level("coarsest level refined");
@@ -517,6 +521,96 @@ namespace HeiProMap {
             }
             if (replace) {
                 for (vertex_t u = 0; u < g.n; ++u) { p_manager.partition[u] = part[u]; }
+                p_manager.recalculate_weights(g);
+            }
+
+            timings.spectral_ms += get_milli_seconds(p, get_time_point());
+            return replace;
+        }
+
+        bool dreamplace_placement() {
+            auto p = get_time_point();
+            HEIPROMAP_PROFILE_SCOPE("partition", "partition", "dreamplace_placement");
+
+            const graph_t &g = graphs.back();
+            const u64 W = d_oracle.current_W();
+            const u64 k = ac.k;
+            const u64 H = (k + W - 1) / W;
+
+            const pid_t pid = getpid();
+            const std::string in_file = "/tmp/dp_coarse_" + std::to_string(pid) + ".graph";
+            const std::string out_file = "/tmp/dp_coarse_" + std::to_string(pid) + ".xy";
+
+            // Dump coarse graph
+            {
+                std::ofstream ofs(in_file);
+                if (!ofs.is_open()) {
+                    std::cerr << "[dreamplace] Failed to open " << in_file << " for writing\n";
+                    return false;
+                }
+                // Header: n m
+                ofs << g.n << " " << g.m << "\n";
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        ofs << u << " " << v << " " << g.edge_w(j) << "\n";
+                    }
+                }
+            }
+
+            // Run dreamplace_coarse_bridge.py
+            const std::string cmd = "/home/henning/anaconda3/bin/python3 /home/henning/Projects/wse-spmv/tools/dreamplace_coarse_bridge.py "
+                                  + in_file + " " + out_file + " "
+                                  + std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(k);
+            int ret = std::system(cmd.c_str());
+            std::remove(in_file.c_str());
+
+            if (ret != 0) {
+                std::cerr << "[dreamplace] dreamplace_coarse_bridge.py returned " << ret << "\n";
+                std::remove(out_file.c_str());
+                return false;
+            }
+
+            // Read coordinates
+            std::vector<f64> cx(g.n), cy(g.n);
+            {
+                std::ifstream ifs(out_file);
+                if (!ifs.is_open()) {
+                    std::cerr << "[dreamplace] Failed to open " << out_file << "\n";
+                    return false;
+                }
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    if (!(ifs >> cx[u] >> cy[u])) {
+                        std::cerr << "[dreamplace] Incomplete coordinates in " << out_file << "\n";
+                        std::remove(out_file.c_str());
+                        return false;
+                    }
+                }
+            }
+            std::remove(out_file.c_str());
+
+            // Recursive coordinate bisection onto coarsest grid (same cut logic as spectral.place_with)
+            std::vector<partition_t> part;
+            SpectralTracker::Vec vcx, vcy;
+            vcx.initialize(g.n);
+            vcy.initialize(g.n);
+            for (vertex_t u = 0; u < g.n; ++u) {
+                vcx[u] = cx[u];
+                vcy[u] = cy[u];
+            }
+            spectral.place_with(g, d_oracle.current_topology(), W, vcx, vcy, part);
+
+            const f64 current_cost = SpectralTracker::message_cost(g, p_manager.partition, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+            const f64 dp_cost = SpectralTracker::message_cost(g, part, d_oracle, ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+            const bool replace = dp_cost < current_cost;
+
+            if (ac.verbose || ac.level_stats) {
+                std::cout << "  [initial dreamplace] current cost: " << current_cost << ", dreamplace cost: " << dp_cost
+                          << " -> " << (replace ? "ACCEPTED" : "REJECTED") << std::endl;
+            }
+
+            if (replace) {
+                for (vertex_t u = 0; u < g.n; ++u) p_manager.partition[u] = part[u];
                 p_manager.recalculate_weights(g);
             }
 
