@@ -897,9 +897,9 @@ namespace HeiProMap {
                 }
             }
 
-            // Run dreamplace: 50 iterations warm-started relaxation if coords present, else 300 cold
+            // Run dreamplace: 300 iterations
             const std::string init_arg = has_warm_start ? init_xy_file : "none";
-            const std::string iter_arg = has_warm_start ? "50" : "300";
+            const std::string iter_arg = "300";
             const std::string cmd = "/home/henning/anaconda3/bin/python3 /home/henning/Projects/wse-spmv/tools/dreamplace_coarse_bridge.py "
                                   + in_file + " " + out_file + " "
                                   + std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(k)
