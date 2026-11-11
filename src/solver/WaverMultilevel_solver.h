@@ -407,6 +407,94 @@ namespace HeiProMap {
                 }
                 if (!bijection) { for (partition_t b = 0; b < k; ++b) { cell_of[b] = b; } }
             }
+
+            // If --initial-dreamplace is enabled, run DREAMPlace on the quotient graph q
+            if (ac.initial_dreamplace) {
+                const u64 W = d_oracle.current_W();
+                const u64 H = (k + W - 1) / W;
+                const pid_t pid = getpid();
+                const std::string in_file = "/tmp/dp_kway_q_" + std::to_string(pid) + ".graph";
+                const std::string out_file = "/tmp/dp_kway_q_" + std::to_string(pid) + ".xy";
+
+                bool dp_ok = false;
+                std::vector<f64> cx(q.n), cy(q.n);
+                {
+                    std::ofstream ofs(in_file);
+                    if (ofs.is_open()) {
+                        ofs << q.n << " " << q.m << "\n";
+                        for (vertex_t u = 0; u < q.n; ++u) {
+                            for (size_t j = q.neighborhoods[u]; j < q.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = q.edges_v[j];
+                                ofs << u << " " << v << " " << q.edge_w(j) << "\n";
+                            }
+                        }
+                        ofs.close();
+
+                        const std::string cmd = "/home/henning/anaconda3/bin/python3 /home/henning/Projects/wse-spmv/tools/dreamplace_coarse_bridge.py "
+                                              + in_file + " " + out_file + " "
+                                              + std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(k);
+                        int ret = std::system(cmd.c_str());
+                        std::remove(in_file.c_str());
+                        if (ret == 0) {
+                            std::ifstream ifs(out_file);
+                            if (ifs.is_open()) {
+                                bool read_all = true;
+                                for (vertex_t u = 0; u < q.n; ++u) {
+                                    if (!(ifs >> cx[u] >> cy[u])) { read_all = false; break; }
+                                }
+                                if (read_all) dp_ok = true;
+                            }
+                        }
+                        std::remove(out_file.c_str());
+                    }
+                }
+
+                if (dp_ok) {
+                    std::vector<partition_t> dp_cell_of;
+                    SpectralTracker::Vec vcx, vcy;
+                    vcx.initialize(q.n);
+                    vcy.initialize(q.n);
+                    for (vertex_t u = 0; u < q.n; ++u) {
+                        vcx[u] = cx[u];
+                        vcy[u] = cy[u];
+                    }
+                    spectral.place_with(q, d_oracle.current_topology(), W, vcx, vcy, dp_cell_of);
+
+                    std::vector<char> used(k, 0);
+                    bool bijection = true;
+                    for (partition_t b = 0; b < k; ++b) {
+                        if (dp_cell_of[b] >= k || used[dp_cell_of[b]]) { bijection = false; break; }
+                        used[dp_cell_of[b]] = 1;
+                    }
+                    if (bijection) {
+                        const auto eval_cost = [&](const std::vector<partition_t> &map) {
+                            f64 c = 0.0;
+                            for (vertex_t u = 0; u < q.n; ++u) {
+                                for (size_t j = q.neighborhoods[u]; j < q.neighborhoods[u + 1]; ++j) {
+                                    const vertex_t v = q.edges_v[j];
+                                    if (u < v) {
+                                        const f64 h = static_cast<f64>(d_oracle.get(map[u], map[v]));
+                                        const f64 w = static_cast<f64>(q.edge_w(j));
+                                        c += ac.alpha_end() + ac.beta_end() * w + ac.alpha_link * h + ac.beta_link * h * w;
+                                    }
+                                }
+                            }
+                            return c;
+                        };
+                        const f64 spectral_cost = eval_cost(cell_of);
+                        const f64 dp_cost = eval_cost(dp_cell_of);
+                        const bool replace = dp_cost < spectral_cost;
+                        if (ac.verbose || ac.level_stats) {
+                            std::cout << "  [kway dreamplace quotient] spectral cost: " << spectral_cost
+                                      << ", dreamplace cost: " << dp_cost
+                                      << " -> " << (replace ? "ACCEPTED" : "REJECTED") << std::endl;
+                        }
+                        if (replace) {
+                            cell_of = std::move(dp_cell_of);
+                        }
+                    }
+                }
+            }
             // cost of a block with its cell, over its edges (every pair of blocks is counted once, from the lower id)
             const auto pair_cost = [&](const partition_t a, const partition_t b, const f64 w) {
                 const f64 h = static_cast<f64>(d_oracle.get(cell_of[a], cell_of[b]));

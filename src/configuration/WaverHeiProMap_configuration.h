@@ -262,7 +262,7 @@ namespace HeiProMap {
             {"--dump-state", "", "Multilevel mode: write the graph, the partition and the parameters of every level to <prefix>_<call>.graph/.meta and <prefix>_<call>_<tag>.part, just before (pre_group) and after (post_group) the scatter, chain and split refinements.", "", "", false},
             {"--spectral-rotations", "", "Multilevel mode: turns of the two smoothest vectors tried in the spectral placement of the coarsest level, evenly over a quarter turn (1: no turn).", "", "", false},
             {"--coarsest-grid-min-k", "", "Multilevel mode: stop coarsening the topology grid once cell count is <= this value (default 64, e.g. 100 for 10x10, 400 for 20x20 on 40x40).", "64", "", false},
-            {"--initial-dreamplace", "", "Multilevel mode: run DREAMPlace electrostatic placement on coarsest level as competing initial placement candidate (0/1).", "0", "", false},
+            {"--initial-dreamplace", "", "Multilevel mode: run DREAMPlace electrostatic placement on coarsest level / kway quotient as competing initial placement candidate (0/1).", "0", "", false},
             {"--global-split", "", "Multilevel mode: at every topology split also place the whole current graph spectrally onto the finer grid, and keep it if its message cost is lower than that of the local splits (0/1).", "", "", false},
             {"--intermediate-dreamplace", "", "Multilevel mode: at intermediate topology splits, run DREAMPlace electrostatic placement as competing placement candidate (0/1).", "0", "", false},
             {"--terminal-propagation", "", "Multilevel mode: when a coarse PE is split, pull the placement of its vertices towards their neighbors in the neighboring cells (0/1).", "", "", false},
