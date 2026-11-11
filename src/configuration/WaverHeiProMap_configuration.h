@@ -115,7 +115,7 @@ namespace HeiProMap {
             {"# General", "", "", "", "", false},
             {"--imbalance", "-e", "Allowed imbalance of the PE weights (for example 0.03). It applies to the partition of the input graph into PEs (KaMinPar) and to the final level of the individual input vertices; all coarser levels map one vertex to each PE.", "0.03", "", false},
             {"--coarse-slack", "", "Multilevel mode: on a coarse graph a PE may hold one heaviest vertex above its average weight if --imbalance cannot be met with such heavy vertices (0/1).", "0", "", false},
-            {"--kway-start", "", "Multilevel mode: cut the input graph into one block per coarsest PE with KaMinPar (minimum edge cut), map the blocks 1-1 onto the PEs, and coarsen the graph within the blocks, instead of coarsening freely and partitioning the coarsest graph (0/1).", "0", "", false},
+            {"--kway-start", "", "Multilevel mode: cut the input graph into one block per coarsest PE with KaMinPar (minimum edge cut), map the blocks 1-1 onto the PEs, and coarsen the graph within the blocks, instead of coarsening freely and partitioning the coarsest graph (0/1).", "1", "", false},
             {"--kway-partition-file", "", "With --kway-start: read the k-way partition (one block id per line) from this file instead of calling KaMinPar.", "", "", false},
             {"--min-fill", "", "Multilevel mode: the lowest weight a PE may be refined down to, as a fraction of the average PE weight (for example 0.5). A coarse cell stands for several PEs and keeps that fraction of their total. Without a lower limit the refinement drains PEs to cut messages, and the topology can no longer be uncoarsened in time.", "0.5", "", false},
             {"--seed", "", "Seed for diversifying results (random if not given).", "", "", false},
@@ -284,7 +284,7 @@ namespace HeiProMap {
         f64 imbalance = 0.03;
         f64 min_fill = 0.5;
         bool coarse_slack = false;
-        bool kway_start = false;
+        bool kway_start = true;
         std::string kway_partition_file;
         std::string mode = "spectral"; // spectral | multilevel
         std::string prepartitioner = "kaminpar";
