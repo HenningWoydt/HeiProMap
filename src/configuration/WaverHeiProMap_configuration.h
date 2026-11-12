@@ -208,6 +208,7 @@ namespace HeiProMap {
             {"--smooth-refinement", "", "Run the smooth refinement, which moves single boundary vertices to lower the neighbor cells, regions and hops (0/1).", "", "", false},
             {"--smooth-rounds", "", "Maximum sweeps of the smooth refinement on one level.", "", "", false},
             {"--smooth-hop-weight", "", "Smooth refinement: cost of one hop of one cut edge.", "", "", false},
+            {"--smooth-cutoff-fraction", "", "Smooth refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--smooth-verbose", "", "Print the statistics of every sweep of the smooth refinement (0/1).", "", "", false},
             {"--shift-verbose", "", "Print the statistics of every round of the shift refinement (0/1).", "", "", false},
             {"--crowd-refinement", "", "Multilevel mode: run the crowd refinement, which shortens and separates the bounding boxes of the messages (0/1).", "", "", false},
@@ -765,6 +766,7 @@ namespace HeiProMap {
             if (is_set("--smooth-refinement")) waver_smooth_refinement_config.enabled = std::stoull(get("--smooth-refinement")) != 0;
             if (is_set("--smooth-rounds")) waver_smooth_refinement_config.max_rounds = std::stoull(get("--smooth-rounds"));
             if (is_set("--smooth-hop-weight")) waver_smooth_refinement_config.hop_weight = std::stod(get("--smooth-hop-weight"));
+            if (is_set("--smooth-cutoff-fraction")) waver_smooth_refinement_config.gain_cutoff_fraction = std::stod(get("--smooth-cutoff-fraction"));
             if (is_set("--smooth-verbose")) waver_smooth_refinement_config.verbose = std::stoull(get("--smooth-verbose")) != 0;
             if (is_set("--shift-refinement")) waver_shift_refinement_config.enabled = std::stoull(get("--shift-refinement")) != 0;
             if (is_set("--shift-rounds")) waver_shift_refinement_config.max_rounds = std::stoull(get("--shift-rounds"));
