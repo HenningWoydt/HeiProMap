@@ -454,6 +454,7 @@ namespace HeiProMap {
             engine_costs.receive_region = std::stod(get("--engine-recv-region"));
             waver_busy_refinement_config.costs = engine_costs;
             waver_smooth_refinement_config.costs = engine_costs;
+            waver_smooth_refinement_config.threads = threads;
 
             if (!is_set("--config")) {
                 std::cout << "Error: --config (or -c) must be specified." << std::endl;

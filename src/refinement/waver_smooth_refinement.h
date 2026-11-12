@@ -12,6 +12,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_map>
+#include <omp.h>
 
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
@@ -31,6 +33,7 @@ namespace HeiProMap {
         f64 hop_weight = 1.0;     // cost of one hop of one cut edge, next to the engine load weights
         f64 min_gain = 1e-6;      // a move must lower the cost by more than this
         WaverRegionLoad::Weights costs; // the engine cost model of the load terms
+        u64 threads = 1;
         bool verbose = false;
     };
 
@@ -96,6 +99,18 @@ namespace HeiProMap {
         static void refine(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
                            const WaverSmoothRefinementConfiguration &config) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "refine");
+            const int n_threads = std::max(1, static_cast<int>(config.threads));
+            if (n_threads <= 1) {
+                refine_sequential(g, p_manager, d_oracle, config);
+                return;
+            }
+            refine_parallel(g, p_manager, d_oracle, config, n_threads);
+        }
+
+    private:
+        template<typename DistanceOracleT>
+        static void refine_sequential(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
+                                      const WaverSmoothRefinementConfiguration &config) {
             const partition_t k = p_manager.get_k();
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
@@ -113,7 +128,6 @@ namespace HeiProMap {
                 return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
             };
 
-            // 1. Initial scan: count cut edges and build active boundary list
             FastCutTable cut;
             size_t estimated_cut_pairs = 0;
             std::vector<vertex_t> boundary_vertices;
@@ -149,7 +163,7 @@ namespace HeiProMap {
                 int64_t cut_a = 0;
                 f64 dist_a = 0.0;
             };
-            std::vector<AroundEntry> around; // blocks of the neighbors of u (not a) and their counts
+            std::vector<AroundEntry> around;
             std::vector<partition_t> touched;
             std::vector<vertex_t> next_boundary;
             std::vector<char> is_in_boundary(g.n, 0);
@@ -190,10 +204,9 @@ namespace HeiProMap {
                     }
                     if (around.empty()) {
                         is_in_boundary[u] = 0;
-                        continue; // No longer boundary
+                        continue;
                     }
 
-                    // Precompute cut(a, c) and dist(a, c) for each foreign neighbor block c
                     for (auto &e: around) {
                         e.cut_a = cut.get(key(a, e.block));
                         e.dist_a = dist(a, e.block);
@@ -205,10 +218,8 @@ namespace HeiProMap {
                         const partition_t b = cand.block;
                         const int64_t to_b = cand.count;
                         if (p_manager.bweights[b] + w > p_manager.lmax[b]) { continue; }
-                        // neighbor cells and hops of the cut edges
                         f64 delta = 0.0;
                         int64_t pairs = 0;
-                        // the pair (a,b)
                         {
                             const int64_t before = cand.cut_a, after = before - to_b + to_a;
                             pairs += (after > 0) - (before > 0);
@@ -225,16 +236,12 @@ namespace HeiProMap {
                         }
                         delta += 2.0 * weights.message * static_cast<f64>(pairs);
 
-                        // Lower bound filter: the change in internal load is 2 * (to_b - to_a).
-                        // Value send/receive cost changes are strictly bounded by deg(u) * (w.send_value + w.receive_value).
-                        // If delta + min_possible_load_delta >= best_delta, this candidate CANNOT beat best_delta!
                         const f64 delta_internal = weights.local_nnz * static_cast<f64>(2 * (to_b - to_a));
                         const f64 max_value_savings = static_cast<f64>(g.neighborhoods[u + 1] - g.neighborhoods[u]) * (weights.send_value + weights.receive_value);
                         if (delta + delta_internal - max_value_savings >= best_delta) {
                             continue;
                         }
 
-                        // Exact tracker evaluation for promising candidates
                         tracker.clear_dirty();
                         tracker.move(u, a, b);
                         touched = tracker.dirty_blocks();
@@ -255,7 +262,6 @@ namespace HeiProMap {
                         continue;
                     }
 
-                    // apply move
                     for (const auto &e: around) {
                         cut.add(key(a, e.block), -e.count);
                     }
@@ -272,7 +278,6 @@ namespace HeiProMap {
                     ++moves;
 
                     next_boundary.push_back(u);
-                    // Add neighbors of u to boundary if they weren't already
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const vertex_t v = g.edges_v[j];
                         if (!is_in_boundary[v]) {
@@ -290,7 +295,269 @@ namespace HeiProMap {
             }
             if (config.verbose) { std::cout << "[smooth] total moves " << total_moves << std::endl; }
         }
+
+        template<typename DistanceOracleT>
+        static void refine_parallel(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
+                                    const WaverSmoothRefinementConfiguration &config, const int n_threads) {
+            const partition_t k = p_manager.get_k();
+            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            const WaverRegionLoad::Weights &weights = config.costs;
+
+            // Per-thread trackers
+            std::vector<WaverRegionLoad> trackers(n_threads);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                trackers[tid].initialize(g, p_manager, k, weights);
+            }
+
+            auto key = [k](const partition_t x, const partition_t y) -> u64 {
+                const u64 lo = std::min(x, y), hi = std::max(x, y);
+                return lo * static_cast<u64>(k) + hi + 1;
+            };
+            auto dist = [&](const partition_t p, const partition_t q) -> f64 {
+                const int64_t dx = static_cast<int64_t>(p) % W - static_cast<int64_t>(q) % W;
+                const int64_t dy = static_cast<int64_t>(p) / W - static_cast<int64_t>(q) / W;
+                return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+            };
+
+            // Parallel initial cut edge scan
+            std::vector<std::unordered_map<u64, int64_t>> t_cut(n_threads);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_cut = t_cut[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t x = p_manager.partition[u];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t y = p_manager.partition[g.edges_v[j]];
+                        if (y > x) my_cut[key(x, y)]++;
+                    }
+                }
+            }
+
+            std::unordered_map<u64, int64_t> merged_cut;
+            for (int t = 0; t < n_threads; ++t) {
+                for (const auto &[k_pair, c] : t_cut[t]) merged_cut[k_pair] += c;
+                t_cut[t].clear();
+            }
+
+            FastCutTable cut;
+            cut.init(merged_cut.size() + 2048);
+            std::vector<std::vector<u32>> adj(k);
+            for (const auto &[k_pair, c] : merged_cut) {
+                cut.add(k_pair, c);
+                u32 a = static_cast<u32>((k_pair - 1) / k);
+                u32 b = static_cast<u32>((k_pair - 1) % k);
+                adj[a].push_back(b);
+                adj[b].push_back(a);
+            }
+            merged_cut.clear();
+
+            for (u32 p = 0; p < k; ++p) {
+                std::sort(adj[p].begin(), adj[p].end());
+                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
+            }
+
+            // Distance-5 coloring on quotient graph
+            std::vector<int> color(k, -1);
+            int num_colors = 0;
+            std::vector<int> mark(k, -1);
+            for (u32 p = 0; p < k; ++p) {
+                std::vector<u32> curr = {p};
+                std::vector<bool> seen(k, false);
+                seen[p] = true;
+                for (int d = 1; d <= 4; ++d) {
+                    std::vector<u32> next_level;
+                    for (u32 u : curr) {
+                        for (u32 v : adj[u]) {
+                            if (!seen[v]) {
+                                seen[v] = true;
+                                next_level.push_back(v);
+                                if (color[v] != -1) mark[color[v]] = p;
+                            }
+                        }
+                    }
+                    curr = std::move(next_level);
+                }
+                int c = 0;
+                while (c < num_colors && mark[c] == static_cast<int>(p)) ++c;
+                color[p] = c;
+                if (c >= num_colors) num_colors = c + 1;
+            }
+
+            std::vector<std::vector<u32>> color_classes(num_colors);
+            for (u32 p = 0; p < k; ++p) color_classes[color[p]].push_back(p);
+
+            // Boundary vertices partitioned by block
+            std::vector<std::vector<vertex_t>> block_boundary(k);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<std::vector<vertex_t>> local_bb(k);
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t x = p_manager.partition[u];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        if (p_manager.partition[g.edges_v[j]] != x) {
+                            local_bb[x].push_back(u);
+                            break;
+                        }
+                    }
+                }
+                #pragma omp critical
+                {
+                    for (u32 p = 0; p < k; ++p) {
+                        block_boundary[p].insert(block_boundary[p].end(), local_bb[p].begin(), local_bb[p].end());
+                    }
+                }
+            }
+
+            struct AroundEntry {
+                partition_t block = NO_ID;
+                int64_t count = 0;
+                int64_t cut_a = 0;
+                f64 dist_a = 0.0;
+            };
+
+            struct ThreadScratch {
+                std::vector<AroundEntry> around;
+                std::vector<partition_t> touched;
+            };
+            std::vector<ThreadScratch> t_sc(n_threads);
+
+            u64 total_moves = 0;
+            for (u64 round = 0; round < config.max_rounds; ++round) {
+                u64 round_moves = 0;
+
+                for (int col_idx = 0; col_idx < num_colors; ++col_idx) {
+                    const auto &curr_pes = color_classes[col_idx];
+
+                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:round_moves)
+                    for (size_t pe_idx = 0; pe_idx < curr_pes.size(); ++pe_idx) {
+                        const u32 a = curr_pes[pe_idx];
+                        const int tid = omp_get_thread_num();
+                        auto &sc = t_sc[tid];
+                        auto &tracker = trackers[tid];
+
+                        u64 local_moves = 0;
+                        auto &bverts = block_boundary[a];
+
+                        for (size_t idx = 0; idx < bverts.size(); ++idx) {
+                            const vertex_t u = bverts[idx];
+                            if (p_manager.partition[u] != a) continue;
+                            const weight_t w = g.v_weight(u);
+                            if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) {
+                                continue;
+                            }
+
+                            sc.around.clear();
+                            int64_t to_a = 0;
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const partition_t c = p_manager.partition[g.edges_v[j]];
+                                if (c == a) {
+                                    ++to_a;
+                                    continue;
+                                }
+                                bool found = false;
+                                for (auto &e: sc.around) {
+                                    if (e.block == c) {
+                                        ++e.count;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    sc.around.push_back({c, 1, 0, 0.0});
+                                }
+                            }
+                            if (sc.around.empty()) continue;
+
+                            for (auto &e: sc.around) {
+                                e.cut_a = cut.get(key(a, e.block));
+                                e.dist_a = dist(a, e.block);
+                            }
+
+                            f64 best_delta = -config.min_gain;
+                            partition_t best = NO_ID;
+                            for (const auto &cand: sc.around) {
+                                const partition_t b = cand.block;
+                                const int64_t to_b = cand.count;
+                                if (p_manager.bweights[b] + w > p_manager.lmax[b]) continue;
+
+                                f64 delta = 0.0;
+                                int64_t pairs = 0;
+                                {
+                                    const int64_t before = cand.cut_a, after = before - to_b + to_a;
+                                    pairs += (after > 0) - (before > 0);
+                                    delta += config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
+                                }
+                                for (const auto &other: sc.around) {
+                                    if (other.block == b) continue;
+                                    const partition_t c = other.block;
+                                    const int64_t n_c = other.count;
+                                    const int64_t before_a = other.cut_a, after_a = before_a - n_c;
+                                    const int64_t before_b = cut.get(key(b, c)), after_b = before_b + n_c;
+                                    pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
+                                    delta += config.hop_weight * static_cast<f64>(n_c) * (dist(b, c) - other.dist_a);
+                                }
+                                delta += 2.0 * weights.message * static_cast<f64>(pairs);
+
+                                const f64 delta_internal = weights.local_nnz * static_cast<f64>(2 * (to_b - to_a));
+                                const f64 max_val = static_cast<f64>(g.neighborhoods[u + 1] - g.neighborhoods[u]) * (weights.send_value + weights.receive_value);
+                                if (delta + delta_internal - max_val >= best_delta) continue;
+
+                                tracker.clear_dirty();
+                                tracker.move(u, a, b);
+                                sc.touched = tracker.dirty_blocks();
+                                f64 after = 0.0;
+                                for (const partition_t x: sc.touched) after += tracker.load(x, 0);
+                                tracker.move(u, b, a);
+                                f64 before = 0.0;
+                                for (const partition_t x: sc.touched) before += tracker.load(x, 0);
+                                delta += after - before;
+
+                                if (delta < best_delta) {
+                                    best_delta = delta;
+                                    best = b;
+                                }
+                            }
+                            if (best == NO_ID) continue;
+
+                            for (const auto &e: sc.around) {
+                                cut.add(key(a, e.block), -e.count);
+                            }
+                            if (to_a > 0) {
+                                cut.add(key(best, a), to_a);
+                            }
+                            for (const auto &e: sc.around) {
+                                if (e.block != best) {
+                                    cut.add(key(best, e.block), e.count);
+                                }
+                            }
+                            tracker.move(u, a, best);
+                            p_manager.move_serial(u, w, a, best);
+                            ++local_moves;
+
+                            block_boundary[best].push_back(u);
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = g.edges_v[j];
+                                const partition_t pv = p_manager.partition[v];
+                                if (pv == a) block_boundary[a].push_back(v);
+                            }
+                        }
+                        round_moves += local_moves;
+                    }
+                }
+                total_moves += round_moves;
+                if (config.verbose) {
+                    std::cout << "[smooth] round " << round << ": moved " << round_moves << " vertices" << std::endl;
+                }
+                if (round_moves == 0) break;
+            }
+            if (config.verbose) { std::cout << "[smooth] total moves " << total_moves << std::endl; }
+        }
     };
 } // namespace HeiProMap
 
-#endif //HEIPROMAP_WAVER_SMOOTH_REFINEMENT_H
+#endif // HEIPROMAP_WAVER_SMOOTH_REFINEMENT_H
