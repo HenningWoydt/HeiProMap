@@ -457,6 +457,7 @@ namespace HeiProMap {
             waver_smooth_refinement_config.threads = threads;
             waver_chain_refinement_config.threads = threads;
             waver_scatter_refinement_config.threads = threads;
+            waver_message_refinement_config.threads = threads;
 
             if (!is_set("--config")) {
                 std::cout << "Error: --config (or -c) must be specified." << std::endl;
