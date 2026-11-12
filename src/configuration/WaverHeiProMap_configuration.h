@@ -502,6 +502,7 @@ namespace HeiProMap {
             waver_corner_refinement_config.message = engine_costs.message;
             waver_corner_refinement_config.cut_edge = engine_costs.send_value + engine_costs.receive_value;
             waver_corner_refinement_config.internal_edge = 2.0 * engine_costs.local_nnz;
+            waver_corner_refinement_config.threads = threads;
 
             // the message ratings of the coarsening use the costs of the communication model
             global_path_algorithm_config.rating_alpha = static_cast<f32>(alpha_end());
