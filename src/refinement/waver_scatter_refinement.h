@@ -39,6 +39,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <omp.h>
 
 #include "../definitions.h"
 #include "../utility/profiler.h"
@@ -55,6 +56,7 @@ namespace HeiProMap {
         u64 max_rounds = 3;       // rounds over all quotient edges; stops earlier once a round commits no move
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a scatter must improve the cost by more than this
+        u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };
 
@@ -116,10 +118,6 @@ namespace HeiProMap {
                 }
             }
 
-        private:
-            // The sender group of a towards b, spread over b and all its neighbors within the room they have. Returns
-            // like try_chain, without any overload: 0 if there is nothing to try, +1 if the move was kept, -1 if it
-            // was made and undone.
             int try_scatter(const partition_t a, const partition_t b, f64 &total) {
                 const weight_t group_weight = weight_for(a, b);
                 if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return 0; }
@@ -142,7 +140,6 @@ namespace HeiProMap {
                 std::vector<f64> affinity;
                 compute_affinity(whole.group, targets, affinity);
 
-                // The vertices with the strongest tie to some block choose first.
                 std::vector<f64> best_affinity(nv, 0.0);
                 for (size_t i = 0; i < nv; ++i) {
                     for (size_t t = 0; t < nt; ++t) { best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]); }
@@ -160,12 +157,12 @@ namespace HeiProMap {
                         if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
                         if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
                     }
-                    if (best == nt) { return 0; } // this vertex has no block with room that it is tied to
+                    if (best == nt) { return 0; }
                     room[best] -= vw;
                     parts[best].push_back(whole.group[i]);
                 }
 
-                                std::vector<Move> chain;
+                std::vector<Move> chain;
                 total = 0.0;
                 for (size_t t = 0; t < nt; ++t) {
                     if (parts[t].empty()) { continue; }
@@ -179,6 +176,8 @@ namespace HeiProMap {
                 }
                 return finish(chain, true, total, cfg.min_gain);
             }
+
+            auto &get_quotient() { return quotient; }
         };
 
     public:
@@ -193,10 +192,107 @@ namespace HeiProMap {
                            const f64 alpha_link,
                            const f64 beta_link) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverScatterRefinement", "refine");
-            ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                           alpha_end, beta_end, alpha_link, beta_link).run();
+            const int n_threads = std::max(1, static_cast<int>(config.threads));
+            if (n_threads <= 1) {
+                ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
+                                               alpha_end, beta_end, alpha_link, beta_link).run();
+                return;
+            }
+
+            const u32 K = p_manager.get_k();
+            std::vector<std::vector<u32>> adj(K);
+            for (vertex_t u = 0; u < g.n; ++u) {
+                const partition_t a = p_manager.partition[u];
+                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                    const partition_t b = p_manager.partition[g.edges_v[j]];
+                    if (a != b) { adj[a].push_back(b); }
+                }
+            }
+            for (u32 p = 0; p < K; ++p) {
+                std::sort(adj[p].begin(), adj[p].end());
+                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
+            }
+
+            const int dist_target = 7;
+            std::vector<int> color(K, -1);
+            int num_colors = 0;
+            std::vector<int> mark(K, -1);
+            for (u32 p = 0; p < K; ++p) {
+                std::vector<u32> curr = {p};
+                std::vector<bool> seen(K, false);
+                seen[p] = true;
+                for (int d = 1; d <= dist_target - 1; ++d) {
+                    std::vector<u32> next_level;
+                    for (u32 u : curr) {
+                        for (u32 v : adj[u]) {
+                            if (!seen[v]) {
+                                seen[v] = true;
+                                next_level.push_back(v);
+                                if (color[v] != -1) { mark[color[v]] = p; }
+                            }
+                        }
+                    }
+                    curr = std::move(next_level);
+                }
+                int c = 0;
+                while (c < num_colors && mark[c] == static_cast<int>(p)) { ++c; }
+                color[p] = c;
+                if (c >= num_colors) { num_colors = c + 1; }
+            }
+
+            std::vector<std::vector<u32>> color_classes(num_colors);
+            for (u32 p = 0; p < K; ++p) { color_classes[color[p]].push_back(p); }
+
+            std::vector<ScatterEngine<DistanceOracleT>*> engines(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
+                                                                alpha_end, beta_end, alpha_link, beta_link);
+            }
+
+            f64 first_gain = 0.0;
+            for (u64 round = 0; round < config.max_rounds; ++round) {
+                u64 attempts = 0, committed = 0, rolled_back = 0;
+                f64 gain = 0.0;
+
+                for (int c = 0; c < num_colors; ++c) {
+                    const auto &curr_pes = color_classes[c];
+                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:attempts, committed, rolled_back, gain)
+                    for (size_t idx = 0; idx < curr_pes.size(); ++idx) {
+                        const u32 a = curr_pes[idx];
+                        const int tid = omp_get_thread_num();
+                        auto *eng = engines[tid];
+
+                        std::vector<partition_t> targets;
+                        for (const auto &he: eng->get_quotient().neighbors(a)) {
+                            targets.push_back(he.target);
+                        }
+                        for (const partition_t b: targets) {
+                            if (eng->get_quotient().weight(a, b) == 0) { continue; }
+                            f64 scatter_gain = 0.0;
+                            const int result = eng->try_scatter(a, b, scatter_gain);
+                            if (result == 0) { continue; }
+                            ++attempts;
+                            if (result > 0) {
+                                ++committed;
+                                gain += scatter_gain;
+                            } else {
+                                ++rolled_back;
+                            }
+                        }
+                    }
+                }
+                if (config.verbose) {
+                    std::cout << "[scatter] round " << round << ": " << attempts << " tried, " << committed
+                              << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
+                }
+                if (committed == 0) { break; }
+                if (round == 0) { first_gain = gain; }
+                if (config.min_round_gain > 0.0 && gain < config.min_round_gain * first_gain) { break; }
+            }
+
+            for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
         }
     };
 } // namespace HeiProMap
 
-#endif //HEIPROMAP_WAVER_SCATTER_REFINEMENT_H
+#endif // HEIPROMAP_WAVER_SCATTER_REFINEMENT_H
