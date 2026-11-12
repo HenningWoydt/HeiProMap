@@ -53,8 +53,9 @@ namespace HeiProMap {
     struct WaverMessageRefinementConfiguration {
         std::string name;
         bool enabled = false;
-                u64 max_iters = 5000;
+        u64 max_iters = 5000;
         u64 threads = 1;
+        f64 gain_cutoff_fraction = 0.0; // 0.0 = scan all, 0.1 = stop when remaining potential < 10%
         bool verbose = false; // print the statistics of every iteration
 
         explicit WaverMessageRefinementConfiguration(std::string n) : name(std::move(n)) {
@@ -660,10 +661,24 @@ namespace HeiProMap {
                                   return a.gain > b.gain;
                               });
 
+                    // Compute total theoretical gain across all candidates
+                    f64 total_theoretical_gain = 0.0;
+                    for (const auto &cand : all_candidates) {
+                        total_theoretical_gain += cand.gain;
+                    }
+                    const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
+                    f64 remaining_theoretical_gain = total_theoretical_gain;
+
                     // Track which blocks had a move committed in this phase
                     std::vector<char> block_modified(k, 0);
 
                     for (auto &cand : all_candidates) {
+                        // Check if remaining theoretical gain has dropped below threshold
+                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
+                            break;
+                        }
+                        remaining_theoretical_gain -= cand.gain;
+
                         const partition_t A = cand.from;
                         const partition_t C = cand.to;
 
