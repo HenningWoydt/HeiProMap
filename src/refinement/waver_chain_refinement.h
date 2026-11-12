@@ -59,6 +59,7 @@ namespace HeiProMap {
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a chain must improve the cost by more than this
         bool partial = false;     // an overloaded block may also give up only part of a sender group
+        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
         u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };
