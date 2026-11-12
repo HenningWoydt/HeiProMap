@@ -346,56 +346,18 @@ namespace HeiProMap {
 
             FastCutTable cut;
             cut.init(merged_cut.size() + 2048);
-            std::vector<std::vector<u32>> adj(k);
             for (const auto &[k_pair, c] : merged_cut) {
                 cut.add(k_pair, c);
-                u32 a = static_cast<u32>((k_pair - 1) / k);
-                u32 b = static_cast<u32>((k_pair - 1) % k);
-                adj[a].push_back(b);
-                adj[b].push_back(a);
             }
             merged_cut.clear();
 
-            for (u32 p = 0; p < k; ++p) {
-                std::sort(adj[p].begin(), adj[p].end());
-                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
-            }
-
-            // Distance-5 coloring on quotient graph
-            std::vector<int> color(k, -1);
-            int num_colors = 0;
-            std::vector<int> mark(k, -1);
-            for (u32 p = 0; p < k; ++p) {
-                std::vector<u32> curr = {p};
-                std::vector<bool> seen(k, false);
-                seen[p] = true;
-                for (int d = 1; d <= 4; ++d) {
-                    std::vector<u32> next_level;
-                    for (u32 u : curr) {
-                        for (u32 v : adj[u]) {
-                            if (!seen[v]) {
-                                seen[v] = true;
-                                next_level.push_back(v);
-                                if (color[v] != -1) mark[color[v]] = p;
-                            }
-                        }
-                    }
-                    curr = std::move(next_level);
-                }
-                int c = 0;
-                while (c < num_colors && mark[c] == static_cast<int>(p)) ++c;
-                color[p] = c;
-                if (c >= num_colors) num_colors = c + 1;
-            }
-
-            std::vector<std::vector<u32>> color_classes(num_colors);
-            for (u32 p = 0; p < k; ++p) color_classes[color[p]].push_back(p);
-
-            // Boundary vertices partitioned by block
+            // Boundary vertices partitioned by block (without critical section)
             std::vector<std::vector<vertex_t>> block_boundary(k);
+            std::vector<std::vector<std::vector<vertex_t>>> t_local_bb(n_threads, std::vector<std::vector<vertex_t>>(k));
             #pragma omp parallel num_threads(n_threads)
             {
-                std::vector<std::vector<vertex_t>> local_bb(k);
+                const int tid = omp_get_thread_num();
+                auto &local_bb = t_local_bb[tid];
                 #pragma omp for schedule(static)
                 for (vertex_t u = 0; u < g.n; ++u) {
                     const partition_t x = p_manager.partition[u];
@@ -406,13 +368,20 @@ namespace HeiProMap {
                         }
                     }
                 }
-                #pragma omp critical
-                {
-                    for (u32 p = 0; p < k; ++p) {
-                        block_boundary[p].insert(block_boundary[p].end(), local_bb[p].begin(), local_bb[p].end());
+
+                #pragma omp for schedule(dynamic, 64)
+                for (u32 p = 0; p < k; ++p) {
+                    size_t total_p = 0;
+                    for (int t = 0; t < n_threads; ++t) total_p += t_local_bb[t][p].size();
+                    block_boundary[p].reserve(total_p);
+                    for (int t = 0; t < n_threads; ++t) {
+                        block_boundary[p].insert(block_boundary[p].end(),
+                                                 t_local_bb[t][p].begin(),
+                                                 t_local_bb[t][p].end());
                     }
                 }
             }
+            t_local_bb.clear();
 
             struct CandidateMove {
                 vertex_t u;
@@ -436,6 +405,13 @@ namespace HeiProMap {
             };
             std::vector<ThreadScratch> t_sc(n_threads);
 
+            using clock = std::chrono::steady_clock;
+            const auto since = [](const clock::time_point t) {
+                return std::chrono::duration<f64, std::milli>(clock::now() - t).count();
+            };
+
+            f64 total_p1_ms = 0.0, total_sort_ms = 0.0, total_p2_ms = 0.0, total_sync_ms = 0.0;
+
             u64 total_moves = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 u64 round_moves = 0;
@@ -445,6 +421,7 @@ namespace HeiProMap {
                 }
 
                 // Phase 1: Parallel speculative exploration across all k blocks
+                const auto t_p1_start = clock::now();
                 #pragma omp parallel for schedule(dynamic, 16) num_threads(n_threads)
                 for (u32 a = 0; a < k; ++a) {
                     const int tid = omp_get_thread_num();
@@ -536,8 +513,10 @@ namespace HeiProMap {
                         }
                     }
                 }
+                total_p1_ms += since(t_p1_start);
 
                 // Phase 2: Serial merge, sort by gain descending (most negative delta first), and commit
+                const auto t_sort_start = clock::now();
                 std::vector<CandidateMove> all_candidates;
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
@@ -554,7 +533,9 @@ namespace HeiProMap {
                               [](const CandidateMove &x, const CandidateMove &y) {
                                   return x.delta < y.delta; // smaller delta = larger gain
                               });
+                    total_sort_ms += since(t_sort_start);
 
+                    const auto t_p2_start = clock::now();
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) {
                         total_theoretical_gain += -cand.delta;
@@ -627,12 +608,17 @@ namespace HeiProMap {
                             if (pv == a) block_boundary[a].push_back(v);
                         }
                     }
+                    total_p2_ms += since(t_p2_start);
 
                     // Synchronize trackers across all threads after serial commits
+                    const auto t_sync_start = clock::now();
                     #pragma omp parallel for schedule(static) num_threads(n_threads)
                     for (int t = 1; t < n_threads; ++t) {
                         trackers[t] = trackers[0];
                     }
+                    total_sync_ms += since(t_sync_start);
+                } else {
+                    total_sort_ms += since(t_sort_start);
                 }
                 total_moves += round_moves;
                 if (config.verbose) {
