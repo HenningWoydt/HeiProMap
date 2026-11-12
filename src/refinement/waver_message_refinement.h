@@ -55,7 +55,7 @@ namespace HeiProMap {
         bool enabled = false;
         u64 max_iters = 5000;
         u64 threads = 1;
-        f64 gain_cutoff_fraction = 0.0; // 0.0 = scan all, 0.1 = stop when remaining potential < 10%
+        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff: stops serial commit when remaining theoretical gain < 30%
         bool verbose = false; // print the statistics of every iteration
 
         explicit WaverMessageRefinementConfiguration(std::string n) : name(std::move(n)) {
@@ -640,6 +640,7 @@ namespace HeiProMap {
                 }
 
                 // Phase 2: Serial recheck and execution
+                const auto t_p2_start = clock::now();
                 // Merge all candidate moves from thread-local lists
                 std::vector<CandidateGroupMove> all_candidates;
                 size_t total_cand_count = 0;
@@ -731,13 +732,14 @@ namespace HeiProMap {
                         }
                     }
                 }
+                const f64 t_p2 = since(t_p2_start);
+                const f64 t_total = since(iter_start);
+                const f64 t_p1 = t_total - t_p2;
                 if (n_moves > 0) { any_move = true; }
                 if (config.verbose) {
-                    std::cout << "[message] iter " << iter << ": " << since(iter_start) << " ms, pairs " << n_pairs
-                              << " (no room for any group " << n_no_move << ", group scans " << n_scans
-                              << ", empty " << n_empty << ", no candidate " << n_no_room
-                              << ", evaluated " << n_evaluated << ", " << n_cands
-                              << " candidates), moves " << n_moves << std::endl;
+                    std::cout << "[message] iter " << iter << ": total " << t_total << " ms (phase1 " << t_p1
+                              << " ms, phase2 " << t_p2 << " ms), candidates " << all_candidates.size()
+                              << ", committed moves " << n_moves << std::endl;
                 }
             }
         }
