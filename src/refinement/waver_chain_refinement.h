@@ -40,6 +40,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <omp.h>
 
 #include "../definitions.h"
 #include "../utility/profiler.h"
@@ -58,22 +59,11 @@ namespace HeiProMap {
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a chain must improve the cost by more than this
         bool partial = false;     // an overloaded block may also give up only part of a sender group
+        u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };
 
     // Chain refinement: combines messages by moving a sender group into a block that has no room for it.
-    //
-    // The message refinement moves the sender group S_AB (the vertices of A with an edge to B) to B or to a neighbor C
-    // of B when that saves messages, but only into a block with room left, and with the blocks as full as they are
-    // there is hardly ever one. Here the move is made anyway, and C may exceed its upper weight limit for a moment. C
-    // then has to give up weight: one of its own sender groups S_CE moves to E or to a neighbor of E, which can merge
-    // messages again and may overload that block in turn. The chain goes on until a block has room for what it
-    // receives. It is kept if every block is within its limits again and the cost went down in total (the single
-    // moves may cost something), otherwise all its moves are undone.
-    //
-    // A group that is too heavy for any block with room cannot be passed on, and the chain ends. With `partial`, an
-    // overloaded block then gives up just enough weight instead: the vertices of the group that are tied most closely
-    // to the receiving block, rather than to the block they leave.
     class WaverChainRefinement {
         using Base = WaverGroupMoves;
         using graph_t = Base::graph_t;
@@ -132,12 +122,6 @@ namespace HeiProMap {
                 }
             }
 
-        private:
-            // False if a chain that starts by moving a group of the given weight from a to c cannot end within the
-            // limits, which is found without making any move. If c has room for the group the chain is done at once.
-            // Otherwise c has to give up weight `over`: with one move left that is only possible into a block with at
-            // least that much room (a itself has room for the group it just lost), found among the blocks that a group
-            // of c can go to. With more moves left it is not decided here.
             bool can_resolve(const partition_t a, const partition_t c, const weight_t group_weight) {
                 const weight_t over = pm.bweights[c] + group_weight - pm.get_lmax(c);
                 if (over <= 0) { return true; }
@@ -157,8 +141,6 @@ namespace HeiProMap {
                 return false;
             }
 
-            // One chain that starts with the sender group of a towards b. Returns 0 if there is no move to start
-            // with, +1 if a chain was kept (its gain is in total), -1 if one was tried and undone.
             int try_chain(const partition_t a, const partition_t b, f64 &total) {
                 const weight_t group_weight = weight_for(a, b);
                 if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return 0; }
@@ -197,6 +179,8 @@ namespace HeiProMap {
 
                 return finish(chain, resolved, total, cfg.min_gain);
             }
+
+            auto &get_quotient() { return quotient; }
         };
 
     public:
@@ -211,10 +195,108 @@ namespace HeiProMap {
                            const f64 alpha_link,
                            const f64 beta_link) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "refine");
-            ChainEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                         alpha_end, beta_end, alpha_link, beta_link).run();
+            const int n_threads = std::max(1, static_cast<int>(config.threads));
+            if (n_threads <= 1) {
+                ChainEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
+                                             alpha_end, beta_end, alpha_link, beta_link).run();
+                return;
+            }
+
+            const u32 K = p_manager.get_k();
+            // Build quotient adjacency for Distance-7 coloring
+            std::vector<std::vector<u32>> adj(K);
+            for (vertex_t u = 0; u < g.n; ++u) {
+                const partition_t a = p_manager.partition[u];
+                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                    const partition_t b = p_manager.partition[g.edges_v[j]];
+                    if (a != b) { adj[a].push_back(b); }
+                }
+            }
+            for (u32 p = 0; p < K; ++p) {
+                std::sort(adj[p].begin(), adj[p].end());
+                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
+            }
+
+            const int dist_target = 7;
+            std::vector<int> color(K, -1);
+            int num_colors = 0;
+            std::vector<int> mark(K, -1);
+            for (u32 p = 0; p < K; ++p) {
+                std::vector<u32> curr = {p};
+                std::vector<bool> seen(K, false);
+                seen[p] = true;
+                for (int d = 1; d <= dist_target - 1; ++d) {
+                    std::vector<u32> next_level;
+                    for (u32 u : curr) {
+                        for (u32 v : adj[u]) {
+                            if (!seen[v]) {
+                                seen[v] = true;
+                                next_level.push_back(v);
+                                if (color[v] != -1) { mark[color[v]] = p; }
+                            }
+                        }
+                    }
+                    curr = std::move(next_level);
+                }
+                int c = 0;
+                while (c < num_colors && mark[c] == static_cast<int>(p)) { ++c; }
+                color[p] = c;
+                if (c >= num_colors) { num_colors = c + 1; }
+            }
+
+            std::vector<std::vector<u32>> color_classes(num_colors);
+            for (u32 p = 0; p < K; ++p) { color_classes[color[p]].push_back(p); }
+
+            std::vector<ChainEngine<DistanceOracleT>*> engines(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                engines[t] = new ChainEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
+                                                              alpha_end, beta_end, alpha_link, beta_link);
+            }
+
+            f64 first_gain = 0.0;
+            for (u64 round = 0; round < config.max_rounds; ++round) {
+                u64 attempts = 0, committed = 0, rolled_back = 0;
+                f64 gain = 0.0;
+
+                for (int c = 0; c < num_colors; ++c) {
+                    const auto &curr_pes = color_classes[c];
+                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:attempts, committed, rolled_back, gain)
+                    for (size_t idx = 0; idx < curr_pes.size(); ++idx) {
+                        const u32 a = curr_pes[idx];
+                        const int tid = omp_get_thread_num();
+                        auto *eng = engines[tid];
+
+                        std::vector<partition_t> targets;
+                        for (const auto &he: eng->get_quotient().neighbors(a)) {
+                            targets.push_back(he.target);
+                        }
+                        for (const partition_t b: targets) {
+                            if (eng->get_quotient().weight(a, b) == 0) { continue; }
+                            f64 chain_gain = 0.0;
+                            const int result = eng->try_chain(a, b, chain_gain);
+                            if (result == 0) { continue; }
+                            ++attempts;
+                            if (result > 0) {
+                                ++committed;
+                                gain += chain_gain;
+                            } else {
+                                ++rolled_back;
+                            }
+                        }
+                    }
+                }
+                if (config.verbose) {
+                    std::cout << "[chain] round " << round << ": " << attempts << " chains tried, " << committed
+                              << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
+                }
+                if (committed == 0) { break; }
+                if (round == 0) { first_gain = gain; }
+                if (config.min_round_gain > 0.0 && gain < config.min_round_gain * first_gain) { break; }
+            }
+
+            for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
         }
     };
 } // namespace HeiProMap
 
-#endif //HEIPROMAP_WAVER_CHAIN_REFINEMENT_H
+#endif // HEIPROMAP_WAVER_CHAIN_REFINEMENT_H
