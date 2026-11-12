@@ -161,6 +161,7 @@ namespace HeiProMap {
             {"--corner-swap-top", "", "Corner refinement: a swap into a full PE is only tried for this share of the (vertex, PE) pairs whose single move raises the objective least (1: all).", "", "", false},
             {"--corner-pair", "", "Corner refinement: the objective is the sum over message pairs of (load_a + load_b)^power instead of sum(load^power), since a message needs both engines (0/1).", "", "", false},
             {"--corner-swaps", "", "Corner refinement: neighbors in a full PE a vertex may be swapped with.", "", "", false},
+            {"--corner-cutoff-fraction", "", "Corner refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--corner-round-gain", "", "Corner refinement: stop when a round lowers the objective by less than this share (0: run all rounds).", "", "", false},
             {"--corner-verbose", "", "Print the statistics of every round of the corner refinement (0/1).", "", "", false},
 
@@ -190,12 +191,14 @@ namespace HeiProMap {
             {"--long-message-padding", "", "Rectangle padding of the long-message swap refinement (0 = off).", "", "", false},
             {"--scatter-refinement", "", "Run the scatter refinement, which spreads a sender group over the receiver and its neighbors, within their room, so that no block is overloaded (0/1). On in the presets, but off in the spectral mode unless set.", "", "", false},
             {"--scatter-rounds", "", "Maximum rounds of the scatter refinement on one level.", "", "", false},
+            {"--scatter-cutoff-fraction", "", "Scatter refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--scatter-verbose", "", "Print the statistics of every round of the scatter refinement (0/1).", "", "", false},
             {"--chain-refinement", "", "Run the chain refinement, which moves a sender group into a block without room for it and passes the overload on along a chain of moves (0/1). On in the presets, but off in the spectral mode unless set.", "", "", false},
             {"--chain-depth", "", "Maximum number of moves in one chain of the chain refinement.", "", "", false},
             {"--chain-rounds", "", "Maximum rounds of the chain refinement on one level.", "", "", false},
             {"--chain-round-gain", "", "Chain refinement: stop when a round gains less than this share of the gain of the first round (0: off).", "", "", false},
             {"--chain-partial", "", "Chain refinement: an overloaded block may also give up only part of a sender group, the vertices tied most closely to the receiving block (0/1).", "", "", false},
+            {"--chain-cutoff-fraction", "", "Chain refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--chain-verbose", "", "Print the statistics of every round of the chain refinement (0/1).", "", "", false},
             {"--group-split-parts", "", "Run the split refinement, which splits a sender group among up to this many blocks, each vertex going to the block it has the most edge weight to (below 2: off). Off in the presets.", "", "", false},
             {"--group-split-depth", "", "Maximum number of moves that pass the load of overloaded blocks on in the split refinement.", "", "", false},
@@ -748,12 +751,14 @@ namespace HeiProMap {
             if (is_set("--swap-extended-neighborhood")) waver_swap_refinement_config.extended = std::stoull(get("--swap-extended-neighborhood")) != 0;
             if (is_set("--scatter-refinement")) waver_scatter_refinement_config.enabled = std::stoull(get("--scatter-refinement")) != 0;
             if (is_set("--scatter-rounds")) waver_scatter_refinement_config.max_rounds = std::stoull(get("--scatter-rounds"));
+            if (is_set("--scatter-cutoff-fraction")) waver_scatter_refinement_config.gain_cutoff_fraction = std::stod(get("--scatter-cutoff-fraction"));
             if (is_set("--scatter-verbose")) waver_scatter_refinement_config.verbose = std::stoull(get("--scatter-verbose")) != 0;
             if (is_set("--chain-refinement")) waver_chain_refinement_config.enabled = std::stoull(get("--chain-refinement")) != 0;
             if (is_set("--chain-depth")) waver_chain_refinement_config.max_depth = std::stoull(get("--chain-depth"));
             if (is_set("--chain-rounds")) waver_chain_refinement_config.max_rounds = std::stoull(get("--chain-rounds"));
             if (is_set("--chain-round-gain")) waver_chain_refinement_config.min_round_gain = std::stod(get("--chain-round-gain"));
             if (is_set("--chain-partial")) waver_chain_refinement_config.partial = std::stoull(get("--chain-partial")) != 0;
+            if (is_set("--chain-cutoff-fraction")) waver_chain_refinement_config.gain_cutoff_fraction = std::stod(get("--chain-cutoff-fraction"));
             if (is_set("--chain-verbose")) waver_chain_refinement_config.verbose = std::stoull(get("--chain-verbose")) != 0;
             if (is_set("--group-split-parts")) {
                 waver_split_refinement_config.parts = std::stoull(get("--group-split-parts"));
@@ -800,6 +805,7 @@ namespace HeiProMap {
             if (is_set("--corner-swap-top")) waver_corner_refinement_config.swap_top = std::stod(get("--corner-swap-top"));
             if (is_set("--corner-pair")) waver_corner_refinement_config.pair_objective = std::stoull(get("--corner-pair")) != 0;
             if (is_set("--corner-swaps")) waver_corner_refinement_config.swap_tries = std::stoull(get("--corner-swaps"));
+            if (is_set("--corner-cutoff-fraction")) waver_corner_refinement_config.gain_cutoff_fraction = std::stod(get("--corner-cutoff-fraction"));
             if (is_set("--corner-round-gain")) waver_corner_refinement_config.round_gain = std::stod(get("--corner-round-gain"));
             if (is_set("--corner-verbose")) waver_corner_refinement_config.verbose = std::stoull(get("--corner-verbose")) != 0;
             if (is_set("--busy-chain")) waver_busy_refinement_config.chain = std::stoull(get("--busy-chain")) != 0;

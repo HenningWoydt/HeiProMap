@@ -40,6 +40,7 @@ namespace HeiProMap {
         u64 swap_tries = 4;     // neighbors in the target block a vertex may be swapped with if the block is full
         f64 swap_top = 1.0;     // a swap into a full block is only tried for the share of (vertex, block) pairs whose single
                                 // move raises the objective least (1: all); the cutoff is sampled at the start of a round
+        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
         u64 threads = 1;
         bool verbose = false;
     };
@@ -195,35 +196,15 @@ namespace HeiProMap {
                 current_objective += omega_fn(p) * powl_fn(load[p]);
             }
 
-            // Distance-5 coloring on the quotient graph: isolates radius-2 mutation balls (strictly race-free)
-            std::vector<int> color(K, -1);
-            int num_colors = 0;
-            std::vector<int> mark(K, -1);
-            for (u32 p = 0; p < K; ++p) {
-                std::vector<u32> curr = {p};
-                std::vector<bool> seen(K, false);
-                seen[p] = true;
-                for (int d = 1; d <= 4; ++d) {
-                    std::vector<u32> next_level;
-                    for (u32 u : curr) {
-                        for (u32 v : adj[u]) {
-                            if (!seen[v]) {
-                                seen[v] = true;
-                                next_level.push_back(v);
-                                if (color[v] != -1) mark[color[v]] = p;
-                            }
-                        }
-                    }
-                    curr = std::move(next_level);
-                }
-                int c = 0;
-                while (c < num_colors && mark[c] == static_cast<int>(p)) ++c;
-                color[p] = c;
-                if (c >= num_colors) num_colors = c + 1;
-            }
-
-            std::vector<std::vector<u32>> color_classes(num_colors);
-            for (u32 p = 0; p < K; ++p) color_classes[color[p]].push_back(p);
+            // Phase 1 candidate structures
+            struct CandidateMove {
+                bool is_swap = false;
+                vertex_t u = 0;
+                partition_t from_pe = 0;
+                partition_t to_pe = 0;
+                vertex_t v = 0; // swap vertex if is_swap == true
+                f64 delta = 0.0; // objective delta (< 0 is improvement)
+            };
 
             std::vector<std::vector<vertex_t>> members(K);
 
@@ -234,6 +215,7 @@ namespace HeiProMap {
                 std::vector<f64> dmsg;
                 std::vector<u32> touched;
                 std::vector<partition_t> targets;
+                std::vector<CandidateMove> candidates;
             };
             std::vector<ThreadScratch> t_scratch(n_threads);
             for (int t = 0; t < n_threads; ++t) {
@@ -402,65 +384,99 @@ namespace HeiProMap {
                     for (u32 i = 0; i < limit; ++i) pe_active[order[i]] = true;
                 }
 
+                // Phase 1: Parallel candidate collection across all active PEs (0 coloring barriers)
+                #pragma omp parallel for schedule(dynamic, 16) num_threads(n_threads)
+                for (u32 a = 0; a < K; ++a) {
+                    if (!pe_active[a]) continue;
+                    const int tid = omp_get_thread_num();
+                    ThreadScratch &sc = t_scratch[tid];
+                    const auto &mine = members[a];
+                    for (const vertex_t u: mine) {
+                        if (part[u] != a) continue;
+                        sc.targets.clear();
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const partition_t d = part[g.edges_v[j]];
+                            if (d != a && std::find(sc.targets.begin(), sc.targets.end(), d) == sc.targets.end()) {
+                                sc.targets.push_back(d);
+                            }
+                        }
+                        for (const partition_t c: sc.targets) {
+                            const weight_t uw = g.v_weight(u);
+                            if (bw[c] + uw <= lmax && bw[a] - uw > 0) {
+                                const f64 delta = eval_move_fn(u, a, c, sc);
+                                if (delta < -cfg.min_gain * before_round) {
+                                    sc.candidates.push_back(CandidateMove{false, u, a, c, 0, delta});
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Phase 2: Serial merge, sort descending by gain (most negative delta first), and commit
+                std::vector<CandidateMove> all_candidates;
+                size_t total_cands = 0;
+                for (int t = 0; t < n_threads; ++t) total_cands += t_scratch[t].candidates.size();
+                all_candidates.reserve(total_cands);
+                for (int t = 0; t < n_threads; ++t) {
+                    all_candidates.insert(all_candidates.end(),
+                                          t_scratch[t].candidates.begin(),
+                                          t_scratch[t].candidates.end());
+                    t_scratch[t].candidates.clear();
+                }
+
                 u64 round_moves = 0;
                 f64 round_delta = 0.0;
 
-                for (int col_idx = 0; col_idx < num_colors; ++col_idx) {
-                    const auto &curr_pes = color_classes[col_idx];
-                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:round_moves, round_delta)
-                    for (size_t pe_idx = 0; pe_idx < curr_pes.size(); ++pe_idx) {
-                        const u32 a = curr_pes[pe_idx];
-                        if (!pe_active[a]) continue;
-                        const int tid = omp_get_thread_num();
-                        ThreadScratch &sc = t_scratch[tid];
-                        u64 local_moves = 0;
-                        f64 local_delta = 0.0;
-                        std::vector<vertex_t> mine = members[a];
-                        for (const vertex_t u: mine) {
-                            if (part[u] != a) continue;
-                            sc.targets.clear();
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const partition_t d = part[g.edges_v[j]];
-                                if (d != a && std::find(sc.targets.begin(), sc.targets.end(), d) == sc.targets.end()) {
-                                    sc.targets.push_back(d);
-                                }
+                if (!all_candidates.empty()) {
+                    std::sort(all_candidates.begin(), all_candidates.end(),
+                              [](const CandidateMove &x, const CandidateMove &y) {
+                                  return x.delta < y.delta; // smaller delta = larger gain
+                              });
+
+                    f64 total_theoretical_gain = 0.0;
+                    for (const auto &cand : all_candidates) {
+                        total_theoretical_gain += -cand.delta;
+                    }
+                    const f64 cutoff_gain = cfg.gain_cutoff_fraction * total_theoretical_gain;
+                    f64 remaining_theoretical_gain = total_theoretical_gain;
+
+                    ThreadScratch &sc_commit = t_scratch[0];
+                    for (const auto &cand : all_candidates) {
+                        if (cfg.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
+                            break;
+                        }
+                        remaining_theoretical_gain -= -cand.delta;
+
+                        if (cand.is_swap) {
+                            // Check validity for swap: u in from_pe, v in to_pe
+                            if (part[cand.u] != cand.from_pe || part[cand.v] != cand.to_pe) {
+                                continue;
                             }
-                            for (const partition_t c: sc.targets) {
-                                const weight_t uw = g.v_weight(u);
-                                if (bw[c] + uw <= lmax && bw[a] - uw > 0) {
-                                    const f64 delta = eval_move_fn(u, a, c, sc);
-                                    if (delta < -cfg.min_gain * before_round) {
-                                        local_delta += do_move(u, a, c, sc);
-                                        ++local_moves;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if (swap_cutoff < 1e299) {
-                                    const f64 single_d = eval_move_fn(u, a, c, sc);
-                                    if (single_d / before_round > swap_cutoff) continue;
-                                }
-                                u64 tried = 0;
-                                bool done = false;
-                                const f64 d1 = do_move(u, a, c, sc);
-                                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1] && tried < cfg.swap_tries; ++j) {
-                                    const vertex_t v = g.edges_v[j];
-                                    if (part[v] != c) continue;
-                                    ++tried;
-                                    const f64 d2 = eval_move_fn(v, c, a, sc);
-                                    if (d1 + d2 < -cfg.min_gain * before_round) {
-                                        local_delta += d1 + do_move(v, c, a, sc);
-                                        ++local_moves;
-                                        done = true;
-                                        break;
-                                    }
-                                }
-                                if (done) break;
-                                do_move(u, c, a, sc);
+                            const weight_t uw = g.v_weight(cand.u);
+                            const weight_t vw = g.v_weight(cand.v);
+                            if (bw[cand.from_pe] - uw + vw > lmax || bw[cand.to_pe] - vw + uw > lmax ||
+                                bw[cand.from_pe] - uw + vw <= 0 || bw[cand.to_pe] - vw + uw <= 0) {
+                                continue;
+                            }
+                            // Execute swap
+                            const f64 d1 = do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
+                            const f64 d2 = do_move(cand.v, cand.to_pe, cand.from_pe, sc_commit);
+                            round_delta += d1 + d2;
+                            ++round_moves;
+                        } else {
+                            // Single vertex move
+                            if (part[cand.u] != cand.from_pe) continue;
+                            const weight_t uw = g.v_weight(cand.u);
+                            if (bw[cand.to_pe] + uw > lmax || bw[cand.from_pe] - uw <= 0) continue;
+                            // Check that move is still beneficial
+                            const f64 actual_delta = eval_move_fn(cand.u, cand.from_pe, cand.to_pe, sc_commit);
+                            if (actual_delta < -cfg.min_gain * before_round) {
+                                round_delta += do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
+                                ++round_moves;
                             }
                         }
-                        round_moves += local_moves;
-                        round_delta += local_delta;
                     }
                 }
                 current_objective += round_delta;
