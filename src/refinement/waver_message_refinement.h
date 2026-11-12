@@ -390,7 +390,7 @@ namespace HeiProMap {
                 }
             }
 
-            const int dist_target = 7;
+            const int dist_target = 5;
             std::vector<int> color(k, -1);
             int num_colors = 0;
             std::vector<int> mark(k, -1);

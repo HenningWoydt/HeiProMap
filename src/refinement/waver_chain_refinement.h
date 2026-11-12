@@ -217,7 +217,7 @@ namespace HeiProMap {
                 adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
             }
 
-            const int dist_target = 7;
+            const int dist_target = 5;
             std::vector<int> color(K, -1);
             int num_colors = 0;
             std::vector<int> mark(K, -1);
