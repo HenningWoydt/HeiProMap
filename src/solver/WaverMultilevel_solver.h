@@ -39,6 +39,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <omp.h>
 
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/large_quotient_graph.h"
@@ -1639,46 +1640,51 @@ namespace HeiProMap {
             SpectralSmoothing smoothing = ac.spectral_smoothing;
             smoothing.threads = 1;
             std::vector<partition_t> assignment(g.n, NO_ID);
-            std::vector<vertex_t> local_id(g.n);
 
-            for (partition_t c = 0; c < coarse_k; ++c) {
-                const std::vector<partition_t> &children = coarse_to_fine[c];
-                const size_t nv = first[c + 1] - first[c];
-                if (nv == 0) { continue; }
-                if (children.size() == 1) {
-                    for (size_t i = first[c]; i < first[c + 1]; ++i) { assignment[members[i]] = children[0]; }
-                    continue;
-                }
-
-                // The children form a rectangle of the fine grid.
-                size_t row0 = children[0] / fine_w, row1 = row0, col0 = children[0] % fine_w, col1 = col0;
-                for (const partition_t f: children) {
-                    row0 = std::min(row0, f / fine_w);
-                    row1 = std::max(row1, f / fine_w);
-                    col0 = std::min(col0, f % fine_w);
-                    col1 = std::max(col1, f % fine_w);
-                }
-                const size_t h = row1 - row0 + 1, w = col1 - col0 + 1;
-                const size_t row0_cell = row0, col0_cell = col0;
-
-                // Too few vertices (or an irregular set of children) to place: cut the cell into contiguous chunks.
-                if (h * w != children.size() || nv < 8) {
-                    for (size_t i = 0; i < nv; ++i) {
-                        assignment[members[first[c] + i]] = children[i * children.size() / nv];
+            const int n_threads = std::max(1, static_cast<int>(ac.threads));
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<vertex_t> thread_local_id(g.n);
+                #pragma omp for schedule(dynamic)
+                for (partition_t c = 0; c < coarse_k; ++c) {
+                    const std::vector<partition_t> &children = coarse_to_fine[c];
+                    const size_t nv = first[c + 1] - first[c];
+                    if (nv == 0) { continue; }
+                    if (children.size() == 1) {
+                        for (size_t i = first[c]; i < first[c + 1]; ++i) { assignment[members[i]] = children[0]; }
+                        continue;
                     }
-                    continue;
-                }
 
-                std::vector<partition_t> placed;
-                place_rectangle(&members[first[c]], nv, row0_cell, col0_cell, h, w, fine_w,
-                                [&](const vertex_t v) { return old_partition[v] == c; },
-                                [&](const vertex_t v) { return std::pair<f64, f64>(centre_row[old_partition[v]], centre_col[old_partition[v]]); },
-                                [&](const vertex_t v) { return static_cast<unsigned long long>(old_partition[v]); },
-                                assignment, local_id, ac.seed + c, placed);
-                for (size_t i = 0; i < nv; ++i) { assignment[members[first[c] + i]] = placed[i]; }
-                if (ac.split_refine_passes > 0) {
-                    refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
-                                      fine_w, assignment);
+                    // The children form a rectangle of the fine grid.
+                    size_t row0 = children[0] / fine_w, row1 = row0, col0 = children[0] % fine_w, col1 = col0;
+                    for (const partition_t f: children) {
+                        row0 = std::min(row0, f / fine_w);
+                        row1 = std::max(row1, f / fine_w);
+                        col0 = std::min(col0, f % fine_w);
+                        col1 = std::max(col1, f % fine_w);
+                    }
+                    const size_t h = row1 - row0 + 1, w = col1 - col0 + 1;
+                    const size_t row0_cell = row0, col0_cell = col0;
+
+                    // Too few vertices (or an irregular set of children) to place: cut the cell into contiguous chunks.
+                    if (h * w != children.size() || nv < 8) {
+                        for (size_t i = 0; i < nv; ++i) {
+                            assignment[members[first[c] + i]] = children[i * children.size() / nv];
+                        }
+                        continue;
+                    }
+
+                    std::vector<partition_t> placed;
+                    place_rectangle(&members[first[c]], nv, row0_cell, col0_cell, h, w, fine_w,
+                                    [&](const vertex_t v) { return old_partition[v] == c; },
+                                    [&](const vertex_t v) { return std::pair<f64, f64>(centre_row[old_partition[v]], centre_col[old_partition[v]]); },
+                                    [&](const vertex_t v) { return static_cast<unsigned long long>(old_partition[v]); },
+                                    assignment, thread_local_id, ac.seed + c, placed);
+                    for (size_t i = 0; i < nv; ++i) { assignment[members[first[c] + i]] = placed[i]; }
+                    if (ac.split_refine_passes > 0) {
+                        refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
+                                          fine_w, assignment);
+                    }
                 }
             }
             return assignment;

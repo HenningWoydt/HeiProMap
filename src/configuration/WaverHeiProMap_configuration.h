@@ -119,7 +119,7 @@ namespace HeiProMap {
             {"--kway-partition-file", "", "With --kway-start: read the k-way partition (one block id per line) from this file instead of calling KaMinPar.", "", "", false},
             {"--min-fill", "", "Multilevel mode: the lowest weight a PE may be refined down to, as a fraction of the average PE weight (for example 0.5). A coarse cell stands for several PEs and keeps that fraction of their total. Without a lower limit the refinement drains PEs to cut messages, and the topology can no longer be uncoarsened in time.", "0.5", "", false},
             {"--seed", "", "Seed for diversifying results (random if not given).", "", "", false},
-            {"--threads", "-t", "Number of threads of the coarsening and the prepartitioner (the rest of the pipeline is single-threaded).", "1", "", false},
+            {"--threads", "-t", "Number of threads to use across the mapping pipeline.", "1", "", false},
             {"--verbose", "", "Print diagnostics of the multilevel mode: the effect of the level changes, the global split, the diffusion, the relaxation, the windows, smash and repair and the V-cycle (0/1).", "0", "", false},
 
             {"# Prepartition of the input graph", "", "", "", "", false},
