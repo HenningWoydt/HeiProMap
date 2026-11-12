@@ -56,6 +56,7 @@ namespace HeiProMap {
         u64 max_rounds = 3;       // rounds over all quotient edges; stops earlier once a round commits no move
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a scatter must improve the cost by more than this
+        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
         u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };
@@ -67,6 +68,7 @@ namespace HeiProMap {
         using bv_manager_t = Base::bv_manager_t;
         using Candidate = Base::Candidate;
         using Move = Base::Move;
+        using Ext = Base::Ext;
 
         template<typename DistanceOracleT>
         class ScatterEngine : public Base::Engine<DistanceOracleT> {
@@ -116,6 +118,97 @@ namespace HeiProMap {
                     if (round == 0) { first_gain = gain; }
                     if (cfg.min_round_gain > 0.0 && gain < cfg.min_round_gain * first_gain) { break; }
                 }
+            }
+
+            struct ScatterPart {
+                partition_t to;
+                std::vector<vertex_t> vertices;
+                Ext ext;
+                weight_t weight_to_own;
+                weight_t weight;
+            };
+
+            struct ScatterPlan {
+                partition_t a;
+                partition_t b;
+                weight_t total_weight;
+                f64 gain;
+                std::vector<ScatterPart> parts;
+            };
+
+            // Speculatively evaluate a scatter of S_ab across b and quotient neighbors of b without modifying partition state.
+            bool speculate_scatter(const partition_t a, const partition_t b, ScatterPlan &plan) {
+                const weight_t group_weight = weight_for(a, b);
+                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return false; }
+                std::vector<partition_t> targets;
+                targets_of(a, b, targets);
+                const size_t nt = targets.size();
+                std::vector<weight_t> room(nt);
+                weight_t total_room = 0;
+                for (size_t t = 0; t < nt; ++t) {
+                    room[t] = std::max<weight_t>(0, pm.get_lmax(targets[t]) - pm.bweights[targets[t]]);
+                    total_room += room[t];
+                }
+                if (total_room < group_weight) { return false; }
+                Candidate whole;
+                collect_group(a, b, whole.group);
+                if (whole.group.empty()) { return false; }
+                measure(a, whole);
+                const size_t nv = whole.group.size();
+
+                std::vector<f64> affinity;
+                compute_affinity(whole.group, targets, affinity);
+
+                std::vector<f64> best_affinity(nv, 0.0);
+                for (size_t i = 0; i < nv; ++i) {
+                    for (size_t t = 0; t < nt; ++t) { best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]); }
+                }
+                std::vector<size_t> order(nv);
+                for (size_t i = 0; i < nv; ++i) { order[i] = i; }
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](const size_t x, const size_t y) { return best_affinity[x] > best_affinity[y]; });
+
+                std::vector<std::vector<vertex_t>> parts(nt);
+                for (const size_t i: order) {
+                    const weight_t vw = g.v_weight(whole.group[i]);
+                    size_t best = nt;
+                    for (size_t t = 0; t < nt; ++t) {
+                        if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
+                        if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
+                    }
+                    if (best == nt) { return false; }
+                    room[best] -= vw;
+                    parts[best].push_back(whole.group[i]);
+                }
+
+                // Measure parts and compute net delta
+                plan.a = a;
+                plan.b = b;
+                plan.total_weight = group_weight;
+                plan.gain = 0.0;
+                plan.parts.clear();
+
+                for (size_t t = 0; t < nt; ++t) {
+                    if (parts[t].empty()) { continue; }
+                    Candidate part;
+                    part.group = std::move(parts[t]);
+                    measure(a, part);
+                    const f64 d = delta(a, targets[t], part);
+                    plan.gain += d;
+                    // Apply to thread-local quotient copy for exact sequential delta pricing of parts
+                    quotient.apply_group_move(a, targets[t], part.ext, part.weight_to_own);
+                    plan.parts.push_back(ScatterPart{targets[t], std::move(part.group), std::move(part.ext), part.weight_to_own, part.weight});
+                }
+
+                // Rollback the thread-local quotient changes
+                for (size_t i = plan.parts.size(); i-- > 0;) {
+                    Candidate undo_c;
+                    undo_c.group = plan.parts[i].vertices;
+                    measure(plan.parts[i].to, undo_c);
+                    quotient.apply_group_move(plan.parts[i].to, a, undo_c.ext, undo_c.weight_to_own);
+                }
+
+                return (plan.gain > cfg.min_gain);
             }
 
             int try_scatter(const partition_t a, const partition_t b, f64 &total) {
@@ -178,6 +271,20 @@ namespace HeiProMap {
             }
 
             auto &get_quotient() { return quotient; }
+
+            void commit_scatter_part(const partition_t from, const partition_t to, const std::vector<vertex_t> &group) {
+                Candidate c;
+                c.group = group;
+                measure(from, c);
+                apply(c, from, to);
+            }
+
+            f64 eval_scatter_part(const partition_t from, const partition_t to, const std::vector<vertex_t> &group) {
+                Candidate c;
+                c.group = group;
+                measure(from, c);
+                return delta(from, to, c);
+            }
         };
 
     public:
@@ -200,94 +307,147 @@ namespace HeiProMap {
             }
 
             const u32 K = p_manager.get_k();
-            std::vector<std::vector<u32>> adj(K);
-            for (vertex_t u = 0; u < g.n; ++u) {
-                const partition_t a = p_manager.partition[u];
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const partition_t b = p_manager.partition[g.edges_v[j]];
-                    if (a != b) { adj[a].push_back(b); }
-                }
-            }
-            for (u32 p = 0; p < K; ++p) {
-                std::sort(adj[p].begin(), adj[p].end());
-                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
-            }
-
-            const int dist_target = 5;
-            std::vector<int> color(K, -1);
-            int num_colors = 0;
-            std::vector<int> mark(K, -1);
-            for (u32 p = 0; p < K; ++p) {
-                std::vector<u32> curr = {p};
-                std::vector<bool> seen(K, false);
-                seen[p] = true;
-                for (int d = 1; d <= dist_target - 1; ++d) {
-                    std::vector<u32> next_level;
-                    for (u32 u : curr) {
-                        for (u32 v : adj[u]) {
-                            if (!seen[v]) {
-                                seen[v] = true;
-                                next_level.push_back(v);
-                                if (color[v] != -1) { mark[color[v]] = p; }
-                            }
-                        }
-                    }
-                    curr = std::move(next_level);
-                }
-                int c = 0;
-                while (c < num_colors && mark[c] == static_cast<int>(p)) { ++c; }
-                color[p] = c;
-                if (c >= num_colors) { num_colors = c + 1; }
-            }
-
-            std::vector<std::vector<u32>> color_classes(num_colors);
-            for (u32 p = 0; p < K; ++p) { color_classes[color[p]].push_back(p); }
-
             std::vector<ScatterEngine<DistanceOracleT>*> engines(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
                                                                 alpha_end, beta_end, alpha_link, beta_link);
             }
 
+            // Pre-build quotient rows so parallel access is read-only
+            for (u32 p = 0; p < K; ++p) {
+                engines[0]->get_quotient().neighbors(p);
+            }
+
+            // Phase 1 candidate structures
+            using ScatterPart = typename ScatterEngine<DistanceOracleT>::ScatterPart;
+            using ScatterPlan = typename ScatterEngine<DistanceOracleT>::ScatterPlan;
+
+            std::vector<std::vector<ScatterPlan>> thread_plans(n_threads);
+
             f64 first_gain = 0.0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
-                u64 attempts = 0, committed = 0, rolled_back = 0;
-                f64 gain = 0.0;
+                for (int t = 0; t < n_threads; ++t) { thread_plans[t].clear(); }
 
-                for (int c = 0; c < num_colors; ++c) {
-                    const auto &curr_pes = color_classes[c];
-                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:attempts, committed, rolled_back, gain)
-                    for (size_t idx = 0; idx < curr_pes.size(); ++idx) {
-                        const u32 a = curr_pes[idx];
-                        const int tid = omp_get_thread_num();
-                        auto *eng = engines[tid];
+                // Phase 1: Parallel speculative exploration (0 coloring barriers)
+                #pragma omp parallel for schedule(dynamic, 16) num_threads(n_threads)
+                for (u32 a = 0; a < K; ++a) {
+                    const int tid = omp_get_thread_num();
+                    auto *eng = engines[tid];
 
-                        std::vector<partition_t> targets;
-                        for (const auto &he: eng->get_quotient().neighbors(a)) {
-                            targets.push_back(he.target);
+                    std::vector<partition_t> targets;
+                    for (const auto &he: engines[0]->get_quotient().neighbors(a)) {
+                        targets.push_back(he.target);
+                    }
+
+                    for (const partition_t b: targets) {
+                        if (engines[0]->get_quotient().weight(a, b) == 0) { continue; }
+                        ScatterPlan plan;
+                        if (eng->speculate_scatter(a, b, plan)) {
+                            thread_plans[tid].push_back(std::move(plan));
                         }
-                        for (const partition_t b: targets) {
-                            if (eng->get_quotient().weight(a, b) == 0) { continue; }
-                            f64 scatter_gain = 0.0;
-                            const int result = eng->try_scatter(a, b, scatter_gain);
-                            if (result == 0) { continue; }
-                            ++attempts;
-                            if (result > 0) {
-                                ++committed;
-                                gain += scatter_gain;
-                            } else {
-                                ++rolled_back;
+                    }
+                }
+
+                // Phase 2: Serial merge, sort descending by gain, check capacity/ownership, and commit
+                std::vector<ScatterPlan> all_plans;
+                size_t total_cands = 0;
+                for (int t = 0; t < n_threads; ++t) total_cands += thread_plans[t].size();
+                all_plans.reserve(total_cands);
+                for (int t = 0; t < n_threads; ++t) {
+                    all_plans.insert(all_plans.end(),
+                                     std::make_move_iterator(thread_plans[t].begin()),
+                                     std::make_move_iterator(thread_plans[t].end()));
+                    thread_plans[t].clear();
+                }
+
+                u64 committed = 0;
+                f64 round_gain = 0.0;
+
+                if (!all_plans.empty()) {
+                    std::sort(all_plans.begin(), all_plans.end(),
+                              [](const ScatterPlan &x, const ScatterPlan &y) {
+                                  return x.gain > y.gain;
+                              });
+
+                    f64 total_theoretical_gain = 0.0;
+                    for (const auto &plan : all_plans) { total_theoretical_gain += plan.gain; }
+                    const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
+                    f64 remaining_theoretical_gain = total_theoretical_gain;
+
+                    std::vector<char> block_modified(K, 0);
+
+                    for (auto &plan : all_plans) {
+                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
+                            break;
+                        }
+                        remaining_theoretical_gain -= plan.gain;
+
+                        const partition_t a = plan.a;
+                        if (p_manager.bweights[a] - plan.total_weight < p_manager.get_lmin(a)) {
+                            continue;
+                        }
+
+                        // Check room on all target blocks
+                        bool room_ok = true;
+                        for (const auto &part : plan.parts) {
+                            if (p_manager.bweights[part.to] + part.weight > p_manager.get_lmax(part.to)) {
+                                room_ok = false;
+                                break;
+                            }
+                        }
+                        if (!room_ok) { continue; }
+
+                        // Check that all vertices still belong to block a
+                        bool vertices_ok = true;
+                        for (const auto &part : plan.parts) {
+                            for (const vertex_t u : part.vertices) {
+                                if (p_manager.partition[u] != a) {
+                                    vertices_ok = false;
+                                    break;
+                                }
+                            }
+                            if (!vertices_ok) break;
+                        }
+                        if (!vertices_ok) { continue; }
+
+                        // Apply the scatter moves serially via engines[0]
+                        f64 actual_gain = 0.0;
+                        for (auto &part : plan.parts) {
+                            actual_gain += engines[0]->eval_scatter_part(a, part.to, part.vertices);
+                            engines[0]->commit_scatter_part(a, part.to, part.vertices);
+                        }
+
+                        if (actual_gain > config.min_gain) {
+                            round_gain += actual_gain;
+                            ++committed;
+                            block_modified[a] = 1;
+                            for (const auto &part : plan.parts) { block_modified[part.to] = 1; }
+                        } else {
+                            // Rollback if gain degraded
+                            for (size_t i = plan.parts.size(); i-- > 0;) {
+                                engines[0]->commit_scatter_part(plan.parts[i].to, a, plan.parts[i].vertices);
                             }
                         }
                     }
                 }
+
                 if (config.verbose) {
-                    std::cout << "[scatter] round " << round << ": " << attempts << " tried, " << committed
-                              << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
+                    std::cout << "[scatter] round " << round << ": " << all_plans.size() << " candidates, "
+                              << committed << " committed, gain " << round_gain << std::endl;
                 }
+
                 if (committed == 0) { break; }
-                if (round == 0) { first_gain = gain; }
-                if (config.min_round_gain > 0.0 && gain < config.min_round_gain * first_gain) { break; }
+                if (round == 0) { first_gain = round_gain; }
+                if (config.min_round_gain > 0.0 && round_gain < config.min_round_gain * first_gain) { break; }
+
+                // Synchronize engines quotient across threads for next round
+                if (round + 1 < config.max_rounds) {
+                    for (int t = 1; t < n_threads; ++t) {
+                        delete engines[t];
+                        engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
+                                                                        alpha_end, beta_end, alpha_link, beta_link);
+                    }
+                }
             }
 
             for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
