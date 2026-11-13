@@ -217,6 +217,7 @@ namespace HeiProMap {
             {"--crowd-refinement", "", "Multilevel mode: run the crowd refinement, which shortens and separates the bounding boxes of the messages (0/1).", "", "", false},
             {"--crowd-rounds", "", "Maximum rounds of the crowd refinement on one level.", "", "", false},
             {"--crowd-top", "", "Crowd refinement: the share of messages, most crowded first, worked on per round.", "", "", false},
+            {"--crowd-cutoff-fraction", "", "Crowd refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--crowd-verbose", "", "Print the statistics of every round of the crowd refinement (0/1).", "", "", false},
             {"--cycle-refinement", "", "Multilevel mode: run the cycle refinement, which moves sender groups around a cycle of blocks so that every block gives one and receives one (0/1).", "", "", false},
             {"--cycle-length", "", "Maximum number of blocks on a cycle of the cycle refinement.", "", "", false},
@@ -463,6 +464,7 @@ namespace HeiProMap {
             waver_chain_refinement_config.threads = threads;
             waver_scatter_refinement_config.threads = threads;
             waver_message_refinement_config.threads = threads;
+            waver_crowd_refinement_config.threads = threads;
 
             if (!is_set("--config")) {
                 std::cout << "Error: --config (or -c) must be specified." << std::endl;
@@ -780,6 +782,7 @@ namespace HeiProMap {
             if (is_set("--crowd-refinement")) waver_crowd_refinement_config.enabled = std::stoull(get("--crowd-refinement")) != 0;
             if (is_set("--crowd-rounds")) waver_crowd_refinement_config.max_rounds = std::stoull(get("--crowd-rounds"));
             if (is_set("--crowd-top")) waver_crowd_refinement_config.top_fraction = std::stod(get("--crowd-top"));
+            if (is_set("--crowd-cutoff-fraction")) waver_crowd_refinement_config.gain_cutoff_fraction = std::stod(get("--crowd-cutoff-fraction"));
             if (is_set("--crowd-verbose")) waver_crowd_refinement_config.verbose = std::stoull(get("--crowd-verbose")) != 0;
             if (is_set("--cycle-refinement")) waver_cycle_refinement_config.enabled = std::stoull(get("--cycle-refinement")) != 0;
             if (is_set("--cycle-length")) waver_cycle_refinement_config.max_length = std::stoull(get("--cycle-length"));
