@@ -932,7 +932,7 @@ namespace HeiProMap {
 
         void set_strong() {
             config_name = "strong";
-            initial_c = 64;
+            initial_c = 8;
 
             // set GPA matching algorithm
             // coarsening_algorithm_string = "size-constrained-lp";
