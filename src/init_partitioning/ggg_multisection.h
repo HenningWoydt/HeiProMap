@@ -54,6 +54,7 @@ namespace HeiProMap {
     private:
         std::vector<int> loc; // vertex -> index in the current vertex range, -1 = not in it
         std::mt19937_64 rng;
+        u64 tries = 1; // greedy growing attempts per bisection (random start vertex), the smallest cut wins
 
         // Splits verts[0, cnt) into a first part (returned size) of weight in [min1, max1] (as far as possible) and the rest.
         size_t bisect(const CSRGraph &g, vertex_t *verts, const size_t cnt, const weight_t target1, const weight_t max1) {
@@ -67,63 +68,86 @@ namespace HeiProMap {
                 }
             }
 
-            // seed: the vertex farthest from a random one (last vertex of a BFS)
-            size_t seed_idx = (size_t) (rng() % cnt);
-            {
-                std::vector<char> seen(cnt, 0);
-                std::vector<size_t> queue;
-                queue.reserve(cnt);
-                queue.push_back(seed_idx);
-                seen[seed_idx] = 1;
-                for (size_t h = 0; h < queue.size(); ++h) {
-                    const vertex_t u = verts[queue[h]];
-                    for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
-                        const int j = loc[g.edges_v[e]];
-                        if (j >= 0 && !seen[j]) { seen[j] = 1; queue.push_back((size_t) j); }
+            std::vector<char> best_in1;
+            size_t best_n1 = 0;
+            s64 best_cut = 0;
+            bool best_infeasible = true, have_best = false;
+            for (u64 attempt = 0; attempt < std::max<u64>(1, tries); ++attempt) {
+                std::fill(conn.begin(), conn.end(), 0);
+                // seed: the vertex farthest from a random one (last vertex of a BFS)
+                size_t seed_idx = (size_t) (rng() % cnt);
+                {
+                    std::vector<char> seen(cnt, 0);
+                    std::vector<size_t> queue;
+                    queue.reserve(cnt);
+                    queue.push_back(seed_idx);
+                    seen[seed_idx] = 1;
+                    for (size_t h = 0; h < queue.size(); ++h) {
+                        const vertex_t u = verts[queue[h]];
+                        for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
+                            const int j = loc[g.edges_v[e]];
+                            if (j >= 0 && !seen[j]) { seen[j] = 1; queue.push_back((size_t) j); }
+                        }
                     }
+                    seed_idx = queue.back();
                 }
-                seed_idx = queue.back();
-            }
 
-            std::vector<char> in1(cnt, 0);
-            using Entry = std::pair<s64, size_t>; // (gain, index)
-            std::priority_queue<Entry> pq;
-            auto gain = [&](const size_t i) -> s64 { return 2 * conn[i] - wdeg[i]; };
-            pq.push({gain(seed_idx), seed_idx});
-            size_t scan = 0, n1 = 0;
-            weight_t w1 = 0;
-            while (w1 < target1) {
-                if (pq.empty()) {
-                    // another component: start a new region part
-                    while (scan < cnt && in1[scan]) { ++scan; }
-                    if (scan >= cnt) { break; }
-                    pq.push({gain(scan), scan});
-                }
-                const auto [key, i] = pq.top();
-                pq.pop();
-                if (in1[i] || key != gain(i)) { continue; } // stale entry
-                const vertex_t u = verts[i];
-                const weight_t wu = g.v_weight(u);
-                if (w1 + wu > max1) {
-                    // does not fit: leave it (when it was the only candidate, the scan above skips to another vertex)
+                std::vector<char> in1(cnt, 0);
+                using Entry = std::pair<s64, size_t>; // (gain, index)
+                std::priority_queue<Entry> pq;
+                auto gain = [&](const size_t i) -> s64 { return 2 * conn[i] - wdeg[i]; };
+                pq.push({gain(seed_idx), seed_idx});
+                size_t scan = 0, n1 = 0;
+                weight_t w1 = 0;
+                while (w1 < target1) {
                     if (pq.empty()) {
-                        in1[i] = 2; // blocked, never taken
+                        // another component: start a new region part
                         while (scan < cnt && in1[scan]) { ++scan; }
                         if (scan >= cnt) { break; }
                         pq.push({gain(scan), scan});
                     }
-                    continue;
+                    const auto [key, i] = pq.top();
+                    pq.pop();
+                    if (in1[i] || key != gain(i)) { continue; } // stale entry
+                    const vertex_t u = verts[i];
+                    const weight_t wu = g.v_weight(u);
+                    if (w1 + wu > max1) {
+                        // does not fit: leave it (when it was the only candidate, the scan above skips to another vertex)
+                        if (pq.empty()) {
+                            in1[i] = 2; // blocked, never taken
+                            while (scan < cnt && in1[scan]) { ++scan; }
+                            if (scan >= cnt) { break; }
+                            pq.push({gain(scan), scan});
+                        }
+                        continue;
+                    }
+                    in1[i] = 1;
+                    w1 += wu;
+                    ++n1;
+                    for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
+                        const int j = loc[g.edges_v[e]];
+                        if (j < 0 || in1[j]) { continue; }
+                        conn[j] += g.edge_w(e);
+                        pq.push({gain((size_t) j), (size_t) j});
+                    }
                 }
-                in1[i] = 1;
-                w1 += wu;
-                ++n1;
-                for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
-                    const int j = loc[g.edges_v[e]];
-                    if (j < 0 || in1[j]) { continue; }
-                    conn[j] += g.edge_w(e);
-                    pq.push({gain((size_t) j), (size_t) j});
+                // keep the attempt that reaches its target weight with the smallest cut
+                s64 cut = 0;
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (in1[i] != 1) { continue; }
+                    const vertex_t u = verts[i];
+                    for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
+                        const int j = loc[g.edges_v[e]];
+                        if (j >= 0 && in1[j] != 1) { cut += g.edge_w(e); }
+                    }
+                }
+                const bool infeasible = w1 < target1;
+                if (!have_best || (best_infeasible && !infeasible) || (best_infeasible == infeasible && cut < best_cut)) {
+                    have_best = true; best_infeasible = infeasible; best_cut = cut; best_in1 = in1; best_n1 = n1;
                 }
             }
+            std::vector<char> in1 = best_in1;
+            size_t n1 = best_n1;
 
             // stable partition: region first
             std::vector<vertex_t> rest;
@@ -171,10 +195,11 @@ namespace HeiProMap {
 
     public:
         static void partition(const CSRGraph &g, PartitionManager &p_manager, const std::vector<partition_t> &hierarchy,
-                              const f64 imbalance, const u64 seed) {
+                              const f64 imbalance, const u64 seed, const u64 tries = 1) {
             GggMultisectionPartitioner p;
             p.rng.seed(seed * 0x9E3779B97F4A7C15ULL + 12345);
             p.loc.assign(g.n, -1);
+            p.tries = tries;
 
             const size_t l = hierarchy.size();
             std::vector<partition_t> stride(l); // PEs below one part of level j

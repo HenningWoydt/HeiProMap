@@ -211,6 +211,7 @@ namespace HeiProMap {
 
             // optional
             {"--hm-level", "", "Level of hierarchical multisection.", "0", "", false},
+            {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
             {"--initial-c", "", "Initial contracting limit.", "64", "", false},
             {"--dump-multisection", "", "After every multisection item (one kaffpa call) write its graph, partition and stats to this directory.", "", "", false},
             {"--save-coarsest-graph", "", "Write the coarsest graph (METIS format, with weights) to this file before initial partitioning.", "", "", false},
@@ -334,6 +335,7 @@ namespace HeiProMap {
         u64 hm_level = 0;
 
         u64 initial_c = 64;
+        u64 ggg_tries = 1; // greedy-graph-growing init: attempts per bisection
         std::string coarsest_graph_out;
         bool use_parallel_contraction = false;
 
@@ -528,6 +530,9 @@ namespace HeiProMap {
                 exit(EXIT_FAILURE);
             }
 
+            if (is_set("--ggg-tries")) {
+                ggg_tries = std::stoull(get("--ggg-tries"));
+            }
             if (is_set("--initial-c")) {
                 initial_c = std::stoull(get("--initial-c"));
             }
@@ -823,7 +828,7 @@ namespace HeiProMap {
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
-            partitioning_algorithm_string = "greedy-graph-growing";
+            partitioning_algorithm_string = "flow-bisection";
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.ml_n = 500;
