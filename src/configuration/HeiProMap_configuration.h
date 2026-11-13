@@ -212,6 +212,9 @@ namespace HeiProMap {
             // optional
             {"--hm-level", "", "Level of hierarchical multisection.", "0", "", false},
             {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
+            {"--final-refine-rounds", "", "Extra refinement passes of the finest level after the uncoarsening, 0 = off.", "0", "", false},
+            {"--final-refine-gain", "", "Stop the extra passes when the relative QAP gain of a pass is below this.", "0.001", "", false},
+            {"--final-refine-mode", "", "Refiners of the extra passes: 0 all, 1 label propagation only, 2 quotient graph only.", "0", "", false},
             {"--initial-c", "", "Initial contracting limit.", "64", "", false},
             {"--dump-multisection", "", "After every multisection item (one kaffpa call) write its graph, partition and stats to this directory.", "", "", false},
             {"--save-coarsest-graph", "", "Write the coarsest graph (METIS format, with weights) to this file before initial partitioning.", "", "", false},
@@ -335,6 +338,9 @@ namespace HeiProMap {
         u64 hm_level = 0;
 
         u64 initial_c = 64;
+        u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
+        f64 final_refine_gain = 0.001;
+        u64 final_refine_mode = 0; // 0 = all refiners, 1 = label propagation only, 2 = quotient graph only
         u64 ggg_tries = 1; // greedy-graph-growing init: attempts per bisection
         std::string coarsest_graph_out;
         bool use_parallel_contraction = false;
@@ -519,12 +525,6 @@ namespace HeiProMap {
                 } else {
                     set_strong_parallel();
                 }
-            } else if (config_name == "super-strong") {
-                if (threads == 1) {
-                    set_super_strong();
-                } else {
-                    set_super_strong_parallel();
-                }
             } else {
                 std::cout << "Config " << config_name << " not recognized!" << std::endl;
                 exit(EXIT_FAILURE);
@@ -532,6 +532,15 @@ namespace HeiProMap {
 
             if (is_set("--ggg-tries")) {
                 ggg_tries = std::stoull(get("--ggg-tries"));
+            }
+            if (is_set("--final-refine-rounds")) {
+                final_refine_rounds = std::stoull(get("--final-refine-rounds"));
+            }
+            if (is_set("--final-refine-mode")) {
+                final_refine_mode = std::stoull(get("--final-refine-mode"));
+            }
+            if (is_set("--final-refine-gain")) {
+                final_refine_gain = std::stod(get("--final-refine-gain"));
             }
             if (is_set("--initial-c")) {
                 initial_c = std::stoull(get("--initial-c"));
@@ -809,8 +818,8 @@ namespace HeiProMap {
             initial_c = 8; // flow-bisection: tiny coarse graphs are enough (c=8 is 45% faster than 32 for ~1% QAP)
 
             // set GPA matching algorithm
-            // coarsening_algorithm_string = "size-constrained-lp";
-            coarsening_algorithm_string = "global-paths";
+            coarsening_algorithm_string = "size-constrained-lp";
+            // coarsening_algorithm_string = "global-paths";
             // coarsening_algorithm_string = "heavy-edge";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
@@ -873,8 +882,8 @@ namespace HeiProMap {
             initial_c = 8; // flow-bisection: tiny coarse graphs are enough (c=8: 35% less time than 32 for ~1% QAP)
 
             // set GPA matching algorithm
-            // coarsening_algorithm_string = "size-constrained-lp";
-            coarsening_algorithm_string = "global-paths";
+            coarsening_algorithm_string = "size-constrained-lp";
+            // coarsening_algorithm_string = "global-paths";
             // coarsening_algorithm_string = "heavy-edge";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
@@ -940,8 +949,8 @@ namespace HeiProMap {
             initial_c = 8;
 
             // set GPA matching algorithm
-            // coarsening_algorithm_string = "size-constrained-lp";
-            coarsening_algorithm_string = "global-paths";
+            coarsening_algorithm_string = "size-constrained-lp";
+            // coarsening_algorithm_string = "global-paths";
             // coarsening_algorithm_string = "global-paths";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
@@ -998,55 +1007,6 @@ namespace HeiProMap {
             flow_based_refinement_config.growth_strategy = GrowthStrategy::BFS;
         }
 
-        void set_super_strong() {
-            config_name = "super-strong";
-            initial_c = 64;
-
-            // set GPA matching algorithm
-            coarsening_algorithm_string = "global-paths";
-            coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
-
-            // configurate global-paths algorithm
-            global_path_algorithm_config.random_level = 0;
-
-            size_constrained_lp_config.max_rounds = 5;
-            size_constrained_lp_config.min_threshold = 0.10;
-            size_constrained_lp_config.f = 8.0;
-
-            // set multisection
-            partitioning_algorithm_string = "multisection";
-            partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
-            global_multisection_config.mode_string = "heipa-fast";
-            global_multisection_config.mode = GLOBAL_MULTISECTION_HEIPA_FAST;
-            global_multisection_config.kappa = 1;
-            global_multisection_config.refine = true;
-            global_multisection_config.v_cycles = 2;
-            global_multisection_config.v_cycle_depth = 100;
-
-            // enable label propagation
-            label_propagation_config.enabled = true;
-            label_propagation_config.max_iteration = 5;
-            label_propagation_config.force_parallel_alg = false;
-
-            // enable quotient graph refinement
-            quotient_graph_refinement_config.enabled = true;
-            quotient_graph_refinement_config.max_iteration = 2;
-            quotient_graph_refinement_config.alpha = 5.0;
-            quotient_graph_refinement_config.min_n_steps = 3;
-            quotient_graph_refinement_config.use_preemptive_exit = true;
-
-            // enable flow based refinement
-            flow_based_refinement_config.enabled = true;
-            flow_based_refinement_config.use_active_block_scheduling = true;
-            flow_based_refinement_config.max_global_iteration = 5;
-            flow_based_refinement_config.max_local_iteration = 10;
-            flow_based_refinement_config.alpha = 8.0;
-            flow_based_refinement_config.alpha_upper_bound = 16.0;
-            flow_based_refinement_config.alpha_modifier = 2.0;
-            flow_based_refinement_config.use_closed_vertex_set = true;
-            flow_based_refinement_config.closed_vertex_sets_repeats = 500;
-        }
-
         void set_fast_parallel() {
             set_fast();
         }
@@ -1057,10 +1017,6 @@ namespace HeiProMap {
 
         void set_strong_parallel() {
             set_strong();
-        }
-
-        void set_super_strong_parallel() {
-            set_super_strong();
         }
 
         /**

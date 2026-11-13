@@ -65,7 +65,6 @@ namespace HeiProMap {
         if (mode_str == "fast") ac.set_fast();
         else if (mode_str == "eco") ac.set_eco();
         else if (mode_str == "strong") ac.set_strong();
-        else if (mode_str == "super-strong") ac.set_super_strong();
         else ac.set_strong();
 
         ac.mapping_out = ""; // Avoid writing to file unless explicitly requested

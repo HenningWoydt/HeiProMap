@@ -19,7 +19,7 @@ HeiProMap is a high-performance C++ framework for graph partitioning and process
   - Quotient Graph Refinement
   - Flow-Based Refinement
 - **Parallelism**: Leverages OpenMP and Intel TBB for multi-core performance.
-- **Configurable Profiles**: Predefined settings for `fast`, `eco`, `strong`, and `super-strong` optimization levels.
+- **Configurable Profiles**: Predefined settings for `fast`, `eco`, and `strong` optimization levels.
 
 ## Dependencies
 
@@ -66,7 +66,7 @@ HeiProMap provides several executables tailored for different graph-related opti
 - `--graph`, `-g`: Path to the input graph file (METIS format).
 - `--hierarchy`, `-h`: Target architecture hierarchy (e.g., `nodes:sockets:cores`).
 - `--distance`, `-d`: Communication distances between hierarchy levels.
-- `--config`, `-c`: Optimization profile (`fast`, `eco`, `strong`, `super-strong`).
+- `--config`, `-c`: Optimization profile (`fast`, `eco`, `strong`).
 - `--threads`, `-t`: Number of threads to use.
 - `--imbalance`, `-e`: Allowed imbalance (default: `0.03`).
 - `--force-parallel-suite`: Always use the parallel suite, even with `--threads 1` (default: `false`, useful for testing). The suite is enabled automatically when `--threads > 1`. It uses the simple refiners (label propagation, quotient graph and flow refinement without the quotient graph / block connectivity datastructures), parallel label propagation and parallel contraction.

@@ -302,42 +302,6 @@ namespace HeiProMap {
                 p_manager.recalculate_weights(graphs[0]);
                 HEAVYASSERT(assert_state_after_partitioning(graphs[0], p_manager, ac.k));
 
-                if (ac.config_name == "super-strong") {
-                    HEIPROMAP_PROFILE_SCOPE("final_refinement", "Solver", "refine");
-
-                    bv_manager.reset();
-                    if (!ac.simple_refinement) {
-                        q_graph.initialize(ac.k, &m_pool);
-                        block_conn.initialize(graphs[0].n, graphs[0].m, ac.k, &m_pool);
-                    }
-
-                    for (vertex_t u = 0; u < graphs[0].n; ++u) {
-                        partition_t u_id = p_manager[u];
-                        for (size_t i = graphs[0].neighborhoods[u]; i < graphs[0].neighborhoods[u + 1]; ++i) {
-                            vertex_t v = graphs[0].edges_v[i];
-                            partition_t v_id = p_manager[v];
-                            if (u_id != v_id) {
-                                bv_manager.add(u, u_id);
-                                if (!ac.simple_refinement && u < v) {
-                                    q_graph.add_edge(u_id, v_id, graphs[0].edge_w(i));
-                                }
-                            }
-                        }
-                    }
-                    if (!ac.simple_refinement) { block_conn.compute_from_scratch(graphs[0], p_manager); }
-
-                    weight_t lmax = std::ceil((1.0 + ac.imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
-                    for (partition_t i = 0; i < ac.k; ++i) {
-                        p_manager.set_lmax(i, lmax);
-                    }
-                    std::cout << "QAP before flow refinement: " << get_qap_parallel(graphs[0], p_manager, d_oracle, ac.threads) << std::endl;
-                    if (ac.simple_refinement) {
-                        simple_flow_refine.refine(graphs[0], d_oracle, bv_manager, p_manager);
-                    } else {
-                        flow_based_refinement.refine(graphs[0], d_oracle, bv_manager, p_manager, q_graph, block_conn);
-                    }
-                    std::cout << "QAP after flow refinement : " << get_qap_parallel(graphs[0], p_manager, d_oracle, ac.threads) << std::endl;
-                }
             } else {
                 internal_solve();
             }
@@ -495,8 +459,26 @@ namespace HeiProMap {
                 level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
                 #endif
             }
+
+            if (ac.final_refine_rounds > 0 && graphs.size() == 1) { final_refinement(); }
         }
 
+        // repeats the refinement of the finest level while it still improves the QAP by at least final_refine_gain
+        void final_refinement() {
+            weight_t qap = get_qap_parallel(graphs[0], p_manager, d_oracle, ac.threads);
+            const bool lp_on = simple_lp_config.enabled, qg_on = simple_qg_config.enabled;
+            if (ac.final_refine_mode == 1) { simple_qg_config.enabled = false; }
+            if (ac.final_refine_mode == 2) { simple_lp_config.enabled = false; }
+            for (u64 round = 0; round < ac.final_refine_rounds; ++round) {
+                refinement(0, ac.imbalance);
+                const weight_t now = get_qap_parallel(graphs[0], p_manager, d_oracle, ac.threads);
+                const bool go = (f64) (qap - now) >= ac.final_refine_gain * (f64) qap;
+                qap = now;
+                if (!go) { break; }
+            }
+            simple_lp_config.enabled = lp_on;
+            simple_qg_config.enabled = qg_on;
+        }
         void partition(u64 level, f64 level_imbalance) {
             auto sp = get_time_point();
             HEIPROMAP_PROFILE_SCOPE("partition", "partition", "partition");
@@ -855,8 +837,6 @@ namespace HeiProMap {
                     sub_ac.set_eco();
                 } else if (ac.config_name == "strong") {
                     sub_ac.set_strong();
-                } else if (ac.config_name == "super-strong") {
-                    sub_ac.set_super_strong();
                 }
 
                 std::vector<weight_t> v_weights(g.n);
@@ -901,7 +881,7 @@ namespace HeiProMap {
             KaffpaPartitionMode k_mode = KAFFPA_PARTITION_FAST;
             if (ac.config_name == "eco") {
                 k_mode = KAFFPA_PARTITION_ECO;
-            } else if (ac.config_name == "strong" || ac.config_name == "super-strong") {
+            } else if (ac.config_name == "strong") {
                 k_mode = KAFFPA_PARTITION_STRONG;
             }
             kaffpa_partition(g, k, per_level_epsilon, k_mode, ac.seed, partition, ac.global_multisection_config.kappa, ac.collect_dataset, ac.data_dir);
