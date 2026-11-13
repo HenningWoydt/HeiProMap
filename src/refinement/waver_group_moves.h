@@ -87,6 +87,16 @@ namespace HeiProMap {
                 slot_of.assign(k, -1);
             }
 
+            // Without the boundary vertex manager moves only touch the (thread-local) partition manager.
+            void set_use_bv(const bool v) { use_bv = v; }
+
+            // Forget all cached rows (after the partition was changed from outside).
+            void reset_quotient() {
+                quotient.initialize(g, pm, bv, k);
+                cache_block = NO_ID;
+                ++epoch;
+            }
+
         protected:
             graph_t &g;
             p_manager_t &pm;
@@ -94,6 +104,7 @@ namespace HeiProMap {
             const DistanceOracleT &oracle;
             f64 alpha_end, beta_end, alpha_link, beta_link;
             partition_t k = 0;
+            bool use_bv = true;
 
             Quotient quotient;
             std::vector<char> in_group; // scratch: vertex is in the group being measured
@@ -279,7 +290,8 @@ namespace HeiProMap {
 
             void apply(const Candidate &c, const partition_t from, const partition_t to) {
                 for (const vertex_t u: c.group) {
-                    WaverMessageRefinement::apply_move(g, bv, pm, u, g.v_weight(u), from, to);
+                    if (use_bv) { WaverMessageRefinement::apply_move(g, bv, pm, u, g.v_weight(u), from, to); }
+                    else { pm.move_serial(u, g.v_weight(u), from, to); }
                 }
                 quotient.apply_group_move(from, to, c.ext, c.weight_to_own);
             }

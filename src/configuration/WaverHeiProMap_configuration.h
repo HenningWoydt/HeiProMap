@@ -199,6 +199,7 @@ namespace HeiProMap {
             {"--chain-round-gain", "", "Chain refinement: stop when a round gains less than this share of the gain of the first round (0: off).", "", "", false},
             {"--chain-partial", "", "Chain refinement: an overloaded block may also give up only part of a sender group, the vertices tied most closely to the receiving block (0/1).", "", "", false},
             {"--chain-cutoff-fraction", "", "Chain refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
+            {"--chain-retry", "", "Search chains that clashed in the parallel chain refinement again, serially (0/1, default 1).", "", "", false},
             {"--chain-verbose", "", "Print the statistics of every round of the chain refinement (0/1).", "", "", false},
             {"--group-split-parts", "", "Run the split refinement, which splits a sender group among up to this many blocks, each vertex going to the block it has the most edge weight to (below 2: off). Off in the presets.", "", "", false},
             {"--group-split-depth", "", "Maximum number of moves that pass the load of overloaded blocks on in the split refinement.", "", "", false},
@@ -761,6 +762,7 @@ namespace HeiProMap {
             if (is_set("--chain-round-gain")) waver_chain_refinement_config.min_round_gain = std::stod(get("--chain-round-gain"));
             if (is_set("--chain-partial")) waver_chain_refinement_config.partial = std::stoull(get("--chain-partial")) != 0;
             if (is_set("--chain-cutoff-fraction")) waver_chain_refinement_config.gain_cutoff_fraction = std::stod(get("--chain-cutoff-fraction"));
+            if (is_set("--chain-retry")) waver_chain_refinement_config.retry_conflicts = std::stoull(get("--chain-retry")) != 0;
             if (is_set("--chain-verbose")) waver_chain_refinement_config.verbose = std::stoull(get("--chain-verbose")) != 0;
             if (is_set("--group-split-parts")) {
                 waver_split_refinement_config.parts = std::stoull(get("--group-split-parts"));

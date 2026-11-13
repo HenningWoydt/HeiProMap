@@ -39,6 +39,7 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#include <memory>
 #include <vector>
 #include <omp.h>
 
@@ -59,8 +60,9 @@ namespace HeiProMap {
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a chain must improve the cost by more than this
         bool partial = false;     // an overloaded block may also give up only part of a sender group
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        f64 gain_cutoff_fraction = 0.0; // share of the speculated gain left uncommitted (0: replay all; clashes are retried)
         u64 threads = 1;
+        bool retry_conflicts = true; // search clashing chains again, serially, in the same round
         bool verbose = false;     // print the statistics of every round
     };
 
@@ -72,6 +74,12 @@ namespace HeiProMap {
         using bv_manager_t = Base::bv_manager_t;
         using Candidate = Base::Candidate;
         using Move = Base::Move;
+
+        struct SpecChain {
+            std::vector<Move> moves;
+            f64 gain = 0.0;
+            partition_t a = NO_ID, b = NO_ID;
+        };
 
         template<typename DistanceOracleT>
         class ChainEngine : public Base::Engine<DistanceOracleT> {
@@ -182,6 +190,82 @@ namespace HeiProMap {
             }
 
             auto &get_quotient() { return quotient; }
+
+            // Evaluates the chain from a towards b like try_chain, but always leaves the state untouched.
+            // Returns true and fills `out` if the chain would be kept.
+            bool speculate_chain(const partition_t a, const partition_t b, SpecChain &out) {
+                const weight_t group_weight = weight_for(a, b);
+                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return false; }
+                Candidate first;
+                collect_group(a, b, first.group);
+                if (first.group.empty()) { return false; }
+                measure(a, first);
+                std::vector<partition_t> targets;
+                targets_of(a, b, targets);
+                partition_t best_c = NO_ID;
+                f64 best_delta = cfg.min_gain;
+                deltas(a, targets, first, target_deltas);
+                for (size_t t = 0; t < targets.size(); ++t) {
+                    if (target_deltas[t] > best_delta) { best_delta = target_deltas[t]; best_c = targets[t]; }
+                }
+                if (best_c == NO_ID || !can_resolve(a, best_c, first.weight)) { return false; }
+                std::vector<Move> chain;
+                f64 total = best_delta;
+                apply(first, a, best_c);
+                for (const vertex_t u: first.group) { locked[u] = 1; }
+                chain.push_back(Move{first.group, a, best_c});
+                partition_t cur = best_c;
+                bool resolved = pm.bweights[cur] <= pm.get_lmax(cur);
+                for (u64 depth = 1; !resolved && depth < cfg.max_depth; ++depth) {
+                    const bool last = depth + 1 == cfg.max_depth;
+                    if (!eject(cur, last, chain, total, cur, cfg.partial)) { break; }
+                    resolved = pm.bweights[cur] <= pm.get_lmax(cur);
+                }
+                const bool keep = resolved && total > cfg.min_gain;
+                if (keep) { out.moves = chain; out.gain = total; out.a = a; out.b = b; }
+                finish(chain, false, total, cfg.min_gain); // unlocks and undoes everything
+                return keep;
+            }
+
+            // Re-applies a speculative chain on this (primary) engine; keeps it only if still valid and profitable.
+            // diagnostics: [reason][touched_before]; reason 0 kept, 1 vertex moved, 2 lmin, 3 capacity, 4 gain too low
+            u64 diag[5][2] = {{0,0},{0,0},{0,0},{0,0},{0,0}};
+            std::vector<char> touched_blocks;
+            void reset_touched() { touched_blocks.assign(k, 0); }
+
+            bool replay(const SpecChain &sc, f64 &total) {
+                std::vector<Move> chain;
+                total = 0.0;
+                bool ok = true;
+                int reason = 0;
+                int tb = 0;
+                for (const Move &m: sc.moves) { if (touched_blocks[m.from] || touched_blocks[m.to]) { tb = 1; } }
+                for (const Move &m: sc.moves) {
+                    for (const vertex_t u: m.group) { if (pm.partition[u] != m.from) { ok = false; reason = 1; break; } }
+                    if (!ok) { break; }
+                    Candidate c;
+                    c.group = m.group;
+                    measure(m.from, c);
+                    if (pm.bweights[m.from] - c.weight < pm.get_lmin(m.from)) { ok = false; reason = 2; break; }
+                    total += this->delta(m.from, m.to, c);
+                    apply(c, m.from, m.to);
+                    for (const vertex_t u: m.group) { locked[u] = 1; }
+                    chain.push_back(Move{m.group, m.from, m.to});
+                }
+                if (ok) {
+                    for (const Move &m: chain) {
+                        if (pm.bweights[m.to] > pm.get_lmax(m.to) || pm.bweights[m.from] > pm.get_lmax(m.from)) { ok = false; reason = 3; break; }
+                    }
+                }
+                const int r = finish(chain, ok, total, cfg.min_gain);
+                if (ok && r <= 0) { reason = 4; }
+                ++diag[reason][tb];
+                if (r > 0) {
+                    ++epoch;
+                    for (const Move &m: chain) { touched_blocks[m.from] = touched_blocks[m.to] = 1; }
+                }
+                return r > 0;
+            }
         };
 
     public:
@@ -203,99 +287,91 @@ namespace HeiProMap {
                 return;
             }
 
+            // Two-phase: (1) every thread speculates chains on its own copy of the partition (the boundary vertex
+            // manager is only read, never updated); no coloring, no barriers. (2) serial replay of the chains on the
+            // real structures, best gain first, each re-validated.
             const u32 K = p_manager.get_k();
-            // Build quotient adjacency for Distance-7 coloring
-            std::vector<std::vector<u32>> adj(K);
-            for (vertex_t u = 0; u < g.n; ++u) {
-                const partition_t a = p_manager.partition[u];
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const partition_t b = p_manager.partition[g.edges_v[j]];
-                    if (a != b) { adj[a].push_back(b); }
-                }
-            }
-            for (u32 p = 0; p < K; ++p) {
-                std::sort(adj[p].begin(), adj[p].end());
-                adj[p].erase(std::unique(adj[p].begin(), adj[p].end()), adj[p].end());
-            }
-
-            const int dist_target = 5;
-            std::vector<int> color(K, -1);
-            int num_colors = 0;
-            std::vector<int> mark(K, -1);
-            for (u32 p = 0; p < K; ++p) {
-                std::vector<u32> curr = {p};
-                std::vector<bool> seen(K, false);
-                seen[p] = true;
-                for (int d = 1; d <= dist_target - 1; ++d) {
-                    std::vector<u32> next_level;
-                    for (u32 u : curr) {
-                        for (u32 v : adj[u]) {
-                            if (!seen[v]) {
-                                seen[v] = true;
-                                next_level.push_back(v);
-                                if (color[v] != -1) { mark[color[v]] = p; }
-                            }
-                        }
-                    }
-                    curr = std::move(next_level);
-                }
-                int c = 0;
-                while (c < num_colors && mark[c] == static_cast<int>(p)) { ++c; }
-                color[p] = c;
-                if (c >= num_colors) { num_colors = c + 1; }
-            }
-
-            std::vector<std::vector<u32>> color_classes(num_colors);
-            for (u32 p = 0; p < K; ++p) { color_classes[color[p]].push_back(p); }
-
-            std::vector<ChainEngine<DistanceOracleT>*> engines(n_threads);
+            std::vector<std::unique_ptr<PartitionManager>> local_pm(n_threads);
+            std::vector<std::unique_ptr<ChainEngine<DistanceOracleT>>> engines(n_threads);
             for (int t = 0; t < n_threads; ++t) {
-                engines[t] = new ChainEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                              alpha_end, beta_end, alpha_link, beta_link);
+                local_pm[t] = std::make_unique<PartitionManager>();
+                local_pm[t]->initialize(p_manager.n, K, g.g_weight);
+                engines[t] = std::make_unique<ChainEngine<DistanceOracleT>>(g, *local_pm[t], bv_manager, d_oracle, config,
+                                                                           alpha_end, beta_end, alpha_link, beta_link);
+                engines[t]->set_use_bv(false);
             }
+            ChainEngine<DistanceOracleT> primary(g, p_manager, bv_manager, d_oracle, config,
+                                                 alpha_end, beta_end, alpha_link, beta_link);
 
             f64 first_gain = 0.0;
+            std::vector<std::vector<SpecChain>> found(n_threads);
             for (u64 round = 0; round < config.max_rounds; ++round) {
-                u64 attempts = 0, committed = 0, rolled_back = 0;
-                f64 gain = 0.0;
-
-                for (int c = 0; c < num_colors; ++c) {
-                    const auto &curr_pes = color_classes[c];
-                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads) reduction(+:attempts, committed, rolled_back, gain)
-                    for (size_t idx = 0; idx < curr_pes.size(); ++idx) {
-                        const u32 a = curr_pes[idx];
-                        const int tid = omp_get_thread_num();
-                        auto *eng = engines[tid];
-
-                        std::vector<partition_t> targets;
-                        for (const auto &he: eng->get_quotient().neighbors(a)) {
-                            targets.push_back(he.target);
-                        }
-                        for (const partition_t b: targets) {
-                            if (eng->get_quotient().weight(a, b) == 0) { continue; }
-                            f64 chain_gain = 0.0;
-                            const int result = eng->try_chain(a, b, chain_gain);
-                            if (result == 0) { continue; }
-                            ++attempts;
-                            if (result > 0) {
-                                ++committed;
-                                gain += chain_gain;
-                            } else {
-                                ++rolled_back;
-                            }
-                        }
+                const f64 t0 = omp_get_wtime();
+                for (int t = 0; t < n_threads; ++t) {
+                    local_pm[t]->copy_from(p_manager);
+                    engines[t]->reset_quotient();
+                    found[t].clear();
+                }
+                // build rows of the primary quotient serially up front is not needed (phase 1 uses local quotients)
+                primary.reset_touched();
+                const f64 t1 = omp_get_wtime();
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                for (u32 a = 0; a < K; ++a) {
+                    const int tid = omp_get_thread_num();
+                    auto &eng = *engines[tid];
+                    std::vector<partition_t> targets;
+                    for (const auto &he: eng.get_quotient().neighbors(a)) { targets.push_back(he.target); }
+                    for (const partition_t b: targets) {
+                        if (eng.get_quotient().weight(a, b) == 0) { continue; }
+                        SpecChain sc;
+                        if (eng.speculate_chain(a, b, sc)) { found[tid].push_back(std::move(sc)); }
                     }
                 }
+                const f64 t2 = omp_get_wtime();
+                std::vector<SpecChain> all;
+                for (int t = 0; t < n_threads; ++t) {
+                    for (auto &c: found[t]) { all.push_back(std::move(c)); }
+                    found[t].clear();
+                }
+                std::sort(all.begin(), all.end(), [](const SpecChain &x, const SpecChain &y) { return x.gain > y.gain; });
+                f64 remaining = 0.0;
+                for (const auto &c: all) { remaining += c.gain; }
+                const f64 cutoff = config.gain_cutoff_fraction * remaining;
+                u64 committed = 0, rolled_back = 0;
+                f64 gain = 0.0;
+                std::vector<const SpecChain *> retry;
+                for (const auto &c: all) {
+                    if (remaining < cutoff) { break; }
+                    remaining -= c.gain;
+                    f64 g_real = 0.0;
+                    if (primary.replay(c, g_real)) { ++committed; gain += g_real; } else { retry.push_back(&c); }
+                }
+                // Chains that clashed with an earlier one are searched again on the current state.
+                u64 retried_ok = 0;
+                if (config.retry_conflicts) {
+                    for (const SpecChain *c: retry) {
+                        if (primary.get_quotient().weight(c->a, c->b) == 0) { continue; }
+                        f64 g_real = 0.0;
+                        if (primary.try_chain(c->a, c->b, g_real) > 0) { ++committed; ++retried_ok; gain += g_real; }
+                    }
+                }
+                rolled_back = retry.size() - retried_ok;
+                const f64 t3 = omp_get_wtime();
                 if (config.verbose) {
-                    std::cout << "[chain] round " << round << ": " << attempts << " chains tried, " << committed
+                    std::cout << "[chain-diag] kept " << primary.diag[0][0] + primary.diag[0][1]
+                              << " | rejected(untouched/touched): moved " << primary.diag[1][0] << "/" << primary.diag[1][1]
+                              << " lmin " << primary.diag[2][0] << "/" << primary.diag[2][1]
+                              << " cap " << primary.diag[3][0] << "/" << primary.diag[3][1]
+                              << " gain " << primary.diag[4][0] << "/" << primary.diag[4][1] << std::endl;
+                    for (auto &row: primary.diag) { row[0] = row[1] = 0; }
+                    std::cout << "[chain-time] copy+reset " << t1 - t0 << "s, phase1 " << t2 - t1 << "s, phase2 " << t3 - t2 << "s" << std::endl;
+                    std::cout << "[chain] round " << round << ": " << all.size() << " speculated, " << committed
                               << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
                 }
                 if (committed == 0) { break; }
                 if (round == 0) { first_gain = gain; }
                 if (config.min_round_gain > 0.0 && gain < config.min_round_gain * first_gain) { break; }
             }
-
-            for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
         }
     };
 } // namespace HeiProMap
