@@ -823,7 +823,7 @@ namespace HeiProMap {
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
-            partitioning_algorithm_string = "flow-bisection";
+            partitioning_algorithm_string = "greedy-graph-growing";
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.ml_n = 500;
@@ -917,7 +917,7 @@ namespace HeiProMap {
             quotient_graph_refinement_config.use_preemptive_exit = true;
 
             // enable flow based refinement
-            flow_based_refinement_config.enabled = true;
+            flow_based_refinement_config.enabled = false;
             flow_based_refinement_config.use_active_block_scheduling = true;
             flow_based_refinement_config.max_global_iteration = 5;
             flow_based_refinement_config.max_local_iteration = 5;
