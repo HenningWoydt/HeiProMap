@@ -957,6 +957,7 @@ namespace HeiProMap {
             // set multisection
             partitioning_algorithm_string = "flow-bisection"; // the multisection (kaffpa-strong below) is still available with --partitioning multisection
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
+            flow_bisection_config.kway_rounds = 1;
             // global_multisection_config.mode_string = "heipa-fast";
             // global_multisection_config.mode = GLOBAL_MULTISECTION_HEIPA_FAST;
             global_multisection_config.mode_string = "kaffpa-strong";
