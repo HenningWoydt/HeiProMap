@@ -439,6 +439,7 @@ namespace HeiProMap {
 
                         sc.around.clear();
                         int64_t to_a = 0;
+                        int64_t max_foreign = 0;
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const partition_t c = p_manager.partition[g.edges_v[j]];
                             if (c == a) {
@@ -449,15 +450,25 @@ namespace HeiProMap {
                             for (auto &e: sc.around) {
                                 if (e.block == c) {
                                     ++e.count;
+                                    if (e.count > max_foreign) max_foreign = e.count;
                                     found = true;
                                     break;
                                 }
                             }
                             if (!found) {
                                 sc.around.push_back({c, 1, 0, 0.0});
+                                if (1 > max_foreign) max_foreign = 1;
                             }
                         }
                         if (sc.around.empty()) continue;
+
+                        // Fast pruning: a vertex whose connection to its own block overwhelmingly exceeds
+                        // any candidate block (by more than the total degree can overcome in cut savings) cannot profit
+                        const int64_t deg = static_cast<int64_t>(g.neighborhoods[u + 1] - g.neighborhoods[u]);
+                        const f64 max_possible_gain = (weights.send_value + weights.receive_value) * deg + 2.0 * weights.message;
+                        if (weights.local_nnz * 2.0 * static_cast<f64>(to_a - max_foreign) > max_possible_gain) {
+                            continue;
+                        }
 
                         for (auto &e: sc.around) {
                             e.cut_a = cut.get(key(a, e.block));
