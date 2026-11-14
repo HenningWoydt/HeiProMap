@@ -509,15 +509,19 @@ namespace HeiProMap {
                             const f64 max_val = static_cast<f64>(g.neighborhoods[u + 1] - g.neighborhoods[u]) * (weights.send_value + weights.receive_value);
                             if (delta + delta_internal - max_val >= best_delta) continue;
 
-                            tracker.clear_dirty();
-                            tracker.move(u, a, b);
-                            sc.touched = tracker.dirty_blocks();
-                            f64 after = 0.0;
-                            for (const partition_t x: sc.touched) after += tracker.load(x, 0);
-                            tracker.move(u, b, a);
-                            f64 before = 0.0;
-                            for (const partition_t x: sc.touched) before += tracker.load(x, 0);
-                            delta += after - before;
+                            if (!tracker.has_region_tracking()) {
+                                delta += tracker.speculative_delta_load(u, a, b, to_a, to_b);
+                            } else {
+                                tracker.clear_dirty();
+                                tracker.move(u, a, b);
+                                sc.touched = tracker.dirty_blocks();
+                                f64 after = 0.0;
+                                for (const partition_t x: sc.touched) after += tracker.load(x, 0);
+                                tracker.move(u, b, a);
+                                f64 before = 0.0;
+                                for (const partition_t x: sc.touched) before += tracker.load(x, 0);
+                                delta += after - before;
+                            }
 
                             if (delta < best_delta) {
                                 best_delta = delta;

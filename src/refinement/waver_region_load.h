@@ -132,6 +132,48 @@ namespace HeiProMap {
             ++epoch;
         }
 
+        bool has_region_tracking() const { return track_regions; }
+
+        uint32_t edges_to(const vertex_t v, const partition_t block) const {
+            for (const auto &p : conn[v]) {
+                if (p.first == block) return p.second;
+            }
+            return 0;
+        }
+
+        // Analytical delta load computation for moving vertex u from `from` to `to`.
+        // Returns the exact change in sum_x load(x, 0) without any mutations to the data structure.
+        f64 speculative_delta_load(const vertex_t u, const partition_t from, const partition_t to,
+                                  const int64_t to_from, const int64_t to_to) const {
+            if (track_regions) {
+                // Fallback if region tracking is enabled
+                return 0.0;
+            }
+            // 1. Internal NNZ delta
+            const f64 delta_internal = w.local_nnz * static_cast<f64>(2 * (to_to - to_from));
+
+            // 2. Change in u's foreign block count
+            int64_t delta_foreign = (to_from > 0 ? 1 : 0) - (to_to > 0 ? 1 : 0);
+
+            // 3. Change in neighbors' foreign block count
+            const size_t begin = g->neighborhoods[u], end = g->neighborhoods[u + 1];
+            for (size_t j = begin; j < end; ++j) {
+                const vertex_t v = g->edges_v[j];
+                const partition_t c = part[v];
+                if (c == from) {
+                    if (edges_to(v, to) == 0) ++delta_foreign;
+                } else if (c == to) {
+                    if (edges_to(v, from) == 1) --delta_foreign;
+                } else {
+                    if (edges_to(v, to) == 0) ++delta_foreign;
+                    if (edges_to(v, from) == 1) --delta_foreign;
+                }
+            }
+
+            const f64 delta_values = (w.send_value + w.receive_value) * static_cast<f64>(delta_foreign);
+            return delta_internal + delta_values;
+        }
+
     private:
         const graph_t *g = nullptr;
         partition_t k = 0;
