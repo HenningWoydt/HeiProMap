@@ -334,6 +334,7 @@ namespace HeiProMap {
             std::vector<std::vector<SpecChain>> found(n_threads);
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
                 for (int t = 0; t < n_threads; ++t) {
                     local_pm[t]->copy_from(p_manager);
                     engines[t]->reset_quotient();
@@ -342,16 +343,29 @@ namespace HeiProMap {
                 // build rows of the primary quotient serially up front is not needed (phase 1 uses local quotients)
                 primary.reset_touched();
                 const f64 t1 = omp_get_wtime();
-                #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads)
+                #pragma omp parallel for schedule(dynamic, 128) num_threads(n_threads)
                 for (u32 a = 0; a < K; ++a) {
+                    // Fast pruning: a block with no boundary vertices or no slack to give away cannot initiate any chain move
+                    if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                        continue;
+                    }
                     const int tid = omp_get_thread_num();
                     auto &eng = *engines[tid];
-                    eng.outer_targets.clear();
-                    for (const auto &he: eng.get_quotient().neighbors(a)) { eng.outer_targets.push_back(he.target); }
-                    for (const partition_t b: eng.outer_targets) {
-                        if (eng.get_quotient().weight(a, b) == 0) { continue; }
+                    SpecChain best_sc;
+                    bool has_best = false;
+                    for (const auto &he: eng.get_quotient().neighbors(a)) {
+                        if (he.weight == 0) continue;
+                        const partition_t b = he.target;
                         SpecChain sc;
-                        if (eng.speculate_chain(a, b, sc)) { found[tid].push_back(std::move(sc)); }
+                        if (eng.speculate_chain(a, b, sc)) {
+                            if (!has_best || sc.gain > best_sc.gain) {
+                                best_sc = std::move(sc);
+                                has_best = true;
+                            }
+                        }
+                    }
+                    if (has_best) {
+                        found[tid].push_back(std::move(best_sc));
                     }
                 }
                 const f64 t2 = omp_get_wtime();
