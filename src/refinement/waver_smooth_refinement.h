@@ -412,9 +412,14 @@ namespace HeiProMap {
 
             f64 total_p1_ms = 0.0, total_sort_ms = 0.0, total_p2_ms = 0.0, total_sync_ms = 0.0;
 
+            // Dedicated touched flags for fast conflict filtering
+            std::vector<u32> block_touched_stamp(k, 0);
+            u32 current_block_stamp = 0;
+
             u64 total_moves = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 u64 round_moves = 0;
+                ++current_block_stamp;
 
                 for (int t = 0; t < n_threads; ++t) {
                     t_sc[t].candidates.clear();
@@ -564,6 +569,8 @@ namespace HeiProMap {
                     std::vector<CommittedSmoothMove> committed_moves;
                     committed_moves.reserve(all_candidates.size());
 
+                    // Pass 1: Greedily accept non-conflicting candidates
+                    // If a or best has already been modified in this pass, skip to avoid stale load / cut clashes
                     for (const auto &cand : all_candidates) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
                             break;
@@ -575,7 +582,12 @@ namespace HeiProMap {
                         const partition_t best = cand.to;
                         const weight_t w = cand.weight;
 
-                        // Validity check: vertex hasn't moved and bounds hold
+                        // Fast conflict filter: both blocks must be untouched in this pass
+                        if (block_touched_stamp[a] == current_block_stamp || block_touched_stamp[best] == current_block_stamp) {
+                            continue;
+                        }
+
+                        // Validity check: bounds hold
                         if (p_manager.partition[u] != a) continue;
                         if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) continue;
                         if (p_manager.bweights[best] + w > p_manager.lmax[best]) continue;
@@ -617,6 +629,8 @@ namespace HeiProMap {
 
                         tracker0.move(u, a, best);
                         p_manager.move_serial(u, w, a, best);
+                        block_touched_stamp[a] = current_block_stamp;
+                        block_touched_stamp[best] = current_block_stamp;
                         committed_moves.push_back({u, a, best});
                         ++round_moves;
 
