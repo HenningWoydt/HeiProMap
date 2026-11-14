@@ -545,6 +545,13 @@ namespace HeiProMap {
 
                     auto &tracker0 = trackers[0];
                     auto &sc0 = t_sc[0];
+                    struct CommittedSmoothMove {
+                        vertex_t u;
+                        partition_t from;
+                        partition_t to;
+                    };
+                    std::vector<CommittedSmoothMove> committed_moves;
+                    committed_moves.reserve(all_candidates.size());
 
                     for (const auto &cand : all_candidates) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
@@ -599,6 +606,7 @@ namespace HeiProMap {
 
                         tracker0.move(u, a, best);
                         p_manager.move_serial(u, w, a, best);
+                        committed_moves.push_back({u, a, best});
                         ++round_moves;
 
                         block_boundary[best].push_back(u);
@@ -610,11 +618,14 @@ namespace HeiProMap {
                     }
                     total_p2_ms += since(t_p2_start);
 
-                    // Synchronize trackers across all threads after serial commits
+                    // Synchronize trackers across all other threads using incremental delta replay
+                    // instead of full deep copies of the whole WaverRegionLoad structure
                     const auto t_sync_start = clock::now();
                     #pragma omp parallel for schedule(static) num_threads(n_threads)
                     for (int t = 1; t < n_threads; ++t) {
-                        trackers[t] = trackers[0];
+                        for (const auto &m : committed_moves) {
+                            trackers[t].move(m.u, m.from, m.to);
+                        }
                     }
                     total_sync_ms += since(t_sync_start);
                 } else {
@@ -622,11 +633,17 @@ namespace HeiProMap {
                 }
                 total_moves += round_moves;
                 if (config.verbose) {
-                    std::cout << "[smooth] round " << round << ": moved " << round_moves << " vertices" << std::endl;
+                    std::cout << "[smooth] round " << round << ": moved " << round_moves << " vertices "
+                              << "(p1: " << since(t_p1_start) - (since(t_sort_start)) << "ms, "
+                              << "sort: " << total_sort_ms << "ms, p2: " << total_p2_ms << "ms, sync: " << total_sync_ms << "ms)" << std::endl;
                 }
                 if (round_moves == 0) break;
             }
-            if (config.verbose) { std::cout << "[smooth] total moves " << total_moves << std::endl; }
+            if (config.verbose) {
+                std::cout << "[smooth-breakdown] P1: " << total_p1_ms << "ms, Sort: " << total_sort_ms
+                          << "ms, P2: " << total_p2_ms << "ms, Sync: " << total_sync_ms << "ms" << std::endl;
+                std::cout << "[smooth] total moves " << total_moves << std::endl;
+            }
         }
     };
 } // namespace HeiProMap
