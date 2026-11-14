@@ -233,13 +233,23 @@ namespace HeiProMap {
             std::vector<char> touched_blocks;
             void reset_touched() { touched_blocks.assign(k, 0); }
 
+            bool is_touched(const SpecChain &sc) const {
+                for (const Move &m: sc.moves) {
+                    if (touched_blocks[m.from] || touched_blocks[m.to]) { return true; }
+                }
+                return false;
+            }
+
             bool replay(const SpecChain &sc, f64 &total) {
+                if (is_touched(sc)) {
+                    ++diag[1][1];
+                    return false;
+                }
                 std::vector<Move> chain;
                 total = 0.0;
                 bool ok = true;
                 int reason = 0;
                 int tb = 0;
-                for (const Move &m: sc.moves) { if (touched_blocks[m.from] || touched_blocks[m.to]) { tb = 1; } }
                 for (const Move &m: sc.moves) {
                     for (const vertex_t u: m.group) { if (pm.partition[u] != m.from) { ok = false; reason = 1; break; } }
                     if (!ok) { break; }
@@ -340,19 +350,50 @@ namespace HeiProMap {
                 u64 committed = 0, rolled_back = 0;
                 f64 gain = 0.0;
                 std::vector<const SpecChain *> retry;
+
+                // Step 1: Replay candidates in gain order.
+                // Fast filter: if any block involved in 'c' was already modified by an earlier
+                // committed chain, it cannot succeed without clash, so defer directly to retry.
                 for (const auto &c: all) {
                     if (remaining < cutoff) { break; }
                     remaining -= c.gain;
+                    if (primary.is_touched(c)) {
+                        retry.push_back(&c);
+                        continue;
+                    }
                     f64 g_real = 0.0;
-                    if (primary.replay(c, g_real)) { ++committed; gain += g_real; } else { retry.push_back(&c); }
+                    if (primary.replay(c, g_real)) {
+                        ++committed;
+                        gain += g_real;
+                    } else {
+                        retry.push_back(&c);
+                    }
                 }
-                // Chains that clashed with an earlier one are searched again on the current state.
+
+                // Step 2: Retry conflicting chains on the modified partition state.
+                // Deduplicate retries by source pair (a, b) so we don't repeat identical searches.
                 u64 retried_ok = 0;
-                if (config.retry_conflicts) {
+                if (config.retry_conflicts && !retry.empty()) {
+                    std::vector<std::pair<partition_t, partition_t>> unique_pairs;
+                    unique_pairs.reserve(retry.size());
                     for (const SpecChain *c: retry) {
-                        if (primary.get_quotient().weight(c->a, c->b) == 0) { continue; }
+                        unique_pairs.emplace_back(c->a, c->b);
+                    }
+                    std::sort(unique_pairs.begin(), unique_pairs.end());
+                    unique_pairs.erase(std::unique(unique_pairs.begin(), unique_pairs.end()), unique_pairs.end());
+
+                    // Group retries by a: only try one chain per source block 'a' to avoid redundant attempts
+                    partition_t last_a = NO_ID;
+                    for (const auto &[a, b]: unique_pairs) {
+                        if (a == last_a) continue;
+                        if (primary.get_quotient().weight(a, b) == 0) { continue; }
                         f64 g_real = 0.0;
-                        if (primary.try_chain(c->a, c->b, g_real) > 0) { ++committed; ++retried_ok; gain += g_real; }
+                        if (primary.try_chain(a, b, g_real) > 0) {
+                            ++committed;
+                            ++retried_ok;
+                            gain += g_real;
+                            last_a = a;
+                        }
                     }
                 }
                 rolled_back = retry.size() - retried_ok;
