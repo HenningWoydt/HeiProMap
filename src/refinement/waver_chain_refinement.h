@@ -90,6 +90,11 @@ namespace HeiProMap {
             const WaverChainRefinementConfiguration &cfg;
 
         public:
+            std::vector<partition_t> outer_targets;
+            std::vector<partition_t> spec_targets;
+            Candidate spec_first;
+            std::vector<Move> spec_chain;
+
             ChainEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                         const WaverChainRefinementConfiguration &t_cfg,
                         const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
@@ -196,34 +201,32 @@ namespace HeiProMap {
             bool speculate_chain(const partition_t a, const partition_t b, SpecChain &out) {
                 const weight_t group_weight = weight_for(a, b);
                 if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return false; }
-                Candidate first;
-                collect_group(a, b, first.group);
-                if (first.group.empty()) { return false; }
-                measure(a, first);
-                std::vector<partition_t> targets;
-                targets_of(a, b, targets);
+                collect_group(a, b, spec_first.group);
+                if (spec_first.group.empty()) { return false; }
+                measure(a, spec_first);
+                targets_of(a, b, spec_targets);
                 partition_t best_c = NO_ID;
                 f64 best_delta = cfg.min_gain;
-                deltas(a, targets, first, target_deltas);
-                for (size_t t = 0; t < targets.size(); ++t) {
-                    if (target_deltas[t] > best_delta) { best_delta = target_deltas[t]; best_c = targets[t]; }
+                deltas(a, spec_targets, spec_first, target_deltas);
+                for (size_t t = 0; t < spec_targets.size(); ++t) {
+                    if (target_deltas[t] > best_delta) { best_delta = target_deltas[t]; best_c = spec_targets[t]; }
                 }
-                if (best_c == NO_ID || !can_resolve(a, best_c, first.weight)) { return false; }
-                std::vector<Move> chain;
+                if (best_c == NO_ID || !can_resolve(a, best_c, spec_first.weight)) { return false; }
+                spec_chain.clear();
                 f64 total = best_delta;
-                apply(first, a, best_c);
-                for (const vertex_t u: first.group) { locked[u] = 1; }
-                chain.push_back(Move{first.group, a, best_c});
+                apply(spec_first, a, best_c);
+                for (const vertex_t u: spec_first.group) { locked[u] = 1; }
+                spec_chain.push_back(Move{spec_first.group, a, best_c});
                 partition_t cur = best_c;
                 bool resolved = pm.bweights[cur] <= pm.get_lmax(cur);
                 for (u64 depth = 1; !resolved && depth < cfg.max_depth; ++depth) {
                     const bool last = depth + 1 == cfg.max_depth;
-                    if (!eject(cur, last, chain, total, cur, cfg.partial)) { break; }
+                    if (!eject(cur, last, spec_chain, total, cur, cfg.partial)) { break; }
                     resolved = pm.bweights[cur] <= pm.get_lmax(cur);
                 }
                 const bool keep = resolved && total > cfg.min_gain;
-                if (keep) { out.moves = chain; out.gain = total; out.a = a; out.b = b; }
-                finish(chain, false, total, cfg.min_gain); // unlocks and undoes everything
+                if (keep) { out.moves = spec_chain; out.gain = total; out.a = a; out.b = b; }
+                finish(spec_chain, false, total, cfg.min_gain); // unlocks and undoes everything
                 return keep;
             }
 
@@ -325,22 +328,27 @@ namespace HeiProMap {
                 // build rows of the primary quotient serially up front is not needed (phase 1 uses local quotients)
                 primary.reset_touched();
                 const f64 t1 = omp_get_wtime();
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads)
                 for (u32 a = 0; a < K; ++a) {
                     const int tid = omp_get_thread_num();
                     auto &eng = *engines[tid];
-                    std::vector<partition_t> targets;
-                    for (const auto &he: eng.get_quotient().neighbors(a)) { targets.push_back(he.target); }
-                    for (const partition_t b: targets) {
+                    eng.outer_targets.clear();
+                    for (const auto &he: eng.get_quotient().neighbors(a)) { eng.outer_targets.push_back(he.target); }
+                    for (const partition_t b: eng.outer_targets) {
                         if (eng.get_quotient().weight(a, b) == 0) { continue; }
                         SpecChain sc;
                         if (eng.speculate_chain(a, b, sc)) { found[tid].push_back(std::move(sc)); }
                     }
                 }
                 const f64 t2 = omp_get_wtime();
+                size_t total_found = 0;
+                for (int t = 0; t < n_threads; ++t) { total_found += found[t].size(); }
                 std::vector<SpecChain> all;
+                all.reserve(total_found);
                 for (int t = 0; t < n_threads; ++t) {
-                    for (auto &c: found[t]) { all.push_back(std::move(c)); }
+                    all.insert(all.end(),
+                               std::make_move_iterator(found[t].begin()),
+                               std::make_move_iterator(found[t].end()));
                     found[t].clear();
                 }
                 std::sort(all.begin(), all.end(), [](const SpecChain &x, const SpecChain &y) { return x.gain > y.gain; });
