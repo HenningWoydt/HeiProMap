@@ -81,10 +81,17 @@ namespace HeiProMap {
             partition_t a = NO_ID, b = NO_ID;
         };
 
+        struct DeltaMove {
+            vertex_t u;
+            weight_t w;
+            partition_t from;
+            partition_t to;
+        };
+
         template<typename DistanceOracleT>
         class ChainEngine : public Base::Engine<DistanceOracleT> {
             using E = Base::Engine<DistanceOracleT>;
-            using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked; using E::target_deltas;
+            using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked; using E::target_deltas;
             using E::weight_for; using E::collect_group; using E::measure; using E::targets_of; using E::deltas;
             using E::apply; using E::eject; using E::finish; using E::alpha_end; using E::beta_end;
             const WaverChainRefinementConfiguration &cfg;
@@ -243,7 +250,7 @@ namespace HeiProMap {
                 return false;
             }
 
-            bool replay(const SpecChain &sc, f64 &total) {
+            bool replay(const SpecChain &sc, f64 &total, std::vector<DeltaMove> *out_moves = nullptr) {
                 if (is_touched(sc)) {
                     ++diag[1][1];
                     return false;
@@ -275,7 +282,14 @@ namespace HeiProMap {
                 ++diag[reason][tb];
                 if (r > 0) {
                     ++epoch;
-                    for (const Move &m: chain) { touched_blocks[m.from] = touched_blocks[m.to] = 1; }
+                    for (const Move &m: chain) {
+                        touched_blocks[m.from] = touched_blocks[m.to] = 1;
+                        if (out_moves) {
+                            for (const vertex_t u: m.group) {
+                                out_moves->push_back(DeltaMove{u, g.v_weight(u), m.from, m.to});
+                            }
+                        }
+                    }
                 }
                 return r > 0;
             }
@@ -358,6 +372,7 @@ namespace HeiProMap {
                 u64 committed = 0, rolled_back = 0;
                 f64 gain = 0.0;
                 std::vector<const SpecChain *> retry;
+                std::vector<DeltaMove> step1_moves;
 
                 // Step 1: Replay candidates in gain order.
                 // Fast filter: if any block involved in 'c' was already modified by an earlier
@@ -370,7 +385,7 @@ namespace HeiProMap {
                         continue;
                     }
                     f64 g_real = 0.0;
-                    if (primary.replay(c, g_real)) {
+                    if (primary.replay(c, g_real, &step1_moves)) {
                         ++committed;
                         gain += g_real;
                     } else {
@@ -391,16 +406,60 @@ namespace HeiProMap {
                     unique_pairs.erase(std::unique(unique_pairs.begin(), unique_pairs.end()), unique_pairs.end());
 
                     // Group retries by a: only try one chain per source block 'a' to avoid redundant attempts
+                    std::vector<std::pair<partition_t, partition_t>> cand_edges;
+                    cand_edges.reserve(unique_pairs.size());
                     partition_t last_a = NO_ID;
                     for (const auto &[a, b]: unique_pairs) {
                         if (a == last_a) continue;
-                        if (primary.get_quotient().weight(a, b) == 0) { continue; }
+                        cand_edges.emplace_back(a, b);
+                        last_a = a;
+                    }
+
+                    // Parallel speculation pass across all unique retry candidates:
+                    // Instead of full copy_from(p_manager), replay only committed step1 moves into each thread-local partition manager
+                    #pragma omp parallel for schedule(static) num_threads(n_threads)
+                    for (int t = 0; t < n_threads; ++t) {
+                        for (const auto &dm: step1_moves) {
+                            local_pm[t]->move_serial(dm.u, dm.w, dm.from, dm.to);
+                        }
+                        engines[t]->reset_quotient();
+                    }
+
+                    std::vector<std::vector<SpecChain>> retry_found(n_threads);
+                    const size_t n_cands = cand_edges.size();
+
+                    #pragma omp parallel for schedule(dynamic, 128) num_threads(n_threads)
+                    for (size_t i = 0; i < n_cands; ++i) {
+                        const auto &[a, b] = cand_edges[i];
+                        const int tid = omp_get_thread_num();
+                        auto &eng = *engines[tid];
+                        if (eng.get_quotient().weight(a, b) == 0) continue;
+                        SpecChain sc;
+                        if (eng.speculate_chain(a, b, sc)) {
+                            retry_found[tid].push_back(std::move(sc));
+                        }
+                    }
+
+                    // Gather and commit valid retry chains sequentially with fast conflict filter
+                    std::vector<SpecChain> retry_all;
+                    size_t total_rf = 0;
+                    for (int t = 0; t < n_threads; ++t) { total_rf += retry_found[t].size(); }
+                    retry_all.reserve(total_rf);
+                    for (int t = 0; t < n_threads; ++t) {
+                        retry_all.insert(retry_all.end(),
+                                         std::make_move_iterator(retry_found[t].begin()),
+                                         std::make_move_iterator(retry_found[t].end()));
+                        retry_found[t].clear();
+                    }
+                    std::sort(retry_all.begin(), retry_all.end(), [](const SpecChain &x, const SpecChain &y) { return x.gain > y.gain; });
+
+                    for (const auto &rc: retry_all) {
+                        if (primary.is_touched(rc)) continue;
                         f64 g_real = 0.0;
-                        if (primary.try_chain(a, b, g_real) > 0) {
+                        if (primary.replay(rc, g_real)) {
                             ++committed;
                             ++retried_ok;
                             gain += g_real;
-                            last_a = a;
                         }
                     }
                 }
