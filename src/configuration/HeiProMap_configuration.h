@@ -815,7 +815,7 @@ namespace HeiProMap {
             config_name = "fast";
             collect_dataset = false;
 
-            initial_c = 8; // flow-bisection: tiny coarse graphs are enough (c=8 is 45% faster than 32 for ~1% QAP)
+            initial_c = 32;
 
             // set GPA matching algorithm
             coarsening_algorithm_string = "size-constrained-lp";
@@ -879,7 +879,7 @@ namespace HeiProMap {
 
         void set_eco() {
             config_name = "eco";
-            initial_c = 8; // flow-bisection: tiny coarse graphs are enough (c=8: 35% less time than 32 for ~1% QAP)
+            initial_c = 32;
 
             // set GPA matching algorithm
             coarsening_algorithm_string = "size-constrained-lp";
@@ -946,7 +946,7 @@ namespace HeiProMap {
 
         void set_strong() {
             config_name = "strong";
-            initial_c = 8;
+            initial_c = 32;
 
             // set GPA matching algorithm
             coarsening_algorithm_string = "size-constrained-lp";
