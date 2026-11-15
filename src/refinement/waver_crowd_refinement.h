@@ -459,6 +459,9 @@ namespace HeiProMap {
                     const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
+                    std::vector<u32> block_touched_stamp(K, 0);
+                    u32 current_stamp = 1;
+
                     for (const auto &cand : all_candidates) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
                             break;
@@ -467,6 +470,10 @@ namespace HeiProMap {
 
                         const partition_t from = cand.from;
                         const partition_t to = cand.to;
+
+                        if (block_touched_stamp[from] == current_stamp || block_touched_stamp[to] == current_stamp) {
+                            continue;
+                        }
 
                         // Check capacity constraints
                         if (p_manager.bweights[from] - cand.group_weight < p_manager.get_lmin(from)) {
@@ -491,6 +498,8 @@ namespace HeiProMap {
                         if (static_cast<f64>(d) < -config.min_gain) {
                             round_gain += -static_cast<f64>(d);
                             ++committed;
+                            block_touched_stamp[from] = current_stamp;
+                            block_touched_stamp[to] = current_stamp;
                         }
                     }
                 }

@@ -329,8 +329,11 @@ namespace HeiProMap {
                 for (int t = 0; t < n_threads; ++t) { thread_plans[t].clear(); }
 
                 // Phase 1: Parallel speculative exploration (0 coloring barriers)
-                #pragma omp parallel for schedule(dynamic, 16) num_threads(n_threads)
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (u32 a = 0; a < K; ++a) {
+                    if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                        continue;
+                    }
                     const int tid = omp_get_thread_num();
                     auto *eng = engines[tid];
 
@@ -374,7 +377,8 @@ namespace HeiProMap {
                     const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
-                    std::vector<char> block_modified(K, 0);
+                    std::vector<u32> block_touched_stamp(K, 0);
+                    u32 current_stamp = 1;
 
                     for (auto &plan : all_plans) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
@@ -383,6 +387,16 @@ namespace HeiProMap {
                         remaining_theoretical_gain -= plan.gain;
 
                         const partition_t a = plan.a;
+                        if (block_touched_stamp[a] == current_stamp) { continue; }
+                        bool conflict = false;
+                        for (const auto &part : plan.parts) {
+                            if (block_touched_stamp[part.to] == current_stamp) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (conflict) { continue; }
+
                         if (p_manager.bweights[a] - plan.total_weight < p_manager.get_lmin(a)) {
                             continue;
                         }
@@ -420,8 +434,8 @@ namespace HeiProMap {
                         if (actual_gain > config.min_gain) {
                             round_gain += actual_gain;
                             ++committed;
-                            block_modified[a] = 1;
-                            for (const auto &part : plan.parts) { block_modified[part.to] = 1; }
+                            block_touched_stamp[a] = current_stamp;
+                            for (const auto &part : plan.parts) { block_touched_stamp[part.to] = current_stamp; }
                         } else {
                             // Rollback if gain degraded
                             for (size_t i = plan.parts.size(); i-- > 0;) {
