@@ -351,21 +351,17 @@ namespace HeiProMap {
                     }
                     const int tid = omp_get_thread_num();
                     auto &eng = *engines[tid];
-                    SpecChain best_sc;
-                    bool has_best = false;
+                    eng.outer_targets.clear();
                     for (const auto &he: eng.get_quotient().neighbors(a)) {
-                        if (he.weight == 0) continue;
-                        const partition_t b = he.target;
-                        SpecChain sc;
-                        if (eng.speculate_chain(a, b, sc)) {
-                            if (!has_best || sc.gain > best_sc.gain) {
-                                best_sc = std::move(sc);
-                                has_best = true;
-                            }
+                        if (he.weight > 0) {
+                            eng.outer_targets.push_back(he.target);
                         }
                     }
-                    if (has_best) {
-                        found[tid].push_back(std::move(best_sc));
+                    for (const partition_t b: eng.outer_targets) {
+                        SpecChain sc;
+                        if (eng.speculate_chain(a, b, sc)) {
+                            found[tid].push_back(std::move(sc));
+                        }
                     }
                 }
                 const f64 t2 = omp_get_wtime();
