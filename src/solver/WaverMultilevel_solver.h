@@ -1377,6 +1377,17 @@ namespace HeiProMap {
                 kway_local_placement(local, nv, h, w, row0, col0, out_vertex, out_w, term_row, term_col, seed, cell);
             } else if (fixed) {
                 fixed_terminal_placement(local, nv, out_vertex, out_w, term_row, term_col, sub_grid, w, cell);
+            } else if (nv <= 4 || h * w <= 1) {
+                // Trivial cell: bypass expensive dense_solve/Cholesky factorization
+                cell.resize(nv);
+                const size_t num_cells = h * w;
+                if (num_cells <= 1) {
+                    std::fill(cell.begin(), cell.end(), 0);
+                } else {
+                    for (size_t i = 0; i < nv; ++i) {
+                        cell[i] = static_cast<partition_t>(i % num_cells);
+                    }
+                }
             } else {
                 SpectralTracker tracker;
                 tracker.set_smoothing(smoothing);
