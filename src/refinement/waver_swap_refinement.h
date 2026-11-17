@@ -40,6 +40,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <omp.h>
 
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
@@ -66,6 +67,7 @@ namespace HeiProMap {
         bool extended = false;   // also consider the neighborhoods of the block's communication partners
         u64 max_rounds = 100;    // rounds over all blocks; stops earlier once a round finds no improvement
         f64 min_gain = 1e-6;     // a swap/move must improve the cost by more than this
+        u64 threads = 1;         // number of worker threads for parallel two-phase refinement
     };
 
     class WaverSwapRefinement {
@@ -175,25 +177,52 @@ namespace HeiProMap {
                 return gain;
             };
 
+            struct CandidateSwap {
+                partition_t p;
+                partition_t q;
+                f64 gain;
+            };
+
+            const int n_threads = std::max(1, static_cast<int>(config.threads));
+
+            struct ThreadScratch {
+                std::vector<partition_t> nbrs;
+                std::vector<bool> seen;
+                std::vector<CandidateSwap> candidates;
+            };
+            std::vector<ThreadScratch> t_sc(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                t_sc[t].seen.assign(k, false);
+            }
+
+            std::vector<char> swapped(k, 0);
+
             const size_t max_rounds = config.max_rounds;
             size_t total_swaps = 0;
             bool progress = true;
             size_t round = 0;
-            std::vector<partition_t> nbrs;
-            std::vector<bool> seen(k, false);
+
             while (progress && round < max_rounds && total_swaps < config.max_pe_swaps) {
                 progress = false;
-                size_t swaps = 0;
+
+                for (int t = 0; t < n_threads; ++t) {
+                    t_sc[t].candidates.clear();
+                }
+
+                // Phase 1: Parallel speculative exploration across all k blocks
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (partition_t p = 0; p < k; ++p) {
-                    if (total_swaps + swaps >= config.max_pe_swaps) break;
                     if (blk_verts[p].empty()) continue;
 
-                    get_candidates(p, nbrs, seen);
+                    const int tid = omp_get_thread_num();
+                    auto &sc = t_sc[tid];
+
+                    get_candidates(p, sc.nbrs, sc.seen);
 
                     partition_t best_q = NO_ID;
                     f64 best_gain = config.min_gain;
 
-                    for (const partition_t q : nbrs) {
+                    for (const partition_t q : sc.nbrs) {
                         if (blk_verts[q].empty()) continue;
 
                         const weight_t wp = p_manager.bweights[p];
@@ -211,34 +240,81 @@ namespace HeiProMap {
                     }
 
                     if (best_q != NO_ID) {
-                        const partition_t q = best_q;
-                        for (const vertex_t u : blk_verts[p]) p_manager.partition[u] = q;
-                        for (const vertex_t v : blk_verts[q]) p_manager.partition[v] = p;
-                        const weight_t wp = p_manager.bweights[p];
-                        const weight_t wq = p_manager.bweights[q];
-                        p_manager.bweights[p] = wq;
-                        p_manager.bweights[q] = wp;
-                        std::swap(blk_verts[p], blk_verts[q]);
-                        // the lists move with the contents; every entry that names p or q is renamed
-                        std::swap(quot[p], quot[q]);
-                        std::vector<partition_t> thirds;
-                        for (const partition_t x : {p, q}) {
-                            for (QEntry &e : quot[x]) {
-                                if (e.block == p) { e.block = q; } else if (e.block == q) { e.block = p; }
-                                else { thirds.push_back(e.block); }
-                            }
-                        }
-                        std::sort(thirds.begin(), thirds.end());
-                        thirds.erase(std::unique(thirds.begin(), thirds.end()), thirds.end());
-                        for (const partition_t b : thirds) {
-                            for (QEntry &f : quot[b]) {
-                                if (f.block == p) { f.block = q; } else if (f.block == q) { f.block = p; }
-                            }
-                        }
-                        swaps++;
-                        progress = true;
+                        sc.candidates.push_back({p, best_q, best_gain});
                     }
                 }
+
+                // Phase 2: Serial merge, sort by gain descending, conflict check and commit
+                std::vector<CandidateSwap> all_candidates;
+                size_t total_cands = 0;
+                for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
+                all_candidates.reserve(total_cands);
+                for (int t = 0; t < n_threads; ++t) {
+                    all_candidates.insert(all_candidates.end(),
+                                          t_sc[t].candidates.begin(),
+                                          t_sc[t].candidates.end());
+                    t_sc[t].candidates.clear();
+                }
+
+                if (all_candidates.empty()) break;
+
+                std::sort(all_candidates.begin(), all_candidates.end(),
+                          [](const CandidateSwap &a, const CandidateSwap &b) {
+                              return a.gain > b.gain; // highest gain first
+                          });
+
+                std::fill(swapped.begin(), swapped.end(), 0);
+                std::vector<partition_t> thirds;
+
+                size_t swaps = 0;
+                for (const auto &cand : all_candidates) {
+                    if (total_swaps + swaps >= config.max_pe_swaps) break;
+
+                    const partition_t p = cand.p;
+                    const partition_t q = cand.q;
+
+                    // If either p or q was already involved in a swap this round, skip to prevent conflict
+                    if (swapped[p] || swapped[q]) continue;
+
+                    // Verify capacity bounds remain satisfied
+                    const weight_t wp = p_manager.bweights[p];
+                    const weight_t wq = p_manager.bweights[q];
+                    if (wq > p_manager.get_lmax(p) || wp > p_manager.get_lmax(q)) continue;
+                    if ((wq < p_manager.get_lmin(p) && wq < wp) || (wp < p_manager.get_lmin(q) && wp < wq)) continue;
+
+                    // Commit swap between p and q
+                    for (const vertex_t u : blk_verts[p]) p_manager.partition[u] = q;
+                    for (const vertex_t v : blk_verts[q]) p_manager.partition[v] = p;
+
+                    p_manager.bweights[p] = wq;
+                    p_manager.bweights[q] = wp;
+                    std::swap(blk_verts[p], blk_verts[q]);
+
+                    // Update quotient graph: swap quot[p] and quot[q], and fix cross-references
+                    std::swap(quot[p], quot[q]);
+                    thirds.clear();
+                    for (const partition_t x : {p, q}) {
+                        for (QEntry &e : quot[x]) {
+                            if (e.block == p) { e.block = q; }
+                            else if (e.block == q) { e.block = p; }
+                            else { thirds.push_back(e.block); }
+                        }
+                    }
+                    std::sort(thirds.begin(), thirds.end());
+                    thirds.erase(std::unique(thirds.begin(), thirds.end()), thirds.end());
+                    for (const partition_t b : thirds) {
+                        for (QEntry &f : quot[b]) {
+                            if (f.block == p) { f.block = q; }
+                            else if (f.block == q) { f.block = p; }
+                        }
+                    }
+
+                    swapped[p] = 1;
+                    swapped[q] = 1;
+                    swaps++;
+                    progress = true;
+                }
+
                 total_swaps += swaps;
                 round++;
             }

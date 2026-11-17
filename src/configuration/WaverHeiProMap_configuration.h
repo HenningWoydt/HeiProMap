@@ -462,6 +462,7 @@ namespace HeiProMap {
             waver_busy_refinement_config.costs = engine_costs;
             waver_smooth_refinement_config.costs = engine_costs;
             waver_smooth_refinement_config.threads = threads;
+            waver_swap_refinement_config.threads = threads;
             waver_chain_refinement_config.threads = threads;
             waver_scatter_refinement_config.threads = threads;
             waver_message_refinement_config.threads = threads;
