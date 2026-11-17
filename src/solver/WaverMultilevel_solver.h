@@ -2301,7 +2301,7 @@ namespace HeiProMap {
                     WaverScatterRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, scatter_cfg,
                                                    ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
                 }
-                if (chain_cfg.enabled) {
+                if (chain_cfg.enabled && (!chain_cfg.finest_topology || d_oracle.depth() == 0)) {
                     WaverChainRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, chain_cfg,
                                                  ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
                 }

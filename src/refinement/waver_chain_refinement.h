@@ -63,6 +63,7 @@ namespace HeiProMap {
         f64 gain_cutoff_fraction = 0.0; // share of the speculated gain left uncommitted (0: replay all; clashes are retried)
         u64 threads = 1;
         bool retry_conflicts = true; // search clashing chains again, serially, in the same round
+        bool finest_topology = false; // run chain refinement only on the finest topology level (depth == 0)
         bool verbose = false;     // print the statistics of every round
     };
 

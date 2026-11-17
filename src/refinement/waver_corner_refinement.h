@@ -532,9 +532,9 @@ namespace HeiProMap {
                 dmsg.assign(K, 0.0);
                 adj.assign(K, {});
                 adjw.assign(K, {});
+                rebuild_members();
                 for (vertex_t u = 0; u < g.n; ++u) {
                     const partition_t a = part[u];
-                    members[a].push_back(u);
                     bw[a] += g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const vertex_t v = g.edges_v[j];
@@ -598,8 +598,42 @@ namespace HeiProMap {
             std::vector<partition_t> blocks_seen;        // scratch
 
             void rebuild_members() {
-                for (auto &m: members) { m.clear(); }
-                for (vertex_t u = 0; u < g.n; ++u) { members[part[u]].push_back(u); }
+                const int n_threads = std::max(1, static_cast<int>(cfg.threads));
+                if (n_threads <= 1) {
+                    for (auto &m: members) { m.clear(); }
+                    for (vertex_t u = 0; u < g.n; ++u) { members[part[u]].push_back(u); }
+                    return;
+                }
+                std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &lc = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        lc[part[u]]++;
+                    }
+                }
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
+                for (u32 p = 0; p < K; ++p) {
+                    u32 tot = 0;
+                    for (int t = 0; t < n_threads; ++t) {
+                        const u32 c = thread_counts[t][p];
+                        thread_counts[t][p] = tot;
+                        tot += c;
+                    }
+                    members[p].resize(tot);
+                }
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &offsets = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        const partition_t p = part[u];
+                        members[p][offsets[p]++] = u;
+                    }
+                }
             }
 
             f64 omega(const u32 p) const { return cfg.weights ? (*cfg.weights)[p] : 1.0; }
