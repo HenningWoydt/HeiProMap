@@ -115,10 +115,32 @@ namespace HeiProMap {
             const size_t W = static_cast<size_t>(d_oracle.current_W());
             const size_t H = (p_manager.get_k() + W - 1) / W;
             const partition_t k = p_manager.get_k();
+            const int n_threads = std::max(1, static_cast<int>(config.threads));
 
             std::vector<std::vector<vertex_t>> blk_verts(k);
-            for (vertex_t u = 0; u < g.n; ++u) {
-                blk_verts[p_manager.partition[u]].push_back(u);
+            {
+                std::vector<std::vector<vertex_t>> thread_blk_verts(n_threads);
+                for (int t = 0; t < n_threads; ++t) {
+                    thread_blk_verts[t].resize(k, 0);
+                }
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &local_cnt = thread_blk_verts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        ++local_cnt[p_manager.partition[u]];
+                    }
+                }
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
+                for (partition_t p = 0; p < k; ++p) {
+                    size_t tot = 0;
+                    for (int t = 0; t < n_threads; ++t) tot += thread_blk_verts[t][p];
+                    blk_verts[p].reserve(tot);
+                }
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    blk_verts[p_manager.partition[u]].push_back(u);
+                }
             }
 
             // The quotient graph: for every block the other blocks it has edges to, with the cost of one hop of that
@@ -128,24 +150,41 @@ namespace HeiProMap {
             struct QEntry { partition_t block; f64 cost; };
             std::vector<std::vector<QEntry>> quot(k);
             {
-                std::vector<f64> weight(k, 0.0);
-                std::vector<char> is_touched(k, 0);
-                std::vector<partition_t> touched;
+                struct QuotThreadScratch {
+                    std::vector<f64> weight;
+                    std::vector<u32> stamp;
+                    std::vector<partition_t> touched;
+                };
+                std::vector<QuotThreadScratch> q_sc(n_threads);
+                for (int t = 0; t < n_threads; ++t) {
+                    q_sc[t].weight.assign(k, 0.0);
+                    q_sc[t].stamp.assign(k, 0);
+                }
+
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (partition_t p = 0; p < k; ++p) {
+                    if (blk_verts[p].empty()) continue;
+                    const int tid = omp_get_thread_num();
+                    auto &sc = q_sc[tid];
+                    const u32 cur_stamp = p + 1;
+
                     for (const vertex_t u : blk_verts[p]) {
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const partition_t nb = p_manager.partition[g.edges_v[j]];
                             if (nb == p) continue;
-                            if (!is_touched[nb]) { is_touched[nb] = 1; touched.push_back(nb); }
-                            weight[nb] += static_cast<f64>(g.edge_w(j));
+                            if (sc.stamp[nb] != cur_stamp) {
+                                sc.stamp[nb] = cur_stamp;
+                                sc.weight[nb] = 0.0;
+                                sc.touched.push_back(nb);
+                            }
+                            sc.weight[nb] += static_cast<f64>(g.edge_w(j));
                         }
                     }
-                    for (const partition_t nb : touched) {
-                        quot[p].push_back({nb, alpha_link + beta_link * weight[nb]});
-                        weight[nb] = 0.0;
-                        is_touched[nb] = 0;
+                    quot[p].reserve(sc.touched.size());
+                    for (const partition_t nb : sc.touched) {
+                        quot[p].push_back({nb, alpha_link + beta_link * sc.weight[nb]});
                     }
-                    touched.clear();
+                    sc.touched.clear();
                 }
             }
 
@@ -182,8 +221,6 @@ namespace HeiProMap {
                 partition_t q;
                 f64 gain;
             };
-
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
 
             struct ThreadScratch {
                 std::vector<partition_t> nbrs;
