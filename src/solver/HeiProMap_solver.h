@@ -446,6 +446,9 @@ namespace HeiProMap {
             for (u64 cycle = 0; cycle < ac.fcycles && graphs.size() == 1; ++cycle) {
                 cycle_rec(true);
             }
+            for (u64 cycle = 0; cycle < ac.perturb_cycles && graphs.size() == 1; ++cycle) {
+                perturbation_step();
+            }
 
             if (ac.final_refine_rounds > 0 && graphs.size() == 1) { final_refinement(); }
         }
@@ -471,6 +474,44 @@ namespace HeiProMap {
                 level_infos[level].oload_partitions = p_manager.n_oload_blocks(level_lmax);
                 level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
                 #endif
+            }
+        }
+
+        // Iterated local search step: save the partition, move random vertices to a neighbouring block, repair and
+        // improve with a V-cycle. The result is kept only if the QAP improved and no block is overloaded.
+        void perturbation_step() {
+            const graph_t &g = graphs[0];
+            const weight_t lmax = std::ceil((1.0 + ac.imbalance) * ((f64) g.g_weight / (f64) ac.k));
+            const weight_t qap_before = get_qap_parallel(g, p_manager, d_oracle, ac.threads);
+            std::vector<partition_t> saved(g.n);
+            for (vertex_t u = 0; u < g.n; ++u) { saved[u] = p_manager[u]; }
+
+            const u64 trials = static_cast<u64>(ac.perturb_strength * static_cast<f64>(g.n));
+            std::vector<partition_t> cand;
+            for (u64 t = 0; t < trials; ++t) {
+                const vertex_t u = static_cast<vertex_t>(random_engine.get_u64() % g.n);
+                const partition_t from = p_manager[u];
+                cand.clear();
+                for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                    const partition_t b = p_manager[g.edges_v[i]];
+                    if (b != from) { cand.push_back(b); }
+                }
+                if (cand.empty()) { continue; }
+                const partition_t to = cand[random_engine.get_u64() % cand.size()];
+                const weight_t w = g.uniform_v_weights ? 1 : g.v_weight(u);
+                if (p_manager.get_bweight(to) + w > lmax) { continue; }
+                p_manager.move_serial(u, w, from, to);
+            }
+
+            v_cycle();
+
+            const weight_t qap_after = get_qap_parallel(g, p_manager, d_oracle, ac.threads);
+            const bool feasible = max(p_manager.get_bweights()) <= lmax;
+            if (!(qap_after < qap_before && feasible)) {
+                p_manager.reset_weights();
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    p_manager.set(u, g.uniform_v_weights ? 1 : g.v_weight(u), saved[u]);
+                }
             }
         }
 

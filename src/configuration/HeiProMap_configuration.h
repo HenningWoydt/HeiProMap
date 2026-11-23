@@ -212,6 +212,8 @@ namespace HeiProMap {
             // optional
             {"--hm-level", "", "Level of hierarchical multisection.", "0", "", false},
             {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
+            {"--perturb-cycles", "", "Perturbation steps after the V-cycles: move a random fraction of the boundary vertices, run a V-cycle, keep the result only if the QAP improved. 0 = off.", "0", "", false},
+            {"--perturb-strength", "", "Fraction of the vertices that are tried to be moved to a neighbouring block by a perturbation step.", "0.01", "", false},
             {"--vcycles", "", "Number of V-cycles after the first multilevel cycle (re-coarsening restricted to the current partition), 0 = off.", "0", "", false},
             {"--fcycles", "", "Number of F-cycles after the V-cycles (recursive partition restricted re-coarsening: every level is descended twice, the second time with a V-cycle), 0 = off.", "0", "", false},
             {"--final-refine-rounds", "", "Extra refinement passes of the finest level after the uncoarsening, 0 = off.", "0", "", false},
@@ -341,6 +343,8 @@ namespace HeiProMap {
 
         u64 initial_c = 64;
         u64 fcycles = 0; // extra F-cycles
+        u64 perturb_cycles = 0;
+        f64 perturb_strength = 0.01;
         u64 vcycles = 0; // extra V-cycles (partition restricted re-coarsening + refinement)
         u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
         f64 final_refine_gain = 0.001;
@@ -540,6 +544,8 @@ namespace HeiProMap {
             if (is_set("--fcycles")) {
                 fcycles = std::stoull(get("--fcycles"));
             }
+            if (is_set("--perturb-cycles")) { perturb_cycles = std::stoull(get("--perturb-cycles")); }
+            if (is_set("--perturb-strength")) { perturb_strength = std::stod(get("--perturb-strength")); }
             if (is_set("--vcycles")) {
                 vcycles = std::stoull(get("--vcycles"));
             }
@@ -957,6 +963,9 @@ namespace HeiProMap {
         void set_strong() {
             config_name = "strong";
             initial_c = 32;
+            vcycles = 1;
+            perturb_cycles = 4;
+            perturb_strength = 0.2;
 
             // set GPA matching algorithm
             coarsening_algorithm_string = "size-constrained-lp";
