@@ -438,11 +438,24 @@ namespace HeiProMap {
             level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
             #endif
 
+            uncoarsen(level);
+
+            for (u64 cycle = 0; cycle < ac.vcycles && graphs.size() == 1; ++cycle) {
+                v_cycle();
+            }
+            for (u64 cycle = 0; cycle < ac.fcycles && graphs.size() == 1; ++cycle) {
+                cycle_rec(true);
+            }
+
+            if (ac.final_refine_rounds > 0 && graphs.size() == 1) { final_refinement(); }
+        }
+
+        void uncoarsen(u64 level) {
             while (!mappings.empty()) {
                 level -= 1;
 
-                level_imbalance = ac.imbalance;
-                level_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
+                const f64 level_imbalance = ac.imbalance;
+                [[maybe_unused]] const weight_t level_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
                 uncontraction(level);
 
                 rebalancing(level, level_imbalance);
@@ -459,8 +472,46 @@ namespace HeiProMap {
                 level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
                 #endif
             }
+        }
 
-            if (ac.final_refine_rounds > 0 && graphs.size() == 1) { final_refinement(); }
+        // One V-cycle: coarsen the finest graph again, but only merge vertices of the same block of the current
+        // partition, so the partition carries over to the coarsest level unchanged; then refine while uncoarsening.
+        void v_cycle() { cycle_rec(false); }
+
+        // V-cycle (f = false) or F-cycle (f = true) on the top graph of the stack, which carries the current partition.
+        // The F-cycle descends twice per level: first recursively with an F-cycle, then (after refining, with the
+        // improved partition) coarsens again and recurses with a V-cycle.
+        void cycle_rec(const bool f) {
+            const u64 level = graphs.size() - 1;
+            const f64 level_imbalance = ac.imbalance;
+            const u64 passes = f ? 2 : 1;
+
+            for (u64 pass = 0; pass < passes; ++pass) {
+                bool base = graphs.back().n <= ac.k * ac.initial_c;
+                if (!base) {
+                    #if ENABLE_PROFILER
+                    while (level_infos.size() <= level) { level_infos.emplace_back(); }
+                    #endif
+                    coarsening(level, level_imbalance);
+                    contraction(level);
+                    if (graphs.back().n == graphs[graphs.size() - 2].n) {
+                        graphs.pop_back();
+                        mappings.pop_back();
+                        base = true;
+                    }
+                }
+                if (base) {
+                    build_partition_state(false);
+                    rebalancing(level, level_imbalance);
+                    refinement(level, level_imbalance);
+                    return;
+                }
+                p_manager.contract(mappings.back());
+                cycle_rec(f && pass == 0);
+                uncontraction(level);
+                rebalancing(level, level_imbalance);
+                refinement(level, level_imbalance);
+            }
         }
 
         // repeats the refinement of the finest level while it still improves the QAP by at least final_refine_gain
@@ -502,7 +553,17 @@ namespace HeiProMap {
                     greedy_partition(graphs.back(), d_oracle, level_imbalance, ac.seed, p_manager, vertices);
                 }
 
-                // initialize boundary vertices and quotient graph
+                build_partition_state(true);
+            }
+            auto ep = get_time_point();
+            initial_partitioning_ms += get_milli_seconds(sp, ep);
+
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, !ac.simple_refinement, !ac.simple_refinement));
+        }
+
+        // block weights, boundary vertices and quotient graph of the current (coarsest level) partition
+        void build_partition_state(const bool record_initial) {
+            {
                 HEIPROMAP_PROFILE_SCOPE("partition", "misc", "initialize_datastructures");
                 p_manager.reset_weights();
                 // flat k-way partition: every block is a PE (level 0), the matchers only visit active blocks
@@ -541,13 +602,11 @@ namespace HeiProMap {
                     }
                 }
 
-                initial_qap = get_qap_parallel(graphs.back(), p_manager, d_oracle, ac.threads);
-                initial_max_block_weight = max(p_manager.get_bweights());
+                if (record_initial) {
+                    initial_qap = get_qap_parallel(graphs.back(), p_manager, d_oracle, ac.threads);
+                    initial_max_block_weight = max(p_manager.get_bweights());
+                }
             }
-            auto ep = get_time_point();
-            initial_partitioning_ms += get_milli_seconds(sp, ep);
-
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, !ac.simple_refinement, !ac.simple_refinement));
         }
 
         void coarsening(const u64 level, f64 level_imbalance) {

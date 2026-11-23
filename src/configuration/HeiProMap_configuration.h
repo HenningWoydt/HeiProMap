@@ -212,6 +212,8 @@ namespace HeiProMap {
             // optional
             {"--hm-level", "", "Level of hierarchical multisection.", "0", "", false},
             {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
+            {"--vcycles", "", "Number of V-cycles after the first multilevel cycle (re-coarsening restricted to the current partition), 0 = off.", "0", "", false},
+            {"--fcycles", "", "Number of F-cycles after the V-cycles (recursive partition restricted re-coarsening: every level is descended twice, the second time with a V-cycle), 0 = off.", "0", "", false},
             {"--final-refine-rounds", "", "Extra refinement passes of the finest level after the uncoarsening, 0 = off.", "0", "", false},
             {"--final-refine-gain", "", "Stop the extra passes when the relative QAP gain of a pass is below this.", "0.001", "", false},
             {"--final-refine-mode", "", "Refiners of the extra passes: 0 all, 1 label propagation only, 2 quotient graph only.", "0", "", false},
@@ -338,6 +340,8 @@ namespace HeiProMap {
         u64 hm_level = 0;
 
         u64 initial_c = 64;
+        u64 fcycles = 0; // extra F-cycles
+        u64 vcycles = 0; // extra V-cycles (partition restricted re-coarsening + refinement)
         u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
         f64 final_refine_gain = 0.001;
         u64 final_refine_mode = 0; // 0 = all refiners, 1 = label propagation only, 2 = quotient graph only
@@ -532,6 +536,12 @@ namespace HeiProMap {
 
             if (is_set("--ggg-tries")) {
                 ggg_tries = std::stoull(get("--ggg-tries"));
+            }
+            if (is_set("--fcycles")) {
+                fcycles = std::stoull(get("--fcycles"));
+            }
+            if (is_set("--vcycles")) {
+                vcycles = std::stoull(get("--vcycles"));
             }
             if (is_set("--final-refine-rounds")) {
                 final_refine_rounds = std::stoull(get("--final-refine-rounds"));
