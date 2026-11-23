@@ -40,12 +40,15 @@
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <malloc.h>
 #include <omp.h>
 
 #include "../definitions.h"
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/aligned_array.h"
+#include "../utility/memory_pool.h"
 #include "../utility/profiler.h"
 
 namespace HeiProMap {
@@ -345,16 +348,17 @@ namespace HeiProMap {
                            const f64 alpha_end,
                            const f64 beta_end,
                            const f64 alpha_link,
-                           const f64 beta_link) {
+                           const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
                 refine_sequential(g, p_manager, bv_manager, d_oracle, config,
-                                  alpha_end, beta_end, alpha_link, beta_link);
+                                  alpha_end, beta_end, alpha_link, beta_link, pool);
                 return;
             }
             refine_parallel(g, p_manager, bv_manager, d_oracle, config,
-                            alpha_end, beta_end, alpha_link, beta_link, n_threads);
+                            alpha_end, beta_end, alpha_link, beta_link, n_threads, pool);
         }
 
     private:
@@ -378,7 +382,8 @@ namespace HeiProMap {
                                     const f64 beta_end,
                                     const f64 alpha_link,
                                     const f64 beta_link,
-                                    const int n_threads) {
+                                    const int n_threads,
+                                    MemoryPool *pool = nullptr) {
             const partition_t k = p_manager.get_k();
 
             weight_t min_vw = 1;
@@ -396,31 +401,46 @@ namespace HeiProMap {
             }
 
             struct ThreadScratch {
-                std::vector<bool> in_group;
+                AlignedArray<char> in_group;
                 std::vector<std::vector<vertex_t>> groups;
                 std::vector<partition_t> targets;
-                std::vector<int32_t> slot_of;
+                AlignedArray<int32_t> slot_of;
                 std::vector<char> group_valid;
-                std::vector<u64> seen_stamp;
+                AlignedArray<u64> seen_stamp;
                 u64 stamp = 0;
                 std::vector<std::pair<partition_t, weight_t>> ext_neighbors;
-                std::vector<weight_t> tmp_weight;
-                std::vector<char> tmp_seen;
-                std::vector<int32_t> ext_slot;
+                AlignedArray<weight_t> tmp_weight;
+                AlignedArray<char> tmp_seen;
+                AlignedArray<int32_t> ext_slot;
                 std::vector<f64> ext_h;
                 std::vector<char> ext_removed;
                 std::vector<partition_t> dirty;
                 std::vector<CandidateGroupMove> local_moves;
+
+                void release_memory() {
+                    in_group.free_memory();
+                    slot_of.free_memory();
+                    seen_stamp.free_memory();
+                    tmp_weight.free_memory();
+                    tmp_seen.free_memory();
+                    ext_slot.free_memory();
+                }
             };
 
             std::vector<ThreadScratch> t_sc(n_threads);
             for (int t = 0; t < n_threads; ++t) {
-                t_sc[t].in_group.assign(g.n, false);
-                t_sc[t].tmp_weight.assign(k, 0);
-                t_sc[t].tmp_seen.assign(k, 0);
-                t_sc[t].ext_slot.assign(k, -1);
-                t_sc[t].slot_of.assign(k, -1);
-                t_sc[t].seen_stamp.assign(k, 0);
+                t_sc[t].in_group.set_pool(pool);
+                t_sc[t].in_group.initialize(g.n, 0);
+                t_sc[t].tmp_weight.set_pool(pool);
+                t_sc[t].tmp_weight.initialize(k, 0);
+                t_sc[t].tmp_seen.set_pool(pool);
+                t_sc[t].tmp_seen.initialize(k, 0);
+                t_sc[t].ext_slot.set_pool(pool);
+                t_sc[t].ext_slot.initialize(k, -1);
+                t_sc[t].slot_of.set_pool(pool);
+                t_sc[t].slot_of.initialize(k, -1);
+                t_sc[t].seen_stamp.set_pool(pool);
+                t_sc[t].seen_stamp.initialize(k, 0);
             }
 
             std::vector<u64> last_touched(k, 0);
@@ -742,6 +762,10 @@ namespace HeiProMap {
                               << ", committed moves " << n_moves << std::endl;
                 }
             }
+            for (int t = 0; t < n_threads; ++t) {
+                t_sc[t].release_memory();
+            }
+            malloc_trim(0);
         }
 
         template<typename DistanceOracleT>
@@ -753,7 +777,8 @@ namespace HeiProMap {
                            const f64 alpha_end,
                            const f64 beta_end,
                            const f64 alpha_link,
-                           const f64 beta_link) {
+                           const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "refine");
 
             const partition_t k = p_manager.get_k();

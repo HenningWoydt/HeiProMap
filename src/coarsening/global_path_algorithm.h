@@ -33,6 +33,7 @@
 #include <vector>
 #include <cmath>
 #include <omp.h>
+#include <malloc.h>
 
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
@@ -154,7 +155,12 @@ namespace HeiProMap {
             path_length.free_memory();
             for (auto &ti : m_thread_infos) {
                 ti.dp.free_memory();
+                std::vector<EdgeUVW>().swap(ti.local_edges);
             }
+            std::vector<vertex_t>().swap(cycles);
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
         }
 
         void initialize(const vertex_t t_n,
@@ -183,7 +189,7 @@ namespace HeiProMap {
             size_t edges_per_thread = (m_m / m_threads) + 1;
             for (u64 i = 0; i < m_threads; ++i) {
                 m_thread_infos[i].local_edges.reserve(edges_per_thread);
-                m_thread_infos[i].dp.initialize(m_n);
+                m_thread_infos[i].dp.initialize(std::min<size_t>(m_n, 4096));
             }
         }
 
@@ -213,7 +219,7 @@ namespace HeiProMap {
             path_id.initialize(g.n);
             path_length.initialize(g.n);
             for (u64 i = 0; i < m_threads; ++i) {
-                m_thread_infos[i].dp.initialize(g.n);
+                m_thread_infos[i].dp.initialize(std::min<size_t>(g.n, 4096));
             }
 
             switch (config->rating_function) {
@@ -288,6 +294,12 @@ namespace HeiProMap {
             sort_and_shuffle_ratings();
             init_paths(g);
             extract_paths(g, global_min_rating, global_max_rating);
+
+            // Free local_edges vectors immediately: edge extraction is complete and they are not needed for DP solving
+            for (u64 i = 0; i < m_threads; ++i) {
+                std::vector<EdgeUVW>().swap(m_thread_infos[i].local_edges);
+            }
+
             solve_all_paths(g, matching);
 
             if ((f64) matching.size() * 2 < config->two_hop_threshold * (f64) g.n) {
@@ -543,6 +555,9 @@ namespace HeiProMap {
             }
 
             auto &ti = m_thread_infos[thread_id];
+            if (length + 2 > ti.dp.size()) {
+                ti.dp.initialize(std::max<size_t>(length + 2, ti.dp.size() * 2));
+            }
             vertex_t v1 = u, v2, v3;
             f32 w;
             s64 i = 0;

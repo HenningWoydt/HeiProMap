@@ -206,7 +206,10 @@ namespace HeiProMap {
                 f64 delta = 0.0; // objective delta (< 0 is improvement)
             };
 
-            std::vector<std::vector<vertex_t>> members(K);
+            AlignedArray<size_t> member_offsets;
+            member_offsets.initialize(K + 1);
+            AlignedArray<vertex_t> member_verts;
+            member_verts.initialize(g.n);
 
             struct ThreadScratch {
                 std::vector<partition_t> blocks;
@@ -344,9 +347,39 @@ namespace HeiProMap {
             u64 total_moves = 0;
             for (u64 round = 0; round < cfg.max_rounds; ++round) {
                 const f64 before_round = current_objective;
-                #pragma omp parallel for schedule(static) num_threads(n_threads)
-                for (u32 p = 0; p < K; ++p) { members[p].clear(); }
-                for (vertex_t u = 0; u < g.n; ++u) { members[part[u]].push_back(u); }
+                std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &lc = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        lc[part[u]]++;
+                    }
+                }
+                size_t prefix = 0;
+                for (u32 p = 0; p < K; ++p) {
+                    member_offsets[p] = prefix;
+                    u32 tot = 0;
+                    for (int t = 0; t < n_threads; ++t) {
+                        const u32 c = thread_counts[t][p];
+                        thread_counts[t][p] = prefix + tot;
+                        tot += c;
+                    }
+                    prefix += tot;
+                }
+                member_offsets[K] = prefix;
+
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &offsets = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        const partition_t p = part[u];
+                        member_verts[offsets[p]++] = u;
+                    }
+                }
 
                 f64 swap_cutoff = 1e300;
                 if (cfg.swap_top < 1.0) {
@@ -390,8 +423,10 @@ namespace HeiProMap {
                     if (!pe_active[a]) continue;
                     const int tid = omp_get_thread_num();
                     ThreadScratch &sc = t_scratch[tid];
-                    const auto &mine = members[a];
-                    for (const vertex_t u: mine) {
+                    const size_t start_idx = member_offsets[a];
+                    const size_t end_idx = member_offsets[a + 1];
+                    for (size_t mi = start_idx; mi < end_idx; ++mi) {
+                        const vertex_t u = member_verts[mi];
                         if (part[u] != a) continue;
                         sc.targets.clear();
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -499,7 +534,8 @@ namespace HeiProMap {
             const u32 K;
             const weight_t lmax;
             const WaverCornerRefinementConfiguration &cfg;
-            std::vector<std::vector<vertex_t> > members; // vertices of a PE (may hold stale entries)
+            AlignedArray<size_t> member_offsets; // size K+1
+            AlignedArray<vertex_t> member_verts; // size g.n
             std::unordered_map<u64, s64> pair_weight;    // cut weight between two PEs (key a * K + b, a < b)
             std::vector<f64> msgsum, cutw, internal, load;
             std::vector<std::vector<u32> > adj;          // the PEs each PE has a message with
@@ -517,7 +553,8 @@ namespace HeiProMap {
             State(const CSRGraph &t_g, std::vector<partition_t> &t_part, const u32 t_K, const weight_t t_lmax,
                   const WaverCornerRefinementConfiguration &t_cfg)
                 : g(t_g), part(t_part), K(t_K), lmax(t_lmax), cfg(t_cfg) {
-                members.resize(K);
+                member_offsets.initialize(K + 1);
+                member_verts.initialize(g.n);
                 if (cfg.power >= 1.0 && cfg.power <= 16.0 && cfg.power == std::floor(cfg.power)) { int_power = static_cast<int>(cfg.power); }
                 smooth_table.resize(4096);
                 for (size_t w = 1; w < smooth_table.size(); ++w) { smooth_table[w] = 1.0 - std::exp(-static_cast<f64>(w) / cfg.tau); }
@@ -599,11 +636,6 @@ namespace HeiProMap {
 
             void rebuild_members() {
                 const int n_threads = std::max(1, static_cast<int>(cfg.threads));
-                if (n_threads <= 1) {
-                    for (auto &m: members) { m.clear(); }
-                    for (vertex_t u = 0; u < g.n; ++u) { members[part[u]].push_back(u); }
-                    return;
-                }
                 std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
                 #pragma omp parallel num_threads(n_threads)
                 {
@@ -614,16 +646,19 @@ namespace HeiProMap {
                         lc[part[u]]++;
                     }
                 }
-                #pragma omp parallel for schedule(static) num_threads(n_threads)
+                size_t prefix = 0;
                 for (u32 p = 0; p < K; ++p) {
+                    member_offsets[p] = prefix;
                     u32 tot = 0;
                     for (int t = 0; t < n_threads; ++t) {
                         const u32 c = thread_counts[t][p];
-                        thread_counts[t][p] = tot;
+                        thread_counts[t][p] = prefix + tot;
                         tot += c;
                     }
-                    members[p].resize(tot);
+                    prefix += tot;
                 }
+                member_offsets[K] = prefix;
+
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
@@ -631,7 +666,7 @@ namespace HeiProMap {
                     #pragma omp for schedule(static)
                     for (vertex_t u = 0; u < g.n; ++u) {
                         const partition_t p = part[u];
-                        members[p][offsets[p]++] = u;
+                        member_verts[offsets[p]++] = u;
                     }
                 }
             }
@@ -799,9 +834,11 @@ namespace HeiProMap {
             u64 sweep_pe(const u32 a) {
                 u64 moves = 0;
                 std::vector<u32> touched;
-                std::vector<vertex_t> mine = members[a];
+                const size_t start_idx = member_offsets[a];
+                const size_t end_idx = member_offsets[a + 1];
                 std::vector<partition_t> targets;
-                for (const vertex_t u: mine) {
+                for (size_t mi = start_idx; mi < end_idx; ++mi) {
+                    const vertex_t u = member_verts[mi];
                     if (part[u] != a) { continue; }
                     targets.clear();
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {

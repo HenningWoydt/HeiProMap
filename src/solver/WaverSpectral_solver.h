@@ -36,7 +36,7 @@ namespace HeiProMap {
         SpectralTracker spectral; // the spectral solution, one level per graph of the hierarchy
 
     public:
-        WaverSpectralSolver(graph_t &&g, graph_t &&t_topology, const WaverHeiProMapConfiguration &t_ac)
+        WaverSpectralSolver(graph_t &&g, graph_t &&t_topology, const WaverHeiProMapConfiguration &t_ac, MemoryPool *t_pool = nullptr)
             : WaverSolverBase(std::move(g), std::move(t_topology), t_ac) {
             SpectralSmoothing smoothing = ac.spectral_smoothing;
             smoothing.threads = static_cast<int>(ac.threads);

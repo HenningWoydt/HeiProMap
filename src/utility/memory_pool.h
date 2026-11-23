@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <vector>
+#include <unordered_map>
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
@@ -45,6 +46,7 @@ namespace HeiProMap {
 
         std::vector<FreeBlock> m_free_list;
         std::vector<void *> m_all_allocations;
+        std::unordered_map<void *, size_t> m_active_blocks;
         size_t m_total_allocated = 0;
         size_t m_total_in_use = 0;
         size_t m_peak_in_use = 0;
@@ -84,6 +86,7 @@ namespace HeiProMap {
                 size_t block_size = m_free_list[best_idx].size_bytes;
                 m_free_list[best_idx] = m_free_list.back();
                 m_free_list.pop_back();
+                m_active_blocks[ptr] = block_size;
                 m_total_in_use += block_size;
                 m_peak_in_use = std::max(m_peak_in_use, m_total_in_use);
                 return ptr;
@@ -92,6 +95,7 @@ namespace HeiProMap {
             // No suitable block found, allocate new
             void *ptr = aligned_alloc(64, size_bytes);
             m_all_allocations.push_back(ptr);
+            m_active_blocks[ptr] = size_bytes;
             m_total_allocated += size_bytes;
             m_total_in_use += size_bytes;
             m_peak_in_use = std::max(m_peak_in_use, m_total_in_use);
@@ -99,12 +103,18 @@ namespace HeiProMap {
         }
 
         void give_back(void *ptr, size_t size_bytes) {
-            size_bytes = round_up_64(size_bytes);
-            if (ptr == nullptr || size_bytes == 0) return;
+            if (ptr == nullptr) return;
 
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_free_list.push_back({ptr, size_bytes});
-            m_total_in_use -= size_bytes;
+            size_t block_size = round_up_64(size_bytes);
+            auto it = m_active_blocks.find(ptr);
+            if (it != m_active_blocks.end()) {
+                block_size = it->second;
+                m_active_blocks.erase(it);
+            }
+
+            m_free_list.push_back({ptr, block_size});
+            m_total_in_use -= block_size;
         }
 
         size_t total_allocated() const { return m_total_allocated; }

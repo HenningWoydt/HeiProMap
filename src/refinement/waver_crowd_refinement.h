@@ -76,8 +76,9 @@ namespace HeiProMap {
         public:
             CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                         const WaverCrowdRefinementConfiguration &t_crowd,
-                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link),
+                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                        MemoryPool *t_pool = nullptr)
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool),
                   crowd(t_crowd) {
                 W = static_cast<int64_t>(t_oracle.current_W());
                 H = (static_cast<int64_t>(this->k) + W - 1) / W;
@@ -366,12 +367,13 @@ namespace HeiProMap {
         template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
                            const DistanceOracleT &d_oracle, const WaverCrowdRefinementConfiguration &config,
-                           const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link) {
+                           const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverCrowdRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
                 CrowdEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                             alpha_end, beta_end, alpha_link, beta_link).run();
+                                             alpha_end, beta_end, alpha_link, beta_link, pool).run();
                 return;
             }
 
@@ -379,7 +381,7 @@ namespace HeiProMap {
             std::vector<CrowdEngine<DistanceOracleT>*> engines(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 engines[t] = new CrowdEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                              alpha_end, beta_end, alpha_link, beta_link);
+                                                              alpha_end, beta_end, alpha_link, beta_link, pool);
             }
 
             engines[0]->init_cover();
@@ -515,15 +517,17 @@ namespace HeiProMap {
                 if (round + 1 < config.max_rounds) {
                     const auto &updated_cover = engines[0]->get_cover();
                     for (int t = 1; t < n_threads; ++t) {
-                        delete engines[t];
-                        engines[t] = new CrowdEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                                      alpha_end, beta_end, alpha_link, beta_link);
+                        engines[t]->reset_quotient();
                         engines[t]->set_cover(updated_cover);
                     }
                 }
             }
 
-            for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
+            for (int t = 0; t < n_threads; ++t) {
+                engines[t]->release_memory();
+                delete engines[t];
+            }
+            malloc_trim(0);
         }
     };
 } // namespace HeiProMap

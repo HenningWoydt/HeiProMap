@@ -83,6 +83,7 @@ namespace HeiProMap {
         vertex_t m_m = 0;
         partition_t m_k = 0;
         u64 m_threads = 1;
+        MemoryPool *m_pool = nullptr;
         mutable RandomEngine random_engine;
         bool m_nearest = false; // an overloaded block with no neighbor with room sends to the nearest block with room
 
@@ -96,21 +97,24 @@ namespace HeiProMap {
         void initialize(const vertex_t t_n,
                         const vertex_t t_m,
                         const partition_t t_k,
-                        const u64 seed) {
-            initialize(t_n, t_m, t_k, 1, seed);
+                        const u64 seed,
+                        MemoryPool *pool = nullptr) {
+            initialize(t_n, t_m, t_k, 1, seed, pool);
         }
 
         void initialize(const vertex_t t_n,
                         const vertex_t t_m,
                         const partition_t t_k,
                         const u64 t_threads,
-                        const u64 seed) {
+                        const u64 seed,
+                        MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("rebalance", "Rebalancer", "initialize");
 
             m_n = t_n;
             m_m = t_m;
             m_k = t_k;
             m_threads = t_threads;
+            m_pool = pool;
             random_engine = RandomEngine(seed);
         }
 
@@ -227,20 +231,20 @@ namespace HeiProMap {
             const char *tag = last_layer ? "LL-Rebalancer" : "Rebalancer";
             HEIPROMAP_PROFILE_SCOPE("rebalance", tag, "allocate");
 
-            AlignedArray<vertex_t> boundary;
+            AlignedArray<vertex_t> boundary(m_pool);
             boundary.initialize(g.n);
             size_t boundary_size = 0;
 
-            AlignedArray<RebalancerMove> moves;
+            AlignedArray<RebalancerMove> moves(m_pool);
             std::priority_queue<RebalancerMove> global_queue;
 
-            AlignedArray<u64> offsets;
+            AlignedArray<u64> offsets(m_pool);
             offsets.initialize(m_k + 1);
             size_t offsets_size = 0;
-            AlignedArray<u64> cursor;
+            AlignedArray<u64> cursor(m_pool);
             cursor.initialize(m_k + 1);
 
-            AlignedArray<u64> state_ids;
+            AlignedArray<u64> state_ids(m_pool);
             state_ids.initialize(g.n, 0);
 
             auto compute_move = [&](vertex_t u, u64 sid) -> RebalancerMove {

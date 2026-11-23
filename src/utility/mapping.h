@@ -39,9 +39,12 @@ namespace HeiProMap {
         AlignedArray<vertex_t> map;
 
     public:
-        explicit Mapping() = default;
+        explicit Mapping(MemoryPool *pool = nullptr) : map(pool) {}
 
-        void initialize(vertex_t n) {
+        void set_pool(MemoryPool *pool) { map.set_pool(pool); }
+
+        void initialize(vertex_t n, MemoryPool *pool = nullptr) {
+            if (pool) map.set_pool(pool);
             old_n = n;
             map.initialize(n);
         }

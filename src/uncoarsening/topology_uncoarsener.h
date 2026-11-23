@@ -37,8 +37,10 @@
 #include "../definitions.h"
 #include "../distance_oracles/grid_distance_oracle.h"
 #include "../rebalance/empty_block_diffusion.h"
+#include "../utility/aligned_array.h"
 #include "../utility/grid_utils.h"
 #include "../utility/mapping.h"
+#include "../utility/memory_pool.h"
 
 namespace HeiProMap {
     // Expands a partition from a coarse topology level to the next finer one. Every graph vertex of a coarse
@@ -74,11 +76,15 @@ namespace HeiProMap {
                             PartitionManager &t_p_manager,
                             const GridDistanceOracle &t_oracle,
                             const CostParams &t_costs,
-                            const std::vector<std::vector<partition_t> > &t_coarse_to_fine)
+                            const std::vector<std::vector<partition_t> > &t_coarse_to_fine,
+                            MemoryPool *t_pool = nullptr)
             : g(t_g), p_manager(t_p_manager), oracle(t_oracle), costs(t_costs),
               coarse_to_fine(t_coarse_to_fine),
               coarse_k(static_cast<partition_t>(t_coarse_to_fine.size())),
-              fine_k(t_oracle.current_k()) {}
+              fine_k(t_oracle.current_k()),
+              m_pool(t_pool),
+              blk_head(t_pool),
+              blk_next(t_pool) {}
 
         // old_partition[u]: coarse cell of vertex u.
         void run(const std::vector<partition_t> &old_partition) {
@@ -101,24 +107,30 @@ namespace HeiProMap {
         const std::vector<std::vector<partition_t> > &coarse_to_fine;
         partition_t coarse_k;
         partition_t fine_k;
+        MemoryPool *m_pool = nullptr;
 
-        // blk_verts[b]: vertices assigned to fine cell b (may contain stale entries; check p_manager.partition).
-        std::vector<std::vector<vertex_t> > blk_verts;
+        // Linked list of vertices per fine cell backed by MemoryPool
+        AlignedArray<vertex_t> blk_head;
+        AlignedArray<vertex_t> blk_next;
 
         void repair() {
             steal_for_empty_cells();
             avalanche_into_empty_cells();
             evacuate_islands();
             optimize_sibling_permutations();
-            EmptyBlockDiffusion::diffuse(g, p_manager, static_cast<size_t>(oracle.current_W()));
+            EmptyBlockDiffusion::diffuse(g, p_manager, static_cast<size_t>(oracle.current_W()), true, m_pool);
+            blk_head.free_memory();
+            blk_next.free_memory();
         }
 
         // Takes the assignment of the caller as it is, without looking at the capacities.
         void adopt(const std::vector<partition_t> &assignment) {
-            blk_verts.assign(fine_k, {});
+            blk_head.initialize(fine_k, NO_ID);
+            blk_next.initialize(g.n, NO_ID);
             for (vertex_t u = 0; u < g.n; ++u) {
                 p_manager.set(u, g.v_weight(u), assignment[u]);
-                blk_verts[assignment[u]].push_back(u);
+                blk_next[u] = blk_head[assignment[u]];
+                blk_head[assignment[u]] = u;
             }
         }
 
@@ -129,7 +141,8 @@ namespace HeiProMap {
                 p_manager.partition[u] = NO_ID;
             }
 
-            blk_verts.assign(fine_k, {});
+            blk_head.initialize(fine_k, NO_ID);
+            blk_next.initialize(g.n, NO_ID);
 
             for (vertex_t u = 0; u < g.n; ++u) {
                 const auto &fine_blocks = coarse_to_fine[old_partition[u]];
@@ -198,7 +211,8 @@ namespace HeiProMap {
                 }
 
                 p_manager.set(u, u_weight, best);
-                blk_verts[best].push_back(u);
+                blk_next[u] = blk_head[best];
+                blk_head[best] = u;
             }
 
         }
@@ -222,13 +236,16 @@ namespace HeiProMap {
 
                     for (const partition_t s: siblings) {
                         if (s == e) { continue; }
-                        for (const vertex_t u: blk_verts[s]) {
-                            if (p_manager.partition[u] != s) { continue; } // already moved
-                            if (g.v_weight(u) > p_manager.get_lmax(e)) { continue; }
+                        vertex_t u = blk_head[s];
+                        while (u != NO_ID) {
+                            const vertex_t curr_u = u;
+                            u = blk_next[u];
+                            if (p_manager.partition[curr_u] != s) { continue; } // already moved
+                            if (g.v_weight(curr_u) > p_manager.get_lmax(e)) { continue; }
 
-                            // hop-cost delta for moving u from s to e
+                            // hop-cost delta for moving curr_u from s to e
                             f64 delta = 0.0;
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            for (size_t j = g.neighborhoods[curr_u]; j < g.neighborhoods[curr_u + 1]; ++j) {
                                 const partition_t vb = p_manager.partition[g.edges_v[j]];
                                 if (vb == NO_ID || vb == s || vb == e) { continue; }
                                 const f64 w = static_cast<f64>(g.edge_w(j));
@@ -239,7 +256,7 @@ namespace HeiProMap {
 
                             if (delta < best_delta) {
                                 best_delta = delta;
-                                best_u = u;
+                                best_u = curr_u;
                                 best_donor = s;
                             }
                         }
@@ -252,7 +269,8 @@ namespace HeiProMap {
                     p_manager.bweights[best_donor] -= uw;
                     p_manager.partition[best_u] = e;
                     p_manager.bweights[e] += uw;
-                    blk_verts[e].push_back(best_u);
+                    blk_next[best_u] = blk_head[e];
+                    blk_head[e] = best_u;
                 }
             }
 
@@ -303,7 +321,10 @@ namespace HeiProMap {
                     std::vector<partition_t> sg_target;
                     std::vector<weight_t> sg_weight;
 
-                    for (const vertex_t u: blk_verts[donor]) {
+                    vertex_t u_walk = blk_head[donor];
+                    while (u_walk != NO_ID) {
+                        const vertex_t u = u_walk;
+                        u_walk = blk_next[u_walk];
                         if (p_manager.partition[u] != donor) { continue; }
                         const weight_t uw = g.v_weight(u);
                         partition_t ext_tgts[256];
@@ -357,7 +378,8 @@ namespace HeiProMap {
                         p_manager.bweights[donor] -= uw;
                         p_manager.partition[u] = hole;
                         p_manager.bweights[hole] += uw;
-                        blk_verts[hole].push_back(u);
+                        blk_next[u] = blk_head[hole];
+                        blk_head[hole] = u;
                     }
 
                     if (p_manager.bweights[donor] > 0) { break; }
@@ -425,13 +447,17 @@ namespace HeiProMap {
                         }
                     }
                     if (target == NO_ID) { continue; }
-                    for (const vertex_t u: blk_verts[b]) {
+                    vertex_t u_walk = blk_head[b];
+                    while (u_walk != NO_ID) {
+                        const vertex_t u = u_walk;
+                        u_walk = blk_next[u_walk];
                         if (p_manager.partition[u] != b) { continue; }
                         const weight_t uw = g.v_weight(u);
                         p_manager.bweights[b] -= uw;
                         p_manager.partition[u] = target;
                         p_manager.bweights[target] += uw;
-                        blk_verts[target].push_back(u);
+                        blk_next[u] = blk_head[target];
+                        blk_head[target] = u;
                     }
                 }
             }
@@ -468,10 +494,12 @@ namespace HeiProMap {
                 std::vector<std::vector<vertex_t>> sib_verts(ns);
                 std::vector<weight_t> sib_weights(ns);
                 for (size_t i = 0; i < ns; ++i) {
-                    for (const vertex_t u : blk_verts[siblings[i]]) {
+                    vertex_t u = blk_head[siblings[i]];
+                    while (u != NO_ID) {
                         if (p_manager.partition[u] == siblings[i]) {
                             sib_verts[i].push_back(u);
                         }
+                        u = blk_next[u];
                     }
                     sib_weights[i] = p_manager.bweights[siblings[i]];
                 }
@@ -522,13 +550,15 @@ namespace HeiProMap {
                     p_manager.bweights[siblings[best_perm[i]]] = sib_weights[i];
                 }
 
-                // Rebuild blk_verts for affected siblings
+                // Rebuild blk_head / blk_next for affected siblings
                 for (size_t i = 0; i < ns; ++i) {
-                    blk_verts[siblings[i]].clear();
+                    blk_head[siblings[i]] = NO_ID;
                 }
                 for (size_t i = 0; i < ns; ++i) {
+                    const partition_t new_pe = siblings[best_perm[i]];
                     for (const vertex_t u : sib_verts[i]) {
-                        blk_verts[siblings[best_perm[i]]].push_back(u);
+                        blk_next[u] = blk_head[new_pe];
+                        blk_head[new_pe] = u;
                     }
                 }
             }

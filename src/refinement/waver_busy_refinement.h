@@ -66,10 +66,11 @@ namespace HeiProMap {
         public:
             BusyEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                        const WaverBusyRefinementConfiguration &t_busy,
-                       const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
+                       const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                       MemoryPool *pool = nullptr, const size_t capacity = 0)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link),
                   busy(t_busy) {
-                if (busy.exact) { tracker.initialize(t_g, t_pm, this->k, busy.costs); }
+                if (busy.exact) { tracker.initialize(t_g, t_pm, this->k, busy.costs, pool, capacity); }
             }
 
             void run() {
@@ -292,10 +293,11 @@ namespace HeiProMap {
         template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
                            const DistanceOracleT &d_oracle, const WaverBusyRefinementConfiguration &config,
-                           const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link) {
+                           const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
+                           MemoryPool *pool = nullptr, const size_t capacity = 0) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine");
             BusyEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                        alpha_end, beta_end, alpha_link, beta_link).run();
+                                        alpha_end, beta_end, alpha_link, beta_link, pool, capacity).run();
         }
     };
 } // namespace HeiProMap

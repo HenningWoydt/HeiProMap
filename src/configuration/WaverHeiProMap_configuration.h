@@ -115,7 +115,7 @@ namespace HeiProMap {
             {"# General", "", "", "", "", false},
             {"--imbalance", "-e", "Allowed imbalance of the PE weights (for example 0.03). It applies to the partition of the input graph into PEs (KaMinPar) and to the final level of the individual input vertices; all coarser levels map one vertex to each PE.", "0.03", "", false},
             {"--coarse-slack", "", "Multilevel mode: on a coarse graph a PE may hold one heaviest vertex above its average weight if --imbalance cannot be met with such heavy vertices (0/1).", "0", "", false},
-            {"--kway-start", "", "Multilevel mode: cut the input graph into one block per coarsest PE with KaMinPar (minimum edge cut), map the blocks 1-1 onto the PEs, and coarsen the graph within the blocks, instead of coarsening freely and partitioning the coarsest graph (0/1).", "1", "", false},
+            {"--kway-start", "", "Multilevel mode: cut the input graph into one block per coarsest PE with KaMinPar (minimum edge cut), map the blocks 1-1 onto the PEs, and coarsen the graph within the blocks, instead of coarsening freely and partitioning the coarsest graph (0/1).", "0", "", false},
             {"--kway-partition-file", "", "With --kway-start: read the k-way partition (one block id per line) from this file instead of calling KaMinPar.", "", "", false},
             {"--min-fill", "", "Multilevel mode: the lowest weight a PE may be refined down to, as a fraction of the average PE weight (for example 0.5). A coarse cell stands for several PEs and keeps that fraction of their total. Without a lower limit the refinement drains PEs to cut messages, and the topology can no longer be uncoarsened in time.", "0.5", "", false},
             {"--seed", "", "Seed for diversifying results (random if not given).", "", "", false},
@@ -192,6 +192,7 @@ namespace HeiProMap {
             {"--scatter-refinement", "", "Run the scatter refinement, which spreads a sender group over the receiver and its neighbors, within their room, so that no block is overloaded (0/1). On in the presets, but off in the spectral mode unless set.", "", "", false},
             {"--scatter-rounds", "", "Maximum rounds of the scatter refinement on one level.", "", "", false},
             {"--scatter-cutoff-fraction", "", "Scatter refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
+            {"--scatter-finest-topology", "", "Run scatter refinement only on the finest topology level (depth == 0) (0/1, default 0).", "", "", false},
             {"--scatter-verbose", "", "Print the statistics of every round of the scatter refinement (0/1).", "", "", false},
             {"--chain-refinement", "", "Run the chain refinement, which moves a sender group into a block without room for it and passes the overload on along a chain of moves (0/1). On in the presets, but off in the spectral mode unless set.", "", "", false},
             {"--chain-depth", "", "Maximum number of moves in one chain of the chain refinement.", "", "", false},
@@ -292,7 +293,7 @@ namespace HeiProMap {
         f64 imbalance = 0.03;
         f64 min_fill = 0.5;
         bool coarse_slack = false;
-        bool kway_start = true;
+        bool kway_start = false;
         std::string kway_partition_file;
         std::string mode = "spectral"; // spectral | multilevel
         std::string prepartitioner = "kaminpar";
@@ -757,6 +758,7 @@ namespace HeiProMap {
             if (is_set("--scatter-refinement")) waver_scatter_refinement_config.enabled = std::stoull(get("--scatter-refinement")) != 0;
             if (is_set("--scatter-rounds")) waver_scatter_refinement_config.max_rounds = std::stoull(get("--scatter-rounds"));
             if (is_set("--scatter-cutoff-fraction")) waver_scatter_refinement_config.gain_cutoff_fraction = std::stod(get("--scatter-cutoff-fraction"));
+            if (is_set("--scatter-finest-topology")) waver_scatter_refinement_config.finest_topology = std::stoull(get("--scatter-finest-topology")) != 0;
             if (is_set("--scatter-verbose")) waver_scatter_refinement_config.verbose = std::stoull(get("--scatter-verbose")) != 0;
             if (is_set("--chain-refinement")) waver_chain_refinement_config.enabled = std::stoull(get("--chain-refinement")) != 0;
             if (is_set("--chain-depth")) waver_chain_refinement_config.max_depth = std::stoull(get("--chain-depth"));

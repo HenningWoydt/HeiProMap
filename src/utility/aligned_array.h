@@ -169,6 +169,14 @@ namespace HeiProMap {
             return HEIPROMAP_ASSUME_ALIGNED(m_ptr, 64);
         }
 
+        T *data() {
+            return HEIPROMAP_ASSUME_ALIGNED(m_ptr, 64);
+        }
+
+        const T *data() const {
+            return HEIPROMAP_ASSUME_ALIGNED(m_ptr, 64);
+        }
+
         std::vector<T> get_vector() const {
             std::vector<T> vec(m_n);
             if (m_n > 0) {

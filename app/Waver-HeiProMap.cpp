@@ -90,20 +90,23 @@ int main(const int argc, char *argv[]) {
         std::exit(EXIT_FAILURE);
     }
 
+    HeiProMap::MemoryPool pool;
+
     auto t_read_start = HeiProMap::get_time_point();
-    HeiProMap::CSRGraph g(ac.graph_in);
-    HeiProMap::CSRGraph topology(ac.topology_in);
+    HeiProMap::CSRGraph g(ac.graph_in, &pool);
+    HeiProMap::CSRGraph topology(ac.topology_in, &pool);
     auto t_read_end = HeiProMap::get_time_point();
     HeiProMap::f64 read_io_ms = HeiProMap::get_milli_seconds(t_read_start, t_read_end);
 
     std::vector<HeiProMap::partition_t> partition;
     if (ac.mode == "spectral") {
-        HeiProMap::WaverSpectralSolver solver(std::move(g), std::move(topology), ac);
+        HeiProMap::WaverSpectralSolver solver(std::move(g), std::move(topology), ac, &pool);
         partition = solver.solve();
     } else {
-        HeiProMap::WaverMultilevelSolver solver(std::move(g), std::move(topology), ac);
+        HeiProMap::WaverMultilevelSolver solver(std::move(g), std::move(topology), ac, &pool);
         partition = solver.solve();
     }
+    pool.print_stats();
 
     auto t_write_start = HeiProMap::get_time_point();
     HeiProMap::write_partition(partition, ac.mapping_out);

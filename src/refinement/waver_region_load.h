@@ -15,6 +15,8 @@
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/aligned_array.h"
+#include "../utility/memory_pool.h"
 
 namespace HeiProMap {
     // Per-block counts that decide the engine load of a PE, kept up to date while vertices move.
@@ -36,6 +38,59 @@ namespace HeiProMap {
         using p_manager_t = PartitionManager;
 
     public:
+        struct ConnItem {
+            partition_t first;
+            uint32_t second;
+        };
+
+        struct InlineConn {
+            uint8_t count;
+            ConnItem items[8];
+        };
+
+        class ConnView {
+            const InlineConn &m_inline;
+            const std::unordered_map<vertex_t, std::vector<ConnItem> > &m_overflow;
+            vertex_t m_v;
+
+        public:
+            ConnView(const InlineConn &inl,
+                     const std::unordered_map<vertex_t, std::vector<ConnItem> > &overflow,
+                     const vertex_t v)
+                : m_inline(inl), m_overflow(overflow), m_v(v) {}
+
+            size_t size() const {
+                if (__builtin_expect(m_inline.count != 255, 1)) {
+                    return m_inline.count;
+                }
+                auto it = m_overflow.find(m_v);
+                return it != m_overflow.end() ? it->second.size() : 0;
+            }
+
+            const ConnItem *begin() const {
+                if (__builtin_expect(m_inline.count != 255, 1)) {
+                    return m_inline.items;
+                }
+                auto it = m_overflow.find(m_v);
+                return it != m_overflow.end() ? it->second.data() : nullptr;
+            }
+
+            const ConnItem *end() const {
+                if (__builtin_expect(m_inline.count != 255, 1)) {
+                    return m_inline.items + m_inline.count;
+                }
+                auto it = m_overflow.find(m_v);
+                return it != m_overflow.end() ? it->second.data() + it->second.size() : nullptr;
+            }
+
+            const ConnItem &operator[](size_t i) const {
+                if (__builtin_expect(m_inline.count != 255, 1)) {
+                    return m_inline.items[i];
+                }
+                return m_overflow.at(m_v)[i];
+            }
+        };
+
         // The engine cost model of the scheduler's timed model, fitted to costs.json: a message costs the sender
         // send_message and the receiver receive_message, every value in it send_value / receive_value on the engine
         // that sends / receives it (a value sent to two PEs is in two messages), and every local nonzero local_nnz.
@@ -50,34 +105,81 @@ namespace HeiProMap {
             f64 local_nnz = 4.5;        // per matrix entry whose row and column are on the PE
         };
 
-        void initialize(const graph_t &t_g, const p_manager_t &t_pm, const partition_t t_k, const Weights &t_w) {
+        void initialize(const graph_t &t_g, const p_manager_t &t_pm, const partition_t t_k, const Weights &t_w,
+                        MemoryPool *pool = nullptr, const size_t capacity = 0) {
             g = &t_g;
             k = t_k;
             w = t_w;
             track_regions = w.send_region != 0.0 || w.receive_region != 0.0;
-            part.assign(g->n, 0);
+            part.set_pool(pool);
+            const size_t alloc_n = capacity > g->n ? capacity : g->n;
+            part.initialize(alloc_n);
+            #pragma omp parallel for schedule(static)
             for (vertex_t u = 0; u < g->n; ++u) { part[u] = t_pm[u]; }
             internal.assign(k, 0);
             sr.assign(k, 0);
             rr.assign(k, 0);
             sv.assign(k, 0);
             rv.assign(k, 0);
-            regions.assign(k, {});
+            if (track_regions) {
+                regions.assign(k, {});
+                zobrist.resize(k);
+                u64 s = 0x9E3779B97F4A7C15ULL;
+                for (partition_t b = 0; b < k; ++b) {
+                    s += 0x9E3779B97F4A7C15ULL;
+                    u64 z = s;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                    zobrist[b] = z ^ (z >> 31);
+                }
+            }
             stamp.assign(k, 0);
             epoch = 1;
             dirty.clear();
-            zobrist.resize(k);
-            u64 s = 0x9E3779B97F4A7C15ULL;
-            for (partition_t b = 0; b < k; ++b) {
-                s += 0x9E3779B97F4A7C15ULL;
-                u64 z = s;
-                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-                zobrist[b] = z ^ (z >> 31);
-            }
-            conn.assign(g->n, {});
+            conn.set_pool(pool);
+            conn.initialize(alloc_n);
+            std::memset(conn.begin(), 0, g->n * sizeof(InlineConn));
+            conn_overflow.clear();
+            #pragma omp parallel for schedule(dynamic, 1024)
             for (vertex_t u = 0; u < g->n; ++u) {
-                for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) { add_edge(u, part[g->edges_v[j]], +1); }
+                InlineConn &inl = conn[u];
+                for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
+                    const partition_t block = part[g->edges_v[j]];
+                    bool found = false;
+                    for (uint8_t i = 0; i < inl.count; ++i) {
+                        if (inl.items[i].first == block) {
+                            inl.items[i].second += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (inl.count < 8) {
+                            inl.items[inl.count++] = {block, 1};
+                        } else {
+                            #pragma omp critical(conn_overflow_init)
+                            {
+                                auto &vec = conn_overflow[u];
+                                if (vec.empty()) {
+                                    vec.reserve(16);
+                                    for (size_t i = 0; i < 8; ++i) { vec.push_back(inl.items[i]); }
+                                }
+                                bool found_of = false;
+                                for (auto &item : vec) {
+                                    if (item.first == block) {
+                                        item.second += 1;
+                                        found_of = true;
+                                        break;
+                                    }
+                                }
+                                if (!found_of) {
+                                    vec.push_back({block, 1});
+                                }
+                                inl.count = 255;
+                            }
+                        }
+                    }
+                }
             }
             for (vertex_t u = 0; u < g->n; ++u) {
                 for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
@@ -87,6 +189,10 @@ namespace HeiProMap {
             for (vertex_t u = 0; u < g->n; ++u) { reg(u, +1); }
             dirty.clear();
             ++epoch;
+        }
+
+        ConnView connections(const vertex_t v) const {
+            return ConnView(conn[v], conn_overflow, v);
         }
 
         // The load of block x, given the number of its neighbor blocks.
@@ -101,7 +207,7 @@ namespace HeiProMap {
             const size_t begin = g->neighborhoods[u], end = g->neighborhoods[u + 1];
             // the entries between u and the vertices of `from` stop being local, those with the vertices of `to` start
             // to be (an edge is two entries)
-            for (const auto &[block, count]: conn[u]) {
+            for (const auto &[block, count]: connections(u)) {
                 if (block == from) { internal[from] -= 2 * static_cast<int64_t>(count); }
                 if (block == to) { internal[to] += 2 * static_cast<int64_t>(count); }
             }
@@ -135,8 +241,18 @@ namespace HeiProMap {
         bool has_region_tracking() const { return track_regions; }
 
         uint32_t edges_to(const vertex_t v, const partition_t block) const {
-            for (const auto &p : conn[v]) {
-                if (p.first == block) return p.second;
+            if (__builtin_expect(conn[v].count != 255, 1)) {
+                const auto &inl = conn[v];
+                for (uint8_t i = 0; i < inl.count; ++i) {
+                    if (inl.items[i].first == block) return inl.items[i].second;
+                }
+                return 0;
+            }
+            auto it = conn_overflow.find(v);
+            if (it != conn_overflow.end()) {
+                for (const auto &p : it->second) {
+                    if (p.first == block) return p.second;
+                }
             }
             return 0;
         }
@@ -178,8 +294,9 @@ namespace HeiProMap {
         const graph_t *g = nullptr;
         partition_t k = 0;
         Weights w;
-        std::vector<partition_t> part;
-        std::vector<std::vector<std::pair<partition_t, uint32_t> > > conn; // vertex -> (block, number of edges into it)
+        AlignedArray<partition_t> part;
+        AlignedArray<InlineConn> conn; // vertex -> inline list of (block, number of edges)
+        std::unordered_map<vertex_t, std::vector<ConnItem> > conn_overflow; // overflow for vertices with > 8 foreign blocks
         struct Region {
             uint32_t count = 0;
         };
@@ -199,48 +316,91 @@ namespace HeiProMap {
         }
 
         void add_edge(const vertex_t v, const partition_t block, const int delta) {
-            auto &list = conn[v];
-            for (size_t i = 0; i < list.size(); ++i) {
-                if (list[i].first == block) {
-                    list[i].second = static_cast<uint32_t>(static_cast<int64_t>(list[i].second) + delta);
-                    if (list[i].second == 0) {
-                        list[i] = list.back();
-                        list.pop_back();
+            InlineConn &inl = conn[v];
+            if (__builtin_expect(inl.count != 255, 1)) {
+                for (uint8_t i = 0; i < inl.count; ++i) {
+                    if (inl.items[i].first == block) {
+                        inl.items[i].second = static_cast<uint32_t>(static_cast<int64_t>(inl.items[i].second) + delta);
+                        if (inl.items[i].second == 0) {
+                            inl.items[i] = inl.items[inl.count - 1];
+                            --inl.count;
+                        }
+                        return;
+                    }
+                }
+                if (__builtin_expect(inl.count < 8, 1)) {
+                    inl.items[inl.count++] = {block, static_cast<uint32_t>(delta)};
+                    return;
+                }
+                // Spill to overflow: was 8 items, now adding 9th
+                auto &vec = conn_overflow[v];
+                vec.reserve(16);
+                for (size_t i = 0; i < 8; ++i) { vec.push_back(inl.items[i]); }
+                vec.push_back({block, static_cast<uint32_t>(delta)});
+                inl.count = 255;
+                return;
+            }
+
+            // Already in overflow
+            auto &vec = conn_overflow[v];
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i].first == block) {
+                    vec[i].second = static_cast<uint32_t>(static_cast<int64_t>(vec[i].second) + delta);
+                    if (vec[i].second == 0) {
+                        vec[i] = vec.back();
+                        vec.pop_back();
+                        if (vec.size() <= 8) {
+                            for (size_t j = 0; j < vec.size(); ++j) { inl.items[j] = vec[j]; }
+                            inl.count = static_cast<uint8_t>(vec.size());
+                            conn_overflow.erase(v);
+                        }
                     }
                     return;
                 }
             }
-            list.emplace_back(block, static_cast<uint32_t>(delta));
+            vec.push_back({block, static_cast<uint32_t>(delta)});
         }
 
         // Registers (+1) or unregisters (-1) vertex v in the counters of its block and the blocks of its involved set.
         void reg(const vertex_t v, const int sign) {
             const partition_t b = part[v];
-            u64 key = 0;
             size_t foreign = 0;
-            for (const auto &[block, count]: conn[v]) {
+            if (!track_regions) {
+                for (const auto &[block, count]: connections(v)) {
+                    if (block != b) { ++foreign; }
+                }
+                if (foreign == 0) { return; }
+                touch(b);
+                sv[b] += sign * static_cast<int64_t>(foreign);
+                for (const auto &[block, count]: connections(v)) {
+                    if (block == b) { continue; }
+                    touch(block);
+                    rv[block] += sign;
+                }
+                return;
+            }
+
+            u64 key = 0;
+            for (const auto &[block, count]: connections(v)) {
                 if (block != b) {
                     key ^= zobrist[block];
                     ++foreign;
                 }
             }
             if (foreign == 0) { return; }
-            bool region_changes = false;
-            if (track_regions) {
-                auto &map = regions[b];
-                Region &r = map[key];
-                region_changes = sign > 0 ? r.count == 0 : r.count == 1;
-                if (sign > 0) {
-                    ++r.count;
-                } else {
-                    --r.count;
-                }
-                if (r.count == 0) { map.erase(key); }
+            auto &map = regions[b];
+            Region &r = map[key];
+            const bool region_changes = sign > 0 ? r.count == 0 : r.count == 1;
+            if (sign > 0) {
+                ++r.count;
+            } else {
+                --r.count;
             }
+            if (r.count == 0) { map.erase(key); }
             touch(b);
             sv[b] += sign * static_cast<int64_t>(foreign); // the value is in one message per receiving PE
             if (region_changes) { sr[b] += sign; }
-            for (const auto &[block, count]: conn[v]) {
+            for (const auto &[block, count]: connections(v)) {
                 if (block == b) { continue; }
                 touch(block);
                 rv[block] += sign;

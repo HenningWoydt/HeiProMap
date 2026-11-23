@@ -43,6 +43,8 @@
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/aligned_array.h"
+#include "../utility/memory_pool.h"
 #include "waver_message_refinement.h"
 
 namespace HeiProMap {
@@ -72,19 +74,34 @@ namespace HeiProMap {
         class Engine {
         public:
             Engine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
-                   const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
+                   const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                   MemoryPool *t_pool = nullptr)
                 : g(t_g), pm(t_pm), bv(t_bv), oracle(t_oracle),
-                  alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link) {
+                  alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link),
+                  pool(t_pool),
+                  in_group(t_pool), locked(t_pool), tmp_weight(t_pool), tmp_seen(t_pool),
+                  gw_weight(t_pool), gw_stamp(t_pool), cache_weight(t_pool), slot_of(t_pool) {
                 k = pm.get_k();
                 quotient.initialize(g, pm, bv, k);
-                in_group.assign(g.n, 0);
-                locked.assign(g.n, 0);
-                tmp_weight.assign(k, 0);
-                tmp_seen.assign(k, 0);
-                gw_weight.assign(k, 0);
-                gw_stamp.assign(k, 0);
-                cache_weight.assign(k, 0);
-                slot_of.assign(k, -1);
+                in_group.initialize(g.n, 0);
+                locked.initialize(g.n, 0);
+                tmp_weight.initialize(k, 0);
+                tmp_seen.initialize(k, 0);
+                gw_weight.initialize(k, 0);
+                gw_stamp.initialize(k, 0);
+                cache_weight.initialize(k, 0);
+                slot_of.initialize(k, -1);
+            }
+
+            void release_memory() {
+                in_group.free_memory();
+                locked.free_memory();
+                tmp_weight.free_memory();
+                tmp_seen.free_memory();
+                gw_weight.free_memory();
+                gw_stamp.free_memory();
+                cache_weight.free_memory();
+                slot_of.free_memory();
             }
 
             // Without the boundary vertex manager moves only touch the (thread-local) partition manager.
@@ -105,18 +122,19 @@ namespace HeiProMap {
             f64 alpha_end, beta_end, alpha_link, beta_link;
             partition_t k = 0;
             bool use_bv = true;
+            MemoryPool *pool = nullptr;
 
             Quotient quotient;
-            std::vector<char> in_group; // scratch: vertex is in the group being measured
-            std::vector<char> locked;   // vertex was moved by the chain being built
-            std::vector<weight_t> tmp_weight;
-            std::vector<char> tmp_seen;
+            AlignedArray<char> in_group; // scratch: vertex is in the group being measured
+            AlignedArray<char> locked;   // vertex was moved by the chain being built
+            AlignedArray<weight_t> tmp_weight;
+            AlignedArray<char> tmp_seen;
             std::vector<partition_t> dirty;
-            std::vector<weight_t> gw_weight;   // scratch of group_weights(): block -> weight of the group
-            std::vector<u32> gw_stamp;         // scratch of group_weights(): last vertex counted per block
+            AlignedArray<weight_t> gw_weight;   // scratch of group_weights(): block -> weight of the group
+            AlignedArray<u32> gw_stamp;         // scratch of group_weights(): last vertex counted per block
             u32 gw_clock = 0;
             // The sender-group weights of one block, valid until a chain is kept (see weight_for()).
-            std::vector<weight_t> cache_weight;
+            AlignedArray<weight_t> cache_weight;
             std::vector<partition_t> cache_blocks;
             partition_t cache_block = NO_ID;
             u64 cache_epoch = 0, epoch = 1;
@@ -124,7 +142,7 @@ namespace HeiProMap {
             std::vector<char> vanishes;    // scratch of deltas()
             std::vector<partition_t> ext_x, ext_y; // scratch of deltas()
             std::vector<f64> target_deltas; // scratch of deltas()
-            std::vector<int32_t> slot_of; // scratch: block -> index in the targets of a split, -1 if none
+            AlignedArray<int32_t> slot_of; // scratch: block -> index in the targets of a split, -1 if none
 
             // The blocks with the most messages first: they decide the busiest endpoint.
             std::vector<partition_t> blocks_by_degree() {

@@ -519,7 +519,7 @@ namespace HeiProMap {
 
             if (ac.waver_smooth_refinement_config.enabled) {
                 auto sp_local = get_time_point();
-                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config);
+                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config, nullptr);
                 recompute_datastructures(); // the smoothing moved vertices without telling the boundary structures
                 timings.smooth_refine_ms += get_milli_seconds(sp_local, get_time_point());
             }
@@ -527,7 +527,7 @@ namespace HeiProMap {
             if (ac.waver_busy_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, ac.waver_busy_refinement_config,
-                                            ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                            ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link, nullptr);
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
             }
 

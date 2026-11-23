@@ -98,26 +98,28 @@ namespace HeiProMap {
     public:
         template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
-                           const WaverSmoothRefinementConfiguration &config) {
+                           const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
+                           const size_t capacity = 0) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
-                refine_sequential(g, p_manager, d_oracle, config);
+                refine_sequential(g, p_manager, d_oracle, config, pool, capacity);
                 return;
             }
-            refine_parallel(g, p_manager, d_oracle, config, n_threads);
+            refine_parallel(g, p_manager, d_oracle, config, n_threads, pool, capacity);
         }
 
     private:
         template<typename DistanceOracleT>
         static void refine_sequential(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
-                                      const WaverSmoothRefinementConfiguration &config) {
+                                      const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
+                                      const size_t capacity = 0) {
             const partition_t k = p_manager.get_k();
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
 
             WaverRegionLoad tracker;
-            tracker.initialize(g, p_manager, k, weights);
+            tracker.initialize(g, p_manager, k, weights, pool, capacity);
 
             auto key = [k](const partition_t x, const partition_t y) -> u64 {
                 const u64 lo = std::min(x, y), hi = std::max(x, y);
@@ -299,18 +301,15 @@ namespace HeiProMap {
 
         template<typename DistanceOracleT>
         static void refine_parallel(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
-                                    const WaverSmoothRefinementConfiguration &config, const int n_threads) {
+                                    const WaverSmoothRefinementConfiguration &config, const int n_threads,
+                                    MemoryPool *pool = nullptr, const size_t capacity = 0) {
             const partition_t k = p_manager.get_k();
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
 
-            // Per-thread trackers
-            std::vector<WaverRegionLoad> trackers(n_threads);
-            #pragma omp parallel num_threads(n_threads)
-            {
-                const int tid = omp_get_thread_num();
-                trackers[tid].initialize(g, p_manager, k, weights);
-            }
+            // Single shared tracker (read-only during parallel phase 1, mutated sequentially in phase 2)
+            WaverRegionLoad tracker;
+            tracker.initialize(g, p_manager, k, weights, pool, capacity);
 
             auto key = [k](const partition_t x, const partition_t y) -> u64 {
                 const u64 lo = std::min(x, y), hi = std::max(x, y);
@@ -431,7 +430,6 @@ namespace HeiProMap {
                 for (u32 a = 0; a < k; ++a) {
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
-                    auto &tracker = trackers[tid];
                     auto &bverts = block_boundary[a];
 
                     for (size_t idx = 0; idx < bverts.size(); ++idx) {
@@ -563,7 +561,6 @@ namespace HeiProMap {
                     const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
-                    auto &tracker0 = trackers[0];
                     auto &sc0 = t_sc[0];
                     struct CommittedSmoothMove {
                         vertex_t u;
@@ -631,7 +628,7 @@ namespace HeiProMap {
                             }
                         }
 
-                        tracker0.move(u, a, best);
+                        tracker.move(u, a, best);
                         p_manager.move_serial(u, w, a, best);
                         block_touched_stamp[a] = current_block_stamp;
                         block_touched_stamp[best] = current_block_stamp;
@@ -646,17 +643,6 @@ namespace HeiProMap {
                         }
                     }
                     total_p2_ms += since(t_p2_start);
-
-                    // Synchronize trackers across all other threads using incremental delta replay
-                    // instead of full deep copies of the whole WaverRegionLoad structure
-                    const auto t_sync_start = clock::now();
-                    #pragma omp parallel for schedule(static) num_threads(n_threads)
-                    for (int t = 1; t < n_threads; ++t) {
-                        for (const auto &m : committed_moves) {
-                            trackers[t].move(m.u, m.from, m.to);
-                        }
-                    }
-                    total_sync_ms += since(t_sync_start);
                 } else {
                     total_sort_ms += since(t_sort_start);
                 }

@@ -43,8 +43,10 @@
 #include <vector>
 #include <omp.h>
 
+#include <malloc.h>
 #include "../definitions.h"
 #include "../utility/profiler.h"
+#include "../utility/memory_pool.h"
 #include "waver_group_moves.h"
 
 namespace HeiProMap {
@@ -105,8 +107,9 @@ namespace HeiProMap {
 
             ChainEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                         const WaverChainRefinementConfiguration &t_cfg,
-                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link), cfg(t_cfg) {}
+                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                        MemoryPool *t_pool = nullptr)
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
             void run() {
                 f64 first_gain = 0.0;
@@ -306,7 +309,8 @@ namespace HeiProMap {
                            const f64 alpha_end,
                            const f64 beta_end,
                            const f64 alpha_link,
-                           const f64 beta_link) {
+                           const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
@@ -323,13 +327,13 @@ namespace HeiProMap {
             std::vector<std::unique_ptr<ChainEngine<DistanceOracleT>>> engines(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 local_pm[t] = std::make_unique<PartitionManager>();
-                local_pm[t]->initialize(p_manager.n, K, g.g_weight);
+                local_pm[t]->initialize(p_manager.n, K, g.g_weight, pool);
                 engines[t] = std::make_unique<ChainEngine<DistanceOracleT>>(g, *local_pm[t], bv_manager, d_oracle, config,
-                                                                           alpha_end, beta_end, alpha_link, beta_link);
+                                                                           alpha_end, beta_end, alpha_link, beta_link, pool);
                 engines[t]->set_use_bv(false);
             }
             ChainEngine<DistanceOracleT> primary(g, p_manager, bv_manager, d_oracle, config,
-                                                 alpha_end, beta_end, alpha_link, beta_link);
+                                                 alpha_end, beta_end, alpha_link, beta_link, pool);
 
             f64 first_gain = 0.0;
             std::vector<std::vector<SpecChain>> found(n_threads);
@@ -491,6 +495,17 @@ namespace HeiProMap {
                 if (round == 0) { first_gain = gain; }
                 if (config.min_round_gain > 0.0 && gain < config.min_round_gain * first_gain) { break; }
             }
+
+            primary.release_memory();
+            for (int t = 0; t < n_threads; ++t) {
+                if (engines[t]) {
+                    engines[t]->release_memory();
+                }
+                if (local_pm[t]) {
+                    local_pm[t]->release_memory();
+                }
+            }
+            malloc_trim(0);
         }
     };
 } // namespace HeiProMap

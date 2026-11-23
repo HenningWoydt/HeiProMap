@@ -33,6 +33,7 @@
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../definitions.h"
+#include "../utility/aligned_array.h"
 #include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 
@@ -42,7 +43,8 @@ namespace HeiProMap {
     // Returns the number of vertices that changed their PE; only the partition and the block weights are updated.
     class EmptyBlockDiffusion {
     public:
-        static size_t diffuse(const CSRGraph &g, PartitionManager &p_manager, const size_t W, const bool equalize = true) {
+        static size_t diffuse(const CSRGraph &g, PartitionManager &p_manager, const size_t W, const bool equalize = true,
+                              MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("rebalance", "EmptyBlockDiffusion", "diffuse");
             const partition_t k = p_manager.get_k();
 
@@ -51,11 +53,18 @@ namespace HeiProMap {
 
             size_t moved = 0;
 
-            // Build per-block vertex lists
-            std::vector<std::vector<vertex_t> > blk_v(k);
+            // Build per-block vertex lists via head/next linked lists using pool memory
+            AlignedArray<vertex_t> head(pool);
+            AlignedArray<vertex_t> next(pool);
+            head.initialize(k, NO_ID);
+            next.initialize(g.n, NO_ID);
+
             for (vertex_t u = 0; u < g.n; ++u) {
                 const partition_t b = p_manager.partition[u];
-                if (b != NO_ID && b < k) { blk_v[b].push_back(u); }
+                if (b != NO_ID && b < k) {
+                    next[u] = head[b];
+                    head[b] = u;
+                }
             }
 
             // Phase 1: aggressively fill empties.
@@ -86,23 +95,32 @@ namespace HeiProMap {
 
                     const weight_t e_cap = p_manager.get_lmax(e);
                     const weight_t donor_floor = std::max(donor_lmin, donor_bw / 2);
-                    for (const vertex_t u: blk_v[donor]) {
-                        if (p_manager.partition[u] != donor) { continue; }
-                        const weight_t uw = g.v_weight(u);
-                        if (p_manager.bweights[e] + uw > e_cap) { continue; }
-                        if (p_manager.bweights[donor] - uw < donor_floor) { continue; }
 
-                        p_manager.bweights[donor] -= uw;
-                        p_manager.partition[u] = e;
-                        ++moved;
-                        p_manager.bweights[e] += uw;
-                        blk_v[e].push_back(u);
-                        progress = true;
+                    vertex_t u = head[donor];
+                    while (u != NO_ID) {
+                        const vertex_t next_u = next[u];
+                        if (p_manager.partition[u] == donor) {
+                            const weight_t uw = g.v_weight(u);
+                            if (p_manager.bweights[e] + uw <= e_cap && p_manager.bweights[donor] - uw >= donor_floor) {
+                                p_manager.bweights[donor] -= uw;
+                                p_manager.partition[u] = e;
+                                ++moved;
+                                p_manager.bweights[e] += uw;
+                                next[u] = head[e];
+                                head[e] = u;
+                                progress = true;
+                            }
+                        }
+                        u = next_u;
                     }
                 }
             }
 
-            if (!equalize) { return moved; }
+            if (!equalize) {
+                head.free_memory();
+                next.free_memory();
+                return moved;
+            }
 
             // Phase 2: equalize — pull from above-average neighbors into
             // below-average blocks.
@@ -127,23 +145,29 @@ namespace HeiProMap {
                     }
                     if (donor == NO_ID) { continue; }
 
-                    for (const vertex_t u: blk_v[donor]) {
-                        if (p_manager.partition[u] != donor) { continue; }
-                        const weight_t uw = g.v_weight(u);
-                        if (p_manager.bweights[e] + uw > e_cap) { continue; }
-                        if (p_manager.bweights[donor] - uw < avg_bw) { continue; }
+                    vertex_t u = head[donor];
+                    while (u != NO_ID) {
+                        const vertex_t next_u = next[u];
+                        if (p_manager.partition[u] == donor) {
+                            const weight_t uw = g.v_weight(u);
+                            if (p_manager.bweights[e] + uw <= e_cap && p_manager.bweights[donor] - uw >= avg_bw) {
+                                p_manager.bweights[donor] -= uw;
+                                p_manager.partition[u] = e;
+                                ++moved;
+                                p_manager.bweights[e] += uw;
+                                next[u] = head[e];
+                                head[e] = u;
+                                progress = true;
 
-                        p_manager.bweights[donor] -= uw;
-                        p_manager.partition[u] = e;
-                        ++moved;
-                        p_manager.bweights[e] += uw;
-                        blk_v[e].push_back(u);
-                        progress = true;
-
-                        if (p_manager.bweights[e] >= avg_bw) { break; }
+                                if (p_manager.bweights[e] >= avg_bw) { break; }
+                            }
+                        }
+                        u = next_u;
                     }
                 }
             }
+            head.free_memory();
+            next.free_memory();
             return moved;
         }
     };

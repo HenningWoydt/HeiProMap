@@ -100,6 +100,9 @@ namespace HeiProMap {
         RandomEngine random_engine;
         std::chrono::high_resolution_clock::time_point sp;
         WaverTimings timings;
+        MemoryPool *m_pool_ptr = nullptr;
+        MemoryPool m_internal_pool;
+        MemoryPool &m_pool() { return m_pool_ptr ? *m_pool_ptr : m_internal_pool; }
 
         // ---- graph hierarchy and partition state ----
         std::vector<graph_t> graphs;
@@ -139,15 +142,17 @@ namespace HeiProMap {
         u64 dp_last_H = 0;
 
     public:
-        WaverMultilevelSolver(graph_t &&g, graph_t &&t_topology, const WaverHeiProMapConfiguration &t_ac) {
+        WaverMultilevelSolver(graph_t &&g, graph_t &&t_topology, const WaverHeiProMapConfiguration &t_ac, MemoryPool *t_pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("misc", "WaverSolver", "constructor");
             sp = std::chrono::high_resolution_clock::now();
 
             ac = t_ac;
+            m_pool_ptr = t_pool;
             graphs.reserve(100);
             max_n = g.n;
             max_m = g.m;
             graphs.emplace_back(std::move(g));
+            graphs[0].set_pool(&m_pool());
             random_engine = RandomEngine(ac.seed);
             rebalancer.set_nearest_fallback(ac.rebalance_nearest);
 
@@ -288,7 +293,7 @@ namespace HeiProMap {
             p_manager.initialize(max_n, ac.k, g.g_weight);
             p_manager.activate_all();
             set_cell_limits(g.g_weight, graphs.back());
-            bv_manager.initialize(max_n, ac.k);
+            bv_manager.initialize(max_n, ac.k, &m_pool());
             rebalancer.initialize(max_n, max_m, ac.k, random_engine.get_u64());
         }
 
@@ -809,7 +814,7 @@ namespace HeiProMap {
             const graph_t &g = graphs.back();
             const partition_t k = ac.k;
             WaverRegionLoad tracker;
-            tracker.initialize(g, p_manager, k, ac.engine_costs);
+            tracker.initialize(g, p_manager, k, ac.engine_costs, &m_pool(), max_n);
             std::vector<std::vector<vertex_t> > blocks(k);
             std::vector<f64> weight(k, 0.0);
             for (vertex_t u = 0; u < g.n; ++u) {
@@ -2273,7 +2278,8 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 WaverMessageRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                                ac.waver_message_refinement_config,
-                                               ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                               ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                               &m_pool());
                 timings.msg_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("msg");
             }
@@ -2297,21 +2303,26 @@ namespace HeiProMap {
                     split_cfg.partial = ac.intense_partial;
                 }
                 // After the message refinement: scatter, then chains and splits, then scatter again (they free room again).
-                if (scatter_cfg.enabled) {
+                const bool scatter_active = scatter_cfg.enabled && (!scatter_cfg.finest_topology || d_oracle.depth() == 0);
+                if (scatter_active) {
                     WaverScatterRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, scatter_cfg,
-                                                   ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                                   ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                   &m_pool());
                 }
                 if (chain_cfg.enabled && (!chain_cfg.finest_topology || d_oracle.depth() == 0)) {
                     WaverChainRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, chain_cfg,
-                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                 &m_pool());
                 }
                 if (split_cfg.enabled) {
                     WaverSplitRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, split_cfg,
-                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                 &m_pool());
                 }
-                if (scatter_cfg.enabled && (chain_cfg.enabled || split_cfg.enabled)) {
+                if (scatter_active && (chain_cfg.enabled || split_cfg.enabled)) {
                     WaverScatterRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, scatter_cfg,
-                                                   ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                                   ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                   &m_pool());
                 }
                 timings.group_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 dump_state("post_group");
@@ -2320,7 +2331,7 @@ namespace HeiProMap {
 
             if (ac.waver_smooth_refinement_config.enabled) {
                 auto sp_local = get_time_point();
-                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config);
+                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config, &m_pool(), max_n);
                 recompute_datastructures(); // the smoothing moved vertices without telling the boundary structures
                 timings.smooth_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("smooth");
@@ -2339,7 +2350,8 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                             ac.waver_busy_refinement_config,
-                                            ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                            ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                            &m_pool(), max_n);
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("busy");
             }
@@ -2348,7 +2360,8 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 WaverCrowdRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                              ac.waver_crowd_refinement_config,
-                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                             &m_pool());
                 timings.crowd_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("crowd");
             }
@@ -2359,7 +2372,7 @@ namespace HeiProMap {
                 // all PEs, then all sender groups, then all vertices; the swap of PEs leaves the boundary stale
                 if (swaps.max_pe_swaps > 0) {
                     WaverSwapRefinement::swap_refine(graphs.back(), p_manager, d_oracle, swaps, ac.alpha_end(), ac.beta_end(),
-                                                     ac.alpha_link, ac.beta_link);
+                                                     ac.alpha_link, ac.beta_link, &m_pool());
                     if (swaps.max_group_swaps > 0 || swaps.max_vertex_swaps > 0) { recompute_datastructures(); }
                 }
                 if (swaps.max_group_swaps > 0) {
@@ -2417,7 +2430,7 @@ namespace HeiProMap {
             const graph_t &g = graphs.back();
             const partition_t k = ac.k;
             WaverRegionLoad tracker;
-            tracker.initialize(g, p_manager, k, ac.engine_costs);
+            tracker.initialize(g, p_manager, k, ac.engine_costs, &m_pool(), max_n);
             std::vector<std::vector<vertex_t> > blocks(k);
             for (vertex_t u = 0; u < g.n; ++u) { blocks[p_manager[u]].push_back(u); }
             std::vector<partition_t> seen(k, NO_ID);

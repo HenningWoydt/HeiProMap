@@ -40,11 +40,14 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <malloc.h>
 #include <omp.h>
 
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/aligned_array.h"
+#include "../utility/memory_pool.h"
 #include "../utility/profiler.h"
 
 namespace HeiProMap {
@@ -110,7 +113,8 @@ namespace HeiProMap {
                                 f64                   alpha_end,
                                 f64                   beta_end,
                                 f64                   alpha_link,
-                                f64                   beta_link) {
+                                f64                   beta_link,
+                                MemoryPool           *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "swap_refine");
             const size_t W = static_cast<size_t>(d_oracle.current_W());
             const size_t H = (p_manager.get_k() + W - 1) / W;
@@ -151,14 +155,17 @@ namespace HeiProMap {
             std::vector<std::vector<QEntry>> quot(k);
             {
                 struct QuotThreadScratch {
-                    std::vector<f64> weight;
-                    std::vector<u32> stamp;
+                    AlignedArray<f64> weight;
+                    AlignedArray<u32> stamp;
                     std::vector<partition_t> touched;
+                    explicit QuotThreadScratch(MemoryPool *p) : weight(p), stamp(p) {}
                 };
-                std::vector<QuotThreadScratch> q_sc(n_threads);
+                std::vector<QuotThreadScratch> q_sc;
+                q_sc.reserve(n_threads);
                 for (int t = 0; t < n_threads; ++t) {
-                    q_sc[t].weight.assign(k, 0.0);
-                    q_sc[t].stamp.assign(k, 0);
+                    q_sc.emplace_back(pool);
+                    q_sc.back().weight.initialize(k, 0.0);
+                    q_sc.back().stamp.initialize(k, 0);
                 }
 
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
@@ -186,20 +193,66 @@ namespace HeiProMap {
                     }
                     sc.touched.clear();
                 }
+                for (int t = 0; t < n_threads; ++t) {
+                    q_sc[t].weight.free_memory();
+                    q_sc[t].stamp.free_memory();
+                }
             }
 
             auto get_candidates = [&](partition_t p, std::vector<partition_t> &nbrs,
-                                      std::vector<bool> &seen) {
+                                      AlignedArray<u8> &seen) {
                 nbrs.clear();
-                add_radius_nbrs(p % W, p / W, config.radius, p, W, H, k, nbrs, seen);
-
-                if (config.extended) {
-                    for (const QEntry &e : quot[p]) {
-                        add_radius_nbrs(e.block % W, e.block / W, config.radius, p, W, H, k, nbrs, seen);
+                for (size_t dy = 0; dy <= config.radius; ++dy) {
+                    const size_t dx_max = config.radius - dy;
+                    for (size_t dx = 0; dx <= dx_max; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        size_t coords[4][2];
+                        size_t n_coords = 0;
+                        size_t cx = p % W, cy = p / W;
+                        if (cx + dx < W && cy + dy < H) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy + dy, n_coords++;
+                        if (dx > 0 && cx >= dx && cy + dy < H) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy + dy, n_coords++;
+                        if (dy > 0 && cx + dx < W && cy >= dy) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy - dy, n_coords++;
+                        if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy - dy, n_coords++;
+                        if (dx == 0 && cy + dy < H) { coords[0][0] = cx; coords[0][1] = cy + dy; n_coords = 1; }
+                        if (dx == 0 && dy > 0 && cy >= dy) { coords[n_coords][0] = cx; coords[n_coords][1] = cy - dy; n_coords++; }
+                        for (size_t c = 0; c < n_coords; ++c) {
+                            partition_t q = static_cast<partition_t>(coords[c][1] * W + coords[c][0]);
+                            if (q < k && q != p && !seen[q]) {
+                                seen[q] = 1;
+                                nbrs.push_back(q);
+                            }
+                        }
                     }
                 }
 
-                for (const partition_t q : nbrs) seen[q] = false;
+                if (config.extended) {
+                    for (const QEntry &e : quot[p]) {
+                        size_t cx = e.block % W, cy = e.block / W;
+                        for (size_t dy = 0; dy <= config.radius; ++dy) {
+                            const size_t dx_max = config.radius - dy;
+                            for (size_t dx = 0; dx <= dx_max; ++dx) {
+                                if (dx == 0 && dy == 0) continue;
+                                size_t coords[4][2];
+                                size_t n_coords = 0;
+                                if (cx + dx < W && cy + dy < H) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy + dy, n_coords++;
+                                if (dx > 0 && cx >= dx && cy + dy < H) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy + dy, n_coords++;
+                                if (dy > 0 && cx + dx < W && cy >= dy) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy - dy, n_coords++;
+                                if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy - dy, n_coords++;
+                                if (dx == 0 && cy + dy < H) { coords[0][0] = cx; coords[0][1] = cy + dy; n_coords = 1; }
+                                if (dx == 0 && dy > 0 && cy >= dy) { coords[n_coords][0] = cx; coords[n_coords][1] = cy - dy; n_coords++; }
+                                for (size_t c = 0; c < n_coords; ++c) {
+                                    partition_t q = static_cast<partition_t>(coords[c][1] * W + coords[c][0]);
+                                    if (q < k && q != p && !seen[q]) {
+                                        seen[q] = 1;
+                                        nbrs.push_back(q);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (const partition_t q : nbrs) seen[q] = 0;
             };
 
             // cost before minus cost after of exchanging the contents of the blocks p and q
@@ -224,15 +277,19 @@ namespace HeiProMap {
 
             struct ThreadScratch {
                 std::vector<partition_t> nbrs;
-                std::vector<bool> seen;
+                AlignedArray<u8> seen;
                 std::vector<CandidateSwap> candidates;
+                explicit ThreadScratch(MemoryPool *p) : seen(p) {}
             };
-            std::vector<ThreadScratch> t_sc(n_threads);
+            std::vector<ThreadScratch> t_sc;
+            t_sc.reserve(n_threads);
             for (int t = 0; t < n_threads; ++t) {
-                t_sc[t].seen.assign(k, false);
+                t_sc.emplace_back(pool);
+                t_sc.back().seen.initialize(k, 0);
             }
 
-            std::vector<char> swapped(k, 0);
+            AlignedArray<char> swapped(pool);
+            swapped.initialize(k, 0);
 
             const size_t max_rounds = config.max_rounds;
             size_t total_swaps = 0;
@@ -300,7 +357,7 @@ namespace HeiProMap {
                               return a.gain > b.gain; // highest gain first
                           });
 
-                std::fill(swapped.begin(), swapped.end(), 0);
+                std::fill_n(swapped.data(), k, 0);
                 std::vector<partition_t> thirds;
 
                 size_t swaps = 0;
@@ -355,6 +412,12 @@ namespace HeiProMap {
                 total_swaps += swaps;
                 round++;
             }
+
+            for (int t = 0; t < n_threads; ++t) {
+                t_sc[t].seen.free_memory();
+            }
+            swapped.free_memory();
+            malloc_trim(0);
         }
 
         template<typename DistanceOracleT>

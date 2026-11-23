@@ -93,7 +93,8 @@ namespace HeiProMap {
             edges_w.set_pool(pool);
         }
 
-        explicit CSRGraph(const std::string &file_path) {
+        explicit CSRGraph(const std::string &file_path, MemoryPool *pool = nullptr) {
+            if (pool) set_pool(pool);
             HEIPROMAP_PROFILE_SCOPE("io", "CSRGraph", "allocate");
             if (!file_exists(file_path)) {
                 std::cerr << "File " << file_path << " does not exist!" << std::endl;

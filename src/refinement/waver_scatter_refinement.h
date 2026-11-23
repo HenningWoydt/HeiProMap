@@ -39,6 +39,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <malloc.h>
 #include <omp.h>
 
 #include "../definitions.h"
@@ -57,6 +58,7 @@ namespace HeiProMap {
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a scatter must improve the cost by more than this
         f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        bool finest_topology = false; // run scatter refinement only on the finest topology level (depth == 0)
         u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };
@@ -81,8 +83,9 @@ namespace HeiProMap {
         public:
             ScatterEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                           const WaverScatterRefinementConfiguration &t_cfg,
-                          const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link), cfg(t_cfg) {}
+                          const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                          MemoryPool *t_pool = nullptr)
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
             void run() {
                 f64 first_gain = 0.0;
@@ -129,10 +132,10 @@ namespace HeiProMap {
             };
 
             struct ScatterPlan {
-                partition_t a;
-                partition_t b;
-                weight_t total_weight;
-                f64 gain;
+                partition_t a = NO_ID;
+                partition_t b = NO_ID;
+                weight_t total_weight = 0;
+                f64 gain = 0.0;
                 std::vector<ScatterPart> parts;
             };
 
@@ -297,12 +300,15 @@ namespace HeiProMap {
                            const f64 alpha_end,
                            const f64 beta_end,
                            const f64 alpha_link,
-                           const f64 beta_link) {
+                           const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverScatterRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
-                ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                               alpha_end, beta_end, alpha_link, beta_link).run();
+                ScatterEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
+                                                     alpha_end, beta_end, alpha_link, beta_link, pool);
+                engine.run();
+                engine.release_memory();
                 return;
             }
 
@@ -310,7 +316,7 @@ namespace HeiProMap {
             std::vector<ScatterEngine<DistanceOracleT>*> engines(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                                alpha_end, beta_end, alpha_link, beta_link);
+                                                                alpha_end, beta_end, alpha_link, beta_link, pool);
             }
 
             // Pre-build quotient rows so parallel access is read-only
@@ -457,14 +463,18 @@ namespace HeiProMap {
                 // Synchronize engines quotient across threads for next round
                 if (round + 1 < config.max_rounds) {
                     for (int t = 1; t < n_threads; ++t) {
-                        delete engines[t];
-                        engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                                        alpha_end, beta_end, alpha_link, beta_link);
+                        engines[t]->reset_quotient();
                     }
                 }
             }
 
-            for (int t = 0; t < n_threads; ++t) { delete engines[t]; }
+            for (int t = 0; t < n_threads; ++t) {
+                if (engines[t]) {
+                    engines[t]->release_memory();
+                    delete engines[t];
+                }
+            }
+            malloc_trim(0);
         }
     };
 } // namespace HeiProMap

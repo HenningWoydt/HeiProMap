@@ -82,8 +82,9 @@ namespace HeiProMap {
         public:
             SplitEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                         const WaverSplitRefinementConfiguration &t_cfg,
-                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link), cfg(t_cfg) {}
+                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                        MemoryPool *t_pool = nullptr)
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
             void run() {
                 f64 first_gain = 0.0;
@@ -228,10 +229,13 @@ namespace HeiProMap {
                            const f64 alpha_end,
                            const f64 beta_end,
                            const f64 alpha_link,
-                           const f64 beta_link) {
+                           const f64 beta_link,
+                           MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSplitRefinement", "refine");
-            SplitEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                         alpha_end, beta_end, alpha_link, beta_link).run();
+            SplitEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
+                                                alpha_end, beta_end, alpha_link, beta_link, pool);
+            engine.run();
+            engine.release_memory();
         }
     };
 } // namespace HeiProMap

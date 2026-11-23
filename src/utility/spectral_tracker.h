@@ -71,7 +71,7 @@ namespace HeiProMap {
 
         static constexpr size_t kSubspace = 3;
         static constexpr vertex_t kDenseMaxN = 4096;
-        static constexpr int kCoarseRounds = 20;
+        static constexpr int kCoarseRounds = 10;
         static constexpr int kFallbackRounds = 30;
         static constexpr int kCgDepth = 24; // work budget of the CG fallback for the coarsest level
         static constexpr f64 kResidualTol = 0.03;

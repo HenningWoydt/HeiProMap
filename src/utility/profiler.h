@@ -139,6 +139,28 @@ namespace HeiProMap {
     };
 
     class Profiler {
+    private:
+        static constexpr size_t kMaxThreads = 64;
+        struct ThreadBuffer {
+            std::unordered_map<ProfileKey, TimingStats, ProfileKeyHash> stats;
+            TimingStats total;
+        };
+        ThreadBuffer thread_buffers_[kMaxThreads];
+
+        void merge_all_locked() {
+            for (size_t t = 0; t < kMaxThreads; ++t) {
+                if (thread_buffers_[t].stats.empty()) continue;
+                for (const auto &entry : thread_buffers_[t].stats) {
+                    stats_[entry.first].total_ms += entry.second.total_ms;
+                    stats_[entry.first].calls += entry.second.calls;
+                }
+                total_.total_ms += thread_buffers_[t].total.total_ms;
+                total_.calls += thread_buffers_[t].total.calls;
+                thread_buffers_[t].stats.clear();
+                thread_buffers_[t].total = TimingStats{};
+            }
+        }
+
     public:
         static Profiler &instance() {
             static Profiler profiler;
@@ -150,9 +172,15 @@ namespace HeiProMap {
                  const char *kernel_name,
                  double milliseconds) {
             #if ENABLE_PROFILER
-            std::unique_lock<std::shared_mutex> lock(mutex_);
-            stats_[{group_name, function_name, kernel_name}].add(milliseconds);
-            total_.add(milliseconds);
+            const int tid = omp_get_thread_num();
+            if (__builtin_expect(tid >= 0 && tid < static_cast<int>(kMaxThreads), 1)) {
+                thread_buffers_[tid].stats[{group_name, function_name, kernel_name}].add(milliseconds);
+                thread_buffers_[tid].total.add(milliseconds);
+            } else {
+                std::unique_lock<std::shared_mutex> lock(mutex_);
+                stats_[{group_name, function_name, kernel_name}].add(milliseconds);
+                total_.add(milliseconds);
+            }
             #else
             (void) group_name;
             (void) function_name;
@@ -165,7 +193,8 @@ namespace HeiProMap {
             #if !ENABLE_PROFILER
             return "{}";
             #else
-            std::shared_lock<std::shared_mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            const_cast<Profiler*>(this)->merge_all_locked();
             auto groups = get_hierarchy();
 
             auto escape_json = [](const std::string &text) {
@@ -359,7 +388,8 @@ namespace HeiProMap {
             #if !ENABLE_PROFILER
             return;
             #else
-            std::shared_lock<std::shared_mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            const_cast<Profiler*>(this)->merge_all_locked();
             auto groups = get_hierarchy();
 
             if (total_.total_ms <= 0.0) {
