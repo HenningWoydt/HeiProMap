@@ -964,7 +964,14 @@ namespace HeiProMap {
             config_name = "strong";
             initial_c = 32;
             vcycles = 1;
+            // perturbation steps cost about the same time per step, but flow refinement on few large blocks is expensive:
+            // 1 step for k < 256, 2 for k < 512, 3 for k < 1024, 4 steps for k >= 1024
             perturb_cycles = 4;
+            if (k > 0) {
+                u64 log2_k = 0;
+                while ((static_cast<u64>(1) << (log2_k + 1)) <= static_cast<u64>(k)) { ++log2_k; }
+                perturb_cycles = std::min<u64>(4, std::max<u64>(1, log2_k > 6 ? log2_k - 6 : 1));
+            }
             perturb_strength = 0.2;
 
             // set GPA matching algorithm
