@@ -27,6 +27,7 @@
 #ifndef HEIPROMAP_BLOCK_ADJACENCY_H
 #define HEIPROMAP_BLOCK_ADJACENCY_H
 
+#include <algorithm>
 #include <vector>
 
 #include <omp.h>
@@ -60,6 +61,8 @@ namespace HeiProMap {
         size_t m_data_capacity = 0;
         std::vector<AlignedArray<u32>> m_seen;
         std::vector<u32> m_epoch;
+        std::vector<std::vector<partition_t>> m_tmp;
+        std::vector<size_t> m_tmp_off;
 
     public:
         size_t heap_bytes() const {
@@ -118,15 +121,24 @@ namespace HeiProMap {
                 }
             }
 
-            // Pass 1: count degrees
+            if (m_tmp.size() < num_threads) { m_tmp.resize(num_threads); }
+            if (m_tmp_off.size() < m_k) { m_tmp_off.resize(m_k); }
+
+            // Single pass: every thread collects the neighbour blocks of its contiguous range of blocks
             #pragma omp parallel num_threads(num_threads)
             {
                 const u64 tid = omp_get_thread_num();
                 auto &seen = m_seen[tid];
                 u32 &epoch = m_epoch[tid];
+                auto &tmp = m_tmp[tid];
+                tmp.clear();
 
-                #pragma omp for schedule(static)
-                for (partition_t id = 0; id < m_k; ++id) {
+                const partition_t chunk = (m_k + num_threads - 1) / num_threads;
+                const partition_t lo = std::min<partition_t>(m_k, tid * chunk);
+                const partition_t hi = std::min<partition_t>(m_k, lo + chunk);
+
+                for (partition_t id = lo; id < hi; ++id) {
+                    m_tmp_off[id] = tmp.size();
                     if (bv_manager.size(id) == 0) {
                         m_degrees[id] = 0;
                         continue;
@@ -134,17 +146,17 @@ namespace HeiProMap {
                     epoch++;
                     if (epoch == 0) { seen.fill(0); epoch = 1; }
 
-                    size_t deg = 0;
+                    const size_t before = tmp.size();
                     for (const vertex_t u : bv_manager.boundary(id)) {
                         for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
                             const partition_t v_id = p_manager[g.edges_v[i]];
                             if (id != v_id && seen[v_id] != epoch) {
                                 seen[v_id] = epoch;
-                                deg++;
+                                tmp.push_back(v_id);
                             }
                         }
                     }
-                    m_degrees[id] = deg;
+                    m_degrees[id] = tmp.size() - before;
                 }
             }
 
@@ -154,35 +166,24 @@ namespace HeiProMap {
                 m_offsets[id + 1] = m_offsets[id] + m_degrees[id];
             }
 
-            // Allocate flat array
             const size_t total = m_offsets[m_k];
             if (total > m_data_capacity) {
                 m_data.initialize(total);
                 m_data_capacity = total;
             }
 
-            // Pass 2: fill
             #pragma omp parallel num_threads(num_threads)
             {
                 const u64 tid = omp_get_thread_num();
-                auto &seen = m_seen[tid];
-                u32 &epoch = m_epoch[tid];
-
-                #pragma omp for schedule(static)
-                for (partition_t id = 0; id < m_k; ++id) {
-                    if (m_degrees[id] == 0) continue;
-                    epoch++;
-                    if (epoch == 0) { seen.fill(0); epoch = 1; }
-
+                const auto &tmp = m_tmp[tid];
+                const partition_t chunk = (m_k + num_threads - 1) / num_threads;
+                const partition_t lo = std::min<partition_t>(m_k, tid * chunk);
+                const partition_t hi = std::min<partition_t>(m_k, lo + chunk);
+                for (partition_t id = lo; id < hi; ++id) {
                     size_t pos = m_offsets[id];
-                    for (const vertex_t u : bv_manager.boundary(id)) {
-                        for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
-                            const partition_t v_id = p_manager[g.edges_v[i]];
-                            if (id != v_id && seen[v_id] != epoch) {
-                                seen[v_id] = epoch;
-                                m_data[pos++] = Entry{v_id};
-                            }
-                        }
+                    const size_t src = m_tmp_off[id];
+                    for (size_t j = 0; j < m_degrees[id]; ++j) {
+                        m_data[pos + j] = Entry{tmp[src + j]};
                     }
                 }
             }
