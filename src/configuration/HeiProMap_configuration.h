@@ -262,6 +262,8 @@ namespace HeiProMap {
             {"--bnb-keep", "", "Branch-and-bound bisection: fraction of the seed ball pairs (best first solve flow) that are searched.", "1.0", "", false},
             {"--flow-bisection-seeds-bottom", "", "Flow bisection: seeds on the bottom hierarchy level (cheapest distance).", "2", "", false},
             {"--use-parallel-contraction", "", "Use parallel contraction (true/false).", "", "", false},
+            {"--flow-pierce-steps", "", "Simple flow refinement: imbalanced min cuts with positive gain are repaired by locking boundary vertices of the overweight side to the other terminal and re-solving, at most this many times (0 = off).", "0", "", false},
+            {"--flow-pierce-beam", "", "Simple flow refinement piercing: alternatives expanded per search node.", "2", "", false},
             {"--simple-accept-zero-gain", "", "With the simple refiners: the simple flow refinement applies zero-gain cuts like the regular one (true/false).", "true", "", false},
             {"--force-parallel-suite", "", "Always use the parallel suite (simple refiners without quotient graph / block connectivity, parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
             {"--simple-refinement", "", "Explicitly enable/disable only the simple refiners (true/false). Default: follows the parallel suite.", "", "", false},
@@ -366,6 +368,8 @@ namespace HeiProMap {
         bool parallel_suite = false;
         bool simple_refinement = false;
         bool simple_accept_zero_gain = true;
+        u64 flow_pierce_steps = 0;
+        u64 flow_pierce_beam = 2;
 
         std::string config_name = "undefined";
 
@@ -513,6 +517,8 @@ namespace HeiProMap {
                 const std::string val = get("--simple-refinement");
                 simple_refinement = (val == "true" || val == "1" || val == "yes");
             }
+            if (is_set("--flow-pierce-beam")) { flow_pierce_beam = std::stoull(get("--flow-pierce-beam")); }
+            if (is_set("--flow-pierce-steps")) { flow_pierce_steps = std::stoull(get("--flow-pierce-steps")); }
             if (is_set("--simple-accept-zero-gain")) {
                 const std::string val = get("--simple-accept-zero-gain");
                 simple_accept_zero_gain = (val == "true" || val == "1" || val == "yes");
@@ -1105,6 +1111,8 @@ namespace HeiProMap {
             c.use_edge_cut = flow_based_refinement_config.use_edge_cut;
             c.always_include_boundary = flow_based_refinement_config.always_include_boundary;
             c.accept_zero_gain = simple_accept_zero_gain;
+            c.pierce_steps = flow_pierce_steps;
+            c.pierce_beam = flow_pierce_beam;
             return c;
         }
 

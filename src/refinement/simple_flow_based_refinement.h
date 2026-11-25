@@ -28,6 +28,9 @@
 #define HEIPROMAP_SIMPLE_FLOW_BASED_REFINEMENT_H
 
 #include <algorithm>
+#include <deque>
+#include <memory>
+#include <unordered_set>
 #include <cmath>
 #include <vector>
 #include <limits>
@@ -45,6 +48,7 @@
 #include "../utility/random_engine.h"
 #include "../utility/translation_table.h"
 #include "../utility/push_relabel.h"
+#include "region_bk.h"
 #include "../utility/memory_stack.h"
 #include "../utility/flow.h"
 
@@ -65,6 +69,8 @@ namespace HeiProMap {
         u64 closed_vertex_sets_repeats = 100;
         bool use_edge_cut = true;
         bool always_include_boundary = false; // include the whole pair boundary in the region, even beyond the weight cap
+        u64 pierce_beam = 2;                  // branching of the lock set search: alternatives per node
+        u64 pierce_steps = 0;                 // imbalanced min cut with positive gain: branch-and-bound over lock sets (boundary vertices of the overweight side locked to the other terminal, flow continued incrementally); number of expanded nodes, 0 = off
         bool accept_zero_gain = false;        // apply valid cuts that change the partition but have gain 0 (explores more, grows the region budget alpha)
     };
 
@@ -99,6 +105,7 @@ namespace HeiProMap {
         std::vector<std::vector<u8>> t_connected_vecs;
 
         std::vector<PushRelabel<weight_t>> prs;
+        std::vector<RegionBK> bks;
         std::vector<MemoryStack> pr_mems;
         std::vector<ResidualFlowNetwork> residual_flow_networks;
         std::vector<SCCGraph> scc_graphs;
@@ -142,6 +149,7 @@ namespace HeiProMap {
             t_connected_vecs.resize(m_threads);
 
             prs.resize(m_threads);
+            bks.resize(m_threads);
             pr_mems.resize(m_threads);
             residual_flow_networks.resize(m_threads);
             scc_graphs.resize(m_threads);
@@ -356,7 +364,128 @@ namespace HeiProMap {
                 bool is_valid = cut_is_valid<t_uniform_v_weights>(
                     g, p_manager, left_id, right_id, is_left, left_region, right_region, translation_table);
 
-                if (!is_valid && !config->use_closed_vertex_set) {
+                bool pierce_tried = false;
+                if (!is_valid && config->pierce_steps > 0) {
+                    pierce_tried = true;
+                    // The imbalanced min cut is repaired by a branch-and-bound over lock sets (like the bnb bisection):
+                    // boundary vertices of the overweight side are locked to the other terminal and the flow is continued
+                    // from the parent node. The gain of a node only shrinks when more vertices are locked, so nodes whose gain
+                    // does not beat the best valid cut are dropped; locked sets are deduplicated.
+                    const weight_t min_gain = config->accept_zero_gain ? 0 : 1;
+                    const weight_t g_cut = calculate_gain<t_uniform_e_weights>(
+                        g, p_manager, d_oracle, is_left, left_id, right_id, left_region, right_region, translation_table, region_marker, region_mark);
+                    if (g_cut >= min_gain) {
+                        RegionBK &bk = bks[tid];
+                        if (!d_oracle.last_level_pair(left_id, right_id) || !config->use_edge_cut) {
+                            build_flow_network_with_penalties<t_uniform_e_weights>(
+                                g, d_oracle, p_manager, left_id, right_id, left_region, right_region,
+                                bk, pr_mem, translation_table, region_marker, region_mark, alpha, s_connected, t_connected);
+                        } else {
+                            build_flow_network_no_penalties<t_uniform_e_weights>(
+                                g, p_manager, left_id, right_id, left_region, right_region,
+                                bk, pr_mem, translation_table, region_marker, region_mark, s_connected, t_connected);
+                        }
+                        bk.solve();
+
+                        struct PNode {
+                            std::shared_ptr<const RegionBK::Snapshot> snap;
+                            std::vector<std::pair<int, bool>> add; // locks applied by this node (flow node, to sink)
+                            std::vector<int> locked;               // all locked flow nodes of the chain
+                            u64 key;
+                        };
+                        auto vwt = [&](vertex_t u) { return (weight_t) (t_uniform_v_weights ? 1 : g.v_weight(u)); };
+                        auto vtx_of = [&](int lu) { return lu < (int) left_region.size() ? left_region[lu] : right_region[lu - left_region.size()]; };
+                        auto zob = [](u64 x) {
+                            x += 0x9e3779b97f4a7c15ULL;
+                            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                            return x ^ (x >> 31);
+                        };
+
+                        std::deque<PNode> queue;
+                        std::unordered_set<u64> visited;
+                        queue.push_back({std::make_shared<const RegionBK::Snapshot>(bk.snapshot()), {}, {}, 0});
+                        std::vector<u8> cur_left(flow_n), best_left;
+                        weight_t best_gain = min_gain - 1;
+                        u64 expanded = 0;
+                        std::vector<std::pair<f64, int>> cands;
+                        while (!queue.empty() && expanded < config->pierce_steps) {
+                            PNode nd = std::move(queue.front());
+                            queue.pop_front();
+                            if (!visited.insert(nd.key).second) continue;
+                            ++expanded;
+                            bk.restore(*nd.snap);
+                            for (const auto &pv: nd.add) {
+                                if (pv.second) { bk.add_sink(pv.first); } else { bk.add_source(pv.first); }
+                            }
+                            bk.augment();
+                            for (size_t i = 0; i < flow_n; ++i) { cur_left[i] = bk.on_source_side(static_cast<int>(i)) ? 1 : 0; }
+                            const weight_t gain = calculate_gain<t_uniform_e_weights>(
+                                g, p_manager, d_oracle, cur_left, left_id, right_id, left_region, right_region, translation_table, region_marker, region_mark);
+                            if (gain <= best_gain) continue; // gain only shrinks below this node
+                            weight_t lw = p_manager.get_bweight(left_id), rw = p_manager.get_bweight(right_id);
+                            for (const vertex_t u: left_region) { if (cur_left[translation_table.get_n(u)] == 0) { lw -= vwt(u); rw += vwt(u); } }
+                            for (const vertex_t u: right_region) { if (cur_left[translation_table.get_n(u)] == 1) { rw -= vwt(u); lw += vwt(u); } }
+                            const bool left_over = lw > p_manager.get_lmax(left_id);
+                            const bool right_over = rw > p_manager.get_lmax(right_id);
+                            if (!left_over && !right_over) {
+                                best_gain = gain;
+                                best_left = cur_left;
+                                continue;
+                            }
+                            const weight_t over = left_over ? lw - p_manager.get_lmax(left_id) : rw - p_manager.get_lmax(right_id);
+                            const u8 over_side = left_over ? 1 : 0;
+                            std::vector<u8> &is_locked = is_left_2; // scratch
+                            is_locked.assign(flow_n, 0);
+                            for (const int lu: nd.locked) is_locked[lu] = 1;
+                            cands.clear();
+                            auto collect = [&](const std::vector<vertex_t> &reg) {
+                                for (const vertex_t u: reg) {
+                                    const int lu = static_cast<int>(translation_table.get_n(u));
+                                    if (cur_left[lu] != over_side || is_locked[lu]) continue;
+                                    weight_t c_over = 0, c_other = 0;
+                                    for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                                        const vertex_t v = g.edges_v[i];
+                                        if (region_marker[v] != region_mark && region_marker[v] != region_mark - 1) continue;
+                                        const weight_t w = t_uniform_e_weights ? 1 : g.edge_w(i);
+                                        (cur_left[translation_table.get_n(v)] == over_side ? c_over : c_other) += w;
+                                    }
+                                    if (c_other == 0) continue;
+                                    cands.emplace_back((f64) vwt(u) / std::max(1.0, (f64) (c_over - c_other) + 1.0), lu);
+                                }
+                            };
+                            collect(left_region);
+                            collect(right_region);
+                            if (cands.empty()) continue;
+                            std::sort(cands.begin(), cands.end(), [](const auto &x, const auto &y) {
+                                return x.first != y.first ? x.first > y.first : x.second < y.second;
+                            });
+                            const weight_t batch = std::max<weight_t>(1, over / 2);
+                            auto snap = std::make_shared<const RegionBK::Snapshot>(bk.snapshot());
+                            for (size_t c = 0; c < config->pierce_beam && c < cands.size(); ++c) {
+                                PNode ch;
+                                ch.snap = snap;
+                                ch.locked = nd.locked;
+                                ch.key = nd.key;
+                                weight_t got = 0;
+                                for (size_t q = c; q < cands.size() && got < batch; ++q) {
+                                    const int lu = cands[q].second;
+                                    ch.add.emplace_back(lu, left_over);
+                                    ch.locked.push_back(lu);
+                                    ch.key ^= zob((u64) lu * 2 + (left_over ? 1 : 0));
+                                    got += vwt(vtx_of(lu));
+                                }
+                                if (!visited.count(ch.key)) queue.push_back(std::move(ch));
+                            }
+                        }
+                        if (!best_left.empty()) {
+                            is_left = best_left;
+                            is_valid = true;
+                        }
+                    }
+                }
+
+                if (!is_valid && (!config->use_closed_vertex_set || pierce_tried)) {
                     if (alpha <= 1.0) break;
                     alpha = std::max(alpha / alpha_modifier, 1.0);
                     continue;
@@ -493,7 +622,7 @@ namespace HeiProMap {
             return curr_weight;
         }
 
-        template<bool t_uniform_e_weights, typename DistanceOracleT>
+        template<bool t_uniform_e_weights, typename DistanceOracleT, typename NetT>
         void build_flow_network_with_penalties(const graph_t &g,
                                                const DistanceOracleT &d_oracle,
                                                const p_manager_t &p_manager,
@@ -501,21 +630,22 @@ namespace HeiProMap {
                                                partition_t right_id,
                                                std::vector<vertex_t> &left_region,
                                                std::vector<vertex_t> &right_region,
-                                               PushRelabel<weight_t> &pr,
+                                               NetT &pr,
                                                MemoryStack &pr_mem,
                                                TranslationTable<vertex_t> &translation_table,
                                                AlignedArray<u32> &region_marker,
                                                u32 &region_mark,
                                                f64,
                                                std::vector<u8> &s_connected,
-                                               std::vector<u8> &t_connected) {
+                                               std::vector<u8> &t_connected,
+                                               const int extra_m = 0) {
             u32 left_mark = region_mark - 1;
             u32 right_mark = region_mark;
             weight_t distance = d_oracle.get(left_id, right_id);
 
             int n = static_cast<int>(left_region.size() + right_region.size());
             int src = n, snk = n + 1;
-            int m = 2 * n;
+            int m = 2 * n + extra_m;
             for (size_t j = 0; j < left_region.size(); ++j) {
                 m += static_cast<int>(g.neighborhoods[left_region[j] + 1] - g.neighborhoods[left_region[j]]);
             }
@@ -611,26 +741,27 @@ namespace HeiProMap {
             }
         }
 
-        template<bool t_uniform_e_weights>
+        template<bool t_uniform_e_weights, typename NetT>
         void build_flow_network_no_penalties(const graph_t &g,
                                              const p_manager_t &p_manager,
                                              partition_t left_id,
                                              partition_t right_id,
                                              std::vector<vertex_t> &left_region,
                                              std::vector<vertex_t> &right_region,
-                                             PushRelabel<weight_t> &pr,
+                                             NetT &pr,
                                              MemoryStack &pr_mem,
                                              TranslationTable<vertex_t> &translation_table,
                                              AlignedArray<u32> &region_marker,
                                              u32 &region_mark,
                                              std::vector<u8> &s_connected,
-                                             std::vector<u8> &t_connected) {
+                                             std::vector<u8> &t_connected,
+                                             const int extra_m = 0) {
             u32 left_mark = region_mark - 1;
             u32 right_mark = region_mark;
 
             int n = static_cast<int>(left_region.size() + right_region.size());
             int src = n, snk = n + 1;
-            int m = 2 * n;
+            int m = 2 * n + extra_m;
             for (size_t j = 0; j < left_region.size(); ++j) {
                 m += static_cast<int>(g.neighborhoods[left_region[j] + 1] - g.neighborhoods[left_region[j]]);
             }
