@@ -83,6 +83,11 @@ namespace HeiProMap {
             return ptr;
         }
 
+        size_t get_capacity() const { return capacity; }
+        size_t get_offset() const { return offset; }
+        double get_capacity_mb() const { return (double) capacity / (1024.0 * 1024.0); }
+        double get_offset_mb() const { return (double) offset / (1024.0 * 1024.0); }
+
         void clear() { offset = 0; }
     };
 }

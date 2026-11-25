@@ -50,6 +50,7 @@
 #include "../refinement/waver_message_refinement.h"
 #include "../refinement/waver_sa_refinement.h"
 #include "../refinement/waver_swap_refinement.h"
+#include "../refinement/waver_link_refinement.h"
 #include "../utility/spectral_tracker.h"
 #include "../utility/utils.h"
 
@@ -193,6 +194,7 @@ namespace HeiProMap {
             {"--scatter-rounds", "", "Maximum rounds of the scatter refinement on one level.", "", "", false},
             {"--scatter-cutoff-fraction", "", "Scatter refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--scatter-finest-topology", "", "Run scatter refinement only on the finest topology level (depth == 0) (0/1, default 0).", "", "", false},
+            {"--scatter-post-chain-only", "", "Run scatter refinement only after chain refinement, skipping pre-chain pass (0/1, default 0).", "", "", false},
             {"--scatter-verbose", "", "Print the statistics of every round of the scatter refinement (0/1).", "", "", false},
             {"--chain-refinement", "", "Run the chain refinement, which moves a sender group into a block without room for it and passes the overload on along a chain of moves (0/1). On in the presets, but off in the spectral mode unless set.", "", "", false},
             {"--chain-depth", "", "Maximum number of moves in one chain of the chain refinement.", "", "", false},
@@ -244,6 +246,13 @@ namespace HeiProMap {
             {"--max-pe-swaps", "", "Swap refinement, first stage: the most swaps of the contents of two PEs (0: skip the stage; default: no limit).", "", "", false},
             {"--max-group-swaps", "", "Swap refinement, second stage: the most swaps of a sender group of each of two PEs (0: skip the stage, the default).", "", "", false},
             {"--max-vertex-swaps", "", "Swap refinement, third stage: the most swaps of a vertex of each of two PEs (0: skip the stage, the default).", "", "", false},
+            {"--link-refinement", "", "Run link-congestion refinement to reduce peak directed 2D mesh link load via targeted PE swaps (0/1).", "", "", false},
+            {"--link-threshold", "", "Only run link refinement if initial max link load exceeds this threshold (0: always run when enabled).", "0.0", "", false},
+            {"--link-passes", "", "Maximum passes of link-congestion refinement.", "4", "", false},
+            {"--link-hot-links", "", "Number of highest-load directed links to seed link refinement search.", "32", "", false},
+            {"--link-hot-blocks", "", "Maximum number of link-contributing PEs examined per link refinement pass.", "128", "", false},
+            {"--link-finest-topology", "", "Run link refinement only on the finest topology level (depth == 0) (0/1, default 1).", "1", "", false},
+            {"--link-verbose", "", "Print link-congestion refinement progress (0/1).", "0", "", false},
             {"--annealing-iterations", "", "Number of simulated annealing swap iterations on every level (0 = off).", "0", "", false},
             {"--annealing-radius", "", "Max swap radius of the simulated annealing.", "", "", false},
             {"--smash-rounds", "", "Multilevel mode: rounds of smash and repair on the finished mapping: the windows around the busiest PEs are placed again from scratch and the mapping is repaired; kept if the busiest PE gets less load (0: off).", "", "", false},
@@ -376,6 +385,7 @@ namespace HeiProMap {
         WaverChainRefinementConfiguration       waver_chain_refinement_config       = WaverChainRefinementConfiguration("Waver Chain Refinement");
         WaverSplitRefinementConfiguration       waver_split_refinement_config       = WaverSplitRefinementConfiguration("Waver Split Refinement");
         WaverSARefinementConfiguration          waver_sa_refinement_config          = WaverSARefinementConfiguration("Waver Simulated Annealing");
+        WaverLinkRefinementConfiguration        waver_link_refinement_config        = WaverLinkRefinementConfiguration("Waver Link Congestion Refinement");
 
         WaverHeiProMapConfiguration() = default;
 
@@ -467,6 +477,7 @@ namespace HeiProMap {
             waver_swap_refinement_config.threads = threads;
             waver_chain_refinement_config.threads = threads;
             waver_scatter_refinement_config.threads = threads;
+            waver_link_refinement_config.threads = threads;
             waver_message_refinement_config.threads = threads;
             waver_crowd_refinement_config.threads = threads;
 
@@ -759,6 +770,7 @@ namespace HeiProMap {
             if (is_set("--scatter-rounds")) waver_scatter_refinement_config.max_rounds = std::stoull(get("--scatter-rounds"));
             if (is_set("--scatter-cutoff-fraction")) waver_scatter_refinement_config.gain_cutoff_fraction = std::stod(get("--scatter-cutoff-fraction"));
             if (is_set("--scatter-finest-topology")) waver_scatter_refinement_config.finest_topology = std::stoull(get("--scatter-finest-topology")) != 0;
+            if (is_set("--scatter-post-chain-only")) waver_scatter_refinement_config.post_chain_only = std::stoull(get("--scatter-post-chain-only")) != 0;
             if (is_set("--scatter-verbose")) waver_scatter_refinement_config.verbose = std::stoull(get("--scatter-verbose")) != 0;
             if (is_set("--chain-refinement")) waver_chain_refinement_config.enabled = std::stoull(get("--chain-refinement")) != 0;
             if (is_set("--chain-depth")) waver_chain_refinement_config.max_depth = std::stoull(get("--chain-depth"));
@@ -834,6 +846,13 @@ namespace HeiProMap {
             if (is_set("--message-refinement-iterations")) waver_message_refinement_config.max_iters = std::stoull(get("--message-refinement-iterations"));
             if (is_set("--message-cutoff-fraction")) waver_message_refinement_config.gain_cutoff_fraction = std::stod(get("--message-cutoff-fraction"));
             if (is_set("--message-verbose")) waver_message_refinement_config.verbose = std::stoull(get("--message-verbose")) != 0;
+            if (is_set("--link-refinement")) waver_link_refinement_config.enabled = std::stoull(get("--link-refinement")) != 0;
+            if (is_set("--link-threshold")) waver_link_refinement_config.min_threshold = std::stod(get("--link-threshold"));
+            if (is_set("--link-passes")) waver_link_refinement_config.max_passes = std::stoull(get("--link-passes"));
+            if (is_set("--link-hot-links")) waver_link_refinement_config.hot_links = std::stoull(get("--link-hot-links"));
+            if (is_set("--link-hot-blocks")) waver_link_refinement_config.hot_blocks = std::stoull(get("--link-hot-blocks"));
+            if (is_set("--link-finest-topology")) waver_link_refinement_config.finest_topology = std::stoull(get("--link-finest-topology")) != 0;
+            if (is_set("--link-verbose")) waver_link_refinement_config.verbose = std::stoull(get("--link-verbose")) != 0;
             if (is_set("--smash-rounds")) smash_rounds = std::stoull(get("--smash-rounds"));
             if (is_set("--smash-count")) smash_count = std::stoull(get("--smash-count"));
             if (is_set("--smash-radius")) smash_radius = std::stoull(get("--smash-radius"));

@@ -98,6 +98,9 @@ int main(const int argc, char *argv[]) {
     auto t_read_end = HeiProMap::get_time_point();
     HeiProMap::f64 read_io_ms = HeiProMap::get_milli_seconds(t_read_start, t_read_end);
 
+    std::cout << "[MEM] Graph Loaded                  | RSS: " << std::fixed << std::setprecision(2) << HeiProMap::get_memory_usage_gb() << " GB"
+              << " | Pool in-use: " << ((double)pool.total_in_use() / (1024.0 * 1024.0)) << " MB" << std::endl << std::flush;
+
     std::vector<HeiProMap::partition_t> partition;
     if (ac.mode == "spectral") {
         HeiProMap::WaverSpectralSolver solver(std::move(g), std::move(topology), ac, &pool);

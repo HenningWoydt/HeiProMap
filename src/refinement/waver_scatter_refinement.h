@@ -59,6 +59,7 @@ namespace HeiProMap {
         f64 min_gain = 1e-6;      // a scatter must improve the cost by more than this
         f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
         bool finest_topology = false; // run scatter refinement only on the finest topology level (depth == 0)
+        bool post_chain_only = false; // run scatter only after chain/split, omitting the pre-chain pass
         u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
     };

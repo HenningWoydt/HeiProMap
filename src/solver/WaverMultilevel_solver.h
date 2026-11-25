@@ -2304,27 +2304,34 @@ namespace HeiProMap {
                 }
                 // After the message refinement: scatter, then chains and splits, then scatter again (they free room again).
                 const bool scatter_active = scatter_cfg.enabled && (!scatter_cfg.finest_topology || d_oracle.depth() == 0);
-                if (scatter_active) {
+                if (scatter_active && !scatter_cfg.post_chain_only) {
+                    auto sp = get_time_point();
                     WaverScatterRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, scatter_cfg,
                                                    ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                    &m_pool());
+                    timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
                 }
                 if (chain_cfg.enabled && (!chain_cfg.finest_topology || d_oracle.depth() == 0)) {
+                    auto sp = get_time_point();
                     WaverChainRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, chain_cfg,
                                                  ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                  &m_pool());
+                    timings.chain_refine_ms += get_milli_seconds(sp, get_time_point());
                 }
                 if (split_cfg.enabled) {
+                    auto sp = get_time_point();
                     WaverSplitRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, split_cfg,
                                                  ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                  &m_pool());
+                    timings.split_refine_ms += get_milli_seconds(sp, get_time_point());
                 }
                 if (scatter_active && (chain_cfg.enabled || split_cfg.enabled)) {
+                    auto sp = get_time_point();
                     WaverScatterRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle, scatter_cfg,
                                                    ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                    &m_pool());
+                    timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
                 }
-                timings.group_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 dump_state("post_group");
                 print_step("group moves");
             }
@@ -2413,6 +2420,16 @@ namespace HeiProMap {
                                           ac.alpha_link, ac.beta_link);
                 timings.sa_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("sa");
+            }
+
+            if (ac.waver_link_refinement_config.enabled && (!ac.waver_link_refinement_config.finest_topology || d_oracle.depth() == 0)) {
+                auto sp_local = get_time_point();
+                WaverLinkRefinement::refine(graphs.back(), p_manager, d_oracle,
+                                            ac.waver_link_refinement_config,
+                                            ac.alpha_link, ac.beta_link,
+                                            &m_pool());
+                timings.link_refine_ms += get_milli_seconds(sp_local, get_time_point());
+                print_step("link");
             }
 
             structures_fresh = false; // the swap refinements relabel PEs in p_manager only

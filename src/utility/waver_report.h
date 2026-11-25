@@ -55,7 +55,9 @@ namespace HeiProMap {
         f64 msg_refine_ms = 0.0;
         f64 swap_refine_ms = 0.0;
         f64 long_msg_refine_ms = 0.0;
-        f64 group_refine_ms = 0.0;
+        f64 scatter_refine_ms = 0.0;
+        f64 chain_refine_ms = 0.0;
+        f64 split_refine_ms = 0.0;
         f64 busy_refine_ms = 0.0;
         f64 crowd_refine_ms = 0.0;
         f64 shift_refine_ms = 0.0;
@@ -65,11 +67,12 @@ namespace HeiProMap {
         f64 cycle_refine_ms = 0.0;
         f64 sa_refine_ms = 0.0;
         f64 corner_refine_ms = 0.0;
+        f64 link_refine_ms = 0.0;
         f64 misc_ms = 0.0;
 
         f64 total_ms() const {
             return misc_ms + prepartition_ms + spectral_ms + coarsening_ms + contraction_ms + initial_partitioning_ms
-                   + uncontraction_ms + rebalance_ms + refinement_ms + corner_refine_ms;
+                   + uncontraction_ms + rebalance_ms + refinement_ms + corner_refine_ms + link_refine_ms;
         }
     };
 
@@ -153,7 +156,9 @@ namespace HeiProMap {
         time_row("  Msg Refinement", t.msg_refine_ms);
         time_row("  Swap", t.swap_refine_ms);
         time_row("  Long Msg", t.long_msg_refine_ms);
-        time_row("  Scatter/Chain/Split", t.group_refine_ms);
+        time_row("  Scatter", t.scatter_refine_ms);
+        time_row("  Chain", t.chain_refine_ms);
+        time_row("  Split", t.split_refine_ms);
         time_row("  Cycle", t.cycle_refine_ms);
         time_row("  Busy", t.busy_refine_ms);
         time_row("  Crowd", t.crowd_refine_ms);
@@ -163,6 +168,7 @@ namespace HeiProMap {
         time_row("  Smash (incl.)", t.smash_ms);
         time_row("  Sim. Annealing", t.sa_refine_ms);
         time_row("  Corner (final)", t.corner_refine_ms);
+        time_row("  Link Congestion", t.link_refine_ms);
         time_row("Misc (setup, rebuilds, other)", t.misc_ms);
         time_row("ALL", t.total_ms());
         os << std::flush;

@@ -482,25 +482,31 @@ namespace HeiProMap {
             const bool chain = ac.waver_chain_refinement_config.enabled;
             const bool split = ac.waver_split_refinement_config.enabled;
             if (!scatter && !chain && !split) { return; }
-            auto sp_local = get_time_point();
             graph_t &g = graphs.back();
             if (scatter) {
+                auto sp = get_time_point();
                 WaverScatterRefinement::refine(g, p_manager, bv_manager, d_oracle, ac.waver_scatter_refinement_config,
                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
             }
             if (chain) {
+                auto sp = get_time_point();
                 WaverChainRefinement::refine(g, p_manager, bv_manager, d_oracle, ac.waver_chain_refinement_config,
                                              ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                timings.chain_refine_ms += get_milli_seconds(sp, get_time_point());
             }
             if (split) {
+                auto sp = get_time_point();
                 WaverSplitRefinement::refine(g, p_manager, bv_manager, d_oracle, ac.waver_split_refinement_config,
                                              ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                timings.split_refine_ms += get_milli_seconds(sp, get_time_point());
             }
             if (scatter && (chain || split)) {
+                auto sp = get_time_point();
                 WaverScatterRefinement::refine(g, p_manager, bv_manager, d_oracle, ac.waver_scatter_refinement_config,
                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
             }
-            timings.group_refine_ms += get_milli_seconds(sp_local, get_time_point());
         }
 
         // All refinements, in order. Each is switched on by its configuration. Simulated annealing swaps whole PEs.
