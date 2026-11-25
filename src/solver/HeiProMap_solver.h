@@ -32,6 +32,7 @@
 
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/partition_manager.h"
+#include "../datastructures/subgraph_extractor.h"
 #include "../datastructures/quotient_graph.h"
 #include "../datastructures/large_quotient_graph.h"
 #include "../datastructures/block_conn.h"
@@ -102,6 +103,15 @@ namespace HeiProMap {
         SimpleLabelPropagationConfiguration simple_lp_config = SimpleLabelPropagationConfiguration("Simple Label Propagation");
         SimpleQuotientGraphRefinementConfiguration simple_qg_config = SimpleQuotientGraphRefinementConfiguration("Simple Quotient Graph");
         SimpleFlowBasedRefinementConfiguration simple_flow_config = SimpleFlowBasedRefinementConfiguration("Simple Flow Based");
+
+        // deep initial partitioning (--deep-init): blocks that are not split yet carry the PEs of their subtree
+        bool m_deep = false;
+        weight_t m_cluster_lmax = 0;               // > 0: size bound of the coarsening (instead of lmax of the k blocks)
+        std::vector<partition_t> m_k_rem;           // m_k_rem[l] = number of PEs below a block of level l
+        std::vector<partition_t> m_blk_level;       // level of every block id (0 = final block)
+        SubgraphExtractor m_sub_extractor;
+        std::vector<partition_t> m_inter_ids;
+        std::vector<partition_t> m_inter_dense;
 
         f64 misc_ms = 0.0;
         f64 coarsening_ms = 0.0;
@@ -377,7 +387,11 @@ namespace HeiProMap {
             f64 level_imbalance = 0.0;
             [[maybe_unused]] weight_t level_lmax = 0;
 
-            while (graphs.back().n > ac.k * mult) {
+            const bool deep = ac.deep_init != 0 && ac.hierarchy.size() >= 2 && ac.coarsening_algorithm_id == COARSENING_ALG_SIZE_CONSTRAINED_LP;
+            if (deep) { deep_setup(); }
+            const vertex_t target_n = deep ? static_cast<vertex_t>(ac.hierarchy.back()) * mult : static_cast<vertex_t>(ac.k) * mult;
+
+            while (graphs.back().n > target_n) {
                 #if ENABLE_PROFILER
                 level_infos.emplace_back();
                 level_infos[level].level = level;
@@ -415,7 +429,7 @@ namespace HeiProMap {
                 graphs.back().write_graph(ac.coarsest_graph_out);
             }
 
-            partition(level, level_imbalance);
+            if (deep) { deep_initial_partition(); } else { partition(level, level_imbalance); }
             initial_n_empty_partitions = 0;
             initial_n_overloaded_partitions = 0;
             initial_sum_too_much = 0;
@@ -425,6 +439,7 @@ namespace HeiProMap {
                 initial_sum_too_much += std::max((weight_t) 0, p_manager.get_bweight(id) - level_lmax);
             }
 
+            if (deep && mappings.empty()) { deep_intermediate(0); }
             rebalancing(level, level_imbalance);
             refinement(level, level_imbalance);
 
@@ -439,6 +454,8 @@ namespace HeiProMap {
             #endif
 
             uncoarsen(level);
+            m_deep = false;
+            m_cluster_lmax = 0;
 
             for (u64 cycle = 0; cycle < ac.vcycles && graphs.size() == 1; ++cycle) {
                 v_cycle();
@@ -460,6 +477,8 @@ namespace HeiProMap {
                 const f64 level_imbalance = ac.imbalance;
                 [[maybe_unused]] const weight_t level_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
                 uncontraction(level);
+
+                if (m_deep) { deep_intermediate(level); }
 
                 rebalancing(level, level_imbalance);
 
@@ -608,8 +627,10 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("partition", "misc", "initialize_datastructures");
                 p_manager.reset_weights();
                 // flat k-way partition: every block is a PE (level 0), the matchers only visit active blocks
-                for (partition_t id = 0; id < ac.k; ++id) {
-                    p_manager.set_hierarchy_level(id, 0);
+                if (!m_deep) {
+                    for (partition_t id = 0; id < ac.k; ++id) {
+                        p_manager.set_hierarchy_level(id, 0);
+                    }
                 }
                 bv_manager.reset();
                 const bool use_ds = !ac.simple_refinement; // q_graph and block_conn
@@ -650,6 +671,117 @@ namespace HeiProMap {
             }
         }
 
+        // limits of the blocks: final blocks may weigh lmax, a block that is not split yet the weight of its PEs
+        void set_block_lmax(const f64 level_imbalance) {
+            const weight_t lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs.back().g_weight / (f64) ac.k));
+            for (partition_t i = 0; i < ac.k; ++i) {
+                p_manager.set_lmax(i, m_deep ? lmax * static_cast<weight_t>(m_k_rem[m_blk_level[i]]) : lmax);
+            }
+        }
+
+        void deep_setup() {
+            const size_t h = ac.hierarchy.size();
+            m_deep = true;
+            m_k_rem.assign(h + 1, 1);
+            for (size_t i = 0; i < h; ++i) { m_k_rem[i + 1] = m_k_rem[i] * ac.hierarchy[i]; }
+            m_blk_level.assign(ac.k, 0);
+            m_inter_dense.assign(ac.k, std::numeric_limits<partition_t>::max());
+            m_sub_extractor.initialize(ac.k, ac.threads, &m_pool);
+            // coarse vertices may weigh as much as the bound of the top level blocks allows
+            const weight_t lmax = std::ceil((1.0 + ac.imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
+            m_cluster_lmax = lmax * static_cast<weight_t>(m_k_rem[h - 1]);
+        }
+
+        // top level: z-way partition of the coarsest graph; block j gets the id j * (PEs of a top block)
+        void deep_initial_partition() {
+            auto sp = get_time_point();
+            const graph_t &g = graphs.back();
+            const size_t h = ac.hierarchy.size();
+            const partition_t z = ac.hierarchy.back();
+            const partition_t spacing = m_k_rem[h - 1];
+            const weight_t lmax = std::ceil((1.0 + ac.imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
+            const weight_t child_lmax = lmax * static_cast<weight_t>(spacing);
+            f64 imb = ((f64) (child_lmax * static_cast<weight_t>(z)) / (f64) g.g_weight) - 1.0;
+            if (imb <= 0.0) { imb = 0.0001; }
+
+            FlowBisectionPartitioner::partition(g, p_manager, {z}, {static_cast<weight_t>(1)}, imb, ac.flow_bisection_config, ac.seed, ac.threads);
+
+            std::vector<partition_t> label(g.n);
+            for (vertex_t u = 0; u < g.n; ++u) { label[u] = p_manager[u] * spacing; }
+            p_manager.reset_weights();
+            for (vertex_t u = 0; u < g.n; ++u) { p_manager.set(u, g.uniform_v_weights ? 1 : g.v_weight(u), label[u]); }
+            for (partition_t j = 0; j < z; ++j) {
+                m_blk_level[j * spacing] = h - 1;
+                p_manager.set_hierarchy_level(j * spacing, h - 1);
+            }
+
+            build_partition_state(true);
+            initial_partitioning_ms += get_milli_seconds(sp, get_time_point());
+        }
+
+        // Splits every block that has enough vertices (or, on the finest level, every block) into the factor of its
+        // hierarchy level. New blocks may be big enough to be split again.
+        void deep_intermediate(const u64 level) {
+            auto sp = get_time_point();
+            const graph_t &g = graphs.back();
+            const weight_t lmax = std::ceil((1.0 + ac.imbalance) * ((f64) graphs[0].g_weight / (f64) ac.k));
+            bool any = false;
+
+            while (true) {
+                m_inter_ids.clear();
+                for (partition_t id = 0; id < ac.k; ++id) {
+                    if (!p_manager.is_active(id) || m_blk_level[id] == 0) { continue; }
+                    const vertex_t threshold = ac.initial_c * ac.hierarchy[m_blk_level[id] - 1];
+                    if (p_manager.size(id) >= threshold || level == 0) {
+                        m_inter_dense[id] = m_inter_ids.size();
+                        m_inter_ids.push_back(id);
+                    }
+                }
+                if (m_inter_ids.empty()) { break; }
+                any = true;
+
+                m_sub_extractor.extract(g, p_manager, m_inter_ids, m_inter_dense);
+                for (partition_t id: m_inter_ids) { m_inter_dense[id] = std::numeric_limits<partition_t>::max(); }
+
+                for (size_t i = 0; i < m_inter_ids.size(); ++i) {
+                    const partition_t block_id = m_inter_ids[i];
+                    const partition_t block_level = m_blk_level[block_id];
+                    const partition_t b = ac.hierarchy[block_level - 1];
+                    const partition_t spacing = m_k_rem[block_level - 1];
+                    const weight_t child_lmax = lmax * static_cast<weight_t>(spacing);
+
+                    CSRGraph &sub_g = m_sub_extractor.graphs[i];
+                    auto &tt = m_sub_extractor.tts[i];
+
+                    if (sub_g.n > 0) {
+                        f64 imb = ((f64) (child_lmax * static_cast<weight_t>(b)) / (f64) sub_g.g_weight) - 1.0;
+                        if (imb <= 0.0) { imb = 0.0001; }
+
+                        PartitionManager sub_pm;
+                        sub_pm.initialize(sub_g.n, b, sub_g.g_weight, &m_pool);
+                        FlowBisectionPartitioner::partition(sub_g, sub_pm, {b}, {static_cast<weight_t>(1)}, imb, ac.flow_bisection_config, ac.seed + block_id, 1);
+
+                        for (vertex_t u = 0; u < sub_g.n; ++u) {
+                            const partition_t sub_p = sub_pm[u];
+                            if (sub_p == 0) { continue; }
+                            p_manager.move(tt.get_o(u), sub_g.uniform_v_weights ? 1 : sub_g.v_weight(u), block_id, block_id + spacing * sub_p);
+                        }
+                        sub_pm.release_memory();
+                    }
+
+                    for (partition_t j = 0; j < b; ++j) {
+                        const partition_t id = block_id + spacing * j;
+                        m_blk_level[id] = block_level - 1;
+                        p_manager.set_hierarchy_level(id, block_level - 1);
+                    }
+                }
+            }
+            m_sub_extractor.release_memory();
+
+            if (any) { build_partition_state(false); }
+            initial_partitioning_ms += get_milli_seconds(sp, get_time_point());
+        }
+
         void coarsening(const u64 level, f64 level_imbalance) {
             auto sp = get_time_point();
             mappings.emplace_back();
@@ -658,7 +790,11 @@ namespace HeiProMap {
             if (ac.coarsening_algorithm_id == COARSENING_ALG_GLOBAL_PATHS) {
                 gpa_matcher.match(level, graphs.back(), p_manager, mappings.back(), level_imbalance);
             } else if (ac.coarsening_algorithm_id == COARSENING_ALG_SIZE_CONSTRAINED_LP) {
-                size_constrained_lp.cluster(level, graphs.back(), p_manager, mappings.back(), level_imbalance, ac.threads);
+                if (m_cluster_lmax > 0) {
+                    size_constrained_lp.cluster(level, graphs.back(), p_manager, mappings.back(), level_imbalance, ac.threads, m_cluster_lmax);
+                } else {
+                    size_constrained_lp.cluster(level, graphs.back(), p_manager, mappings.back(), level_imbalance, ac.threads);
+                }
             } else if (ac.coarsening_algorithm_id == COARSENING_ALG_HEAVY_EDGE) {
                 heavy_edge_matching.match(graphs.back(), p_manager, mappings.back(), level_imbalance, random_engine.get_u64(), ac.heavy_edge_matching_config);
             } else {
@@ -804,10 +940,7 @@ namespace HeiProMap {
             auto sp = get_time_point();
 
             // the rebalancer reads the per-block limits from the partition manager
-            const weight_t lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs.back().g_weight / (f64) ac.k));
-            for (partition_t i = 0; i < ac.k; ++i) {
-                p_manager.set_lmax(i, lmax);
-            }
+            set_block_lmax(level_imbalance);
 
             if (ac.simple_refinement) {
                 if (level == 0) {
@@ -835,10 +968,7 @@ namespace HeiProMap {
         void refinement(const u64 level, const f64 level_imbalance) {
             auto sp = get_time_point();
 
-            weight_t lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs.back().g_weight / (f64) ac.k));
-            for (partition_t i = 0; i < ac.k; ++i) {
-                p_manager.set_lmax(i, lmax);
-            }
+            set_block_lmax(level_imbalance);
 
             if (ac.simple_refinement) {
                 if (simple_lp_config.enabled) {

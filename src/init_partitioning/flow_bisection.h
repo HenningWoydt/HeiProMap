@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "flow_network.h"
+#include "bnb_bisection.h"
 #include "../datastructures/partition_manager.h"
 
 namespace HeiProMap {
@@ -115,6 +116,14 @@ namespace HeiProMap {
         bool repair = true;
         // first max flow of every seed pair with IBFS instead of BK (identical result, currently slower)
         bool ibfs = false;
+        // multi-seed branch-and-bound balanced bisection (bnb_bisection.h): 0 = off, 1 = replaces the seed pair search,
+        // 2 = runs after it and keeps the smaller balanced cut
+        u64 bnb_mode = 0;
+        f64 bnb_ball_ratio = 0.05;
+        u64 bnb_pairs = 6;
+        u64 bnb_beam = 4;
+        u64 bnb_states = 200;
+        f64 bnb_keep = 1.0;
     };
 
     /**
@@ -241,6 +250,10 @@ namespace HeiProMap {
         size_t kway_rounds = 0;
         size_t max_bands = 5;
         bool use_ibfs = false;
+        u64 bnb_mode = 0;
+        BnbBisection::Params bnb_params;
+        BnbBisection bnb;
+        u64 bnb_states_total = 0;
         bool repair = true;
         f64 pair_fraction = 1.0;
         int pair_proxy = 0; // 0 = hop distance, 1 = sum of the seed ball cuts
@@ -844,11 +857,42 @@ namespace HeiProMap {
         }
 
         // splits the sub problem; afterwards best_res.in_source[v] = 1 if local vertex v belongs to the first part
+        /// multi-seed branch and bound on the network of this item; on success best_res holds the bisection
+        bool bisect_bnb(const weight_t lo, const weight_t hi, const bool symmetric) {
+            HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", "bnb");
+            std::vector<int> a_to(na), a_rev(na), a_first(nl + 1);
+            std::vector<s64> a_cap(na);
+            for (int v = 0; v <= nl; ++v) { a_first[v] = first[v]; }
+            for (size_t i = 0; i < na; ++i) {
+                a_to[i] = base_arcs[i].to;
+                a_rev[i] = base_arcs[i].rev;
+                a_cap[i] = base_arcs[i].cap;
+            }
+            std::vector<char> in_s;
+            s64 cost = 0;
+            u64 states = 0;
+            const bool ok = bnb.solve(nl, a_first.data(), a_to.data(), a_rev.data(), a_cap.data(), vw.get_ptr(),
+                                      hi, total_w - lo, symmetric, bnb_params, rng(), in_s, cost, states);
+            bnb_states_total += states;
+            if (!ok) { return false; }
+            best_res.in_source.initialize(nl);
+            for (int v = 0; v < nl; ++v) { best_res.in_source[v] = in_s[v]; }
+            best_res.valid = true;
+            best_res.violation = 0;
+            best_res.cut = cost;
+            return true;
+        }
+
         void bisect(const weight_t lo, const weight_t hi, const bool symmetric, const u64 num_seeds) {
             best_res.reset();
             best_res.in_source.initialize(nl);
             std::fill_n(best_res.in_source.get_ptr(), nl, 1);
             if (nl < 2) { return; }
+
+            if (bnb_mode == 1 && bisect_bnb(lo, hi, symmetric)) {
+                refine_bisection(lo, hi);
+                return;
+            }
 
             u64 seeds_cap = num_seeds;
             const bool small = small_n > 0 && (size_t) nl < small_n;
@@ -882,6 +926,20 @@ namespace HeiProMap {
 
             keep_fraction = keep_saved;
             prune_factor = pf_saved;
+            if (bnb_mode == 2) {
+                PairResult std_res;
+                std_res.swap(best_res);
+                best_res.reset();
+                if (bisect_bnb(lo, hi, symmetric)) {
+                    if (!(std_res.valid && std_res.violation == 0 && std_res.cut <= best_res.cut)) {
+                        // the branch and bound cut is smaller (or the seed pair search found no balanced cut)
+                    } else {
+                        best_res.swap(std_res);
+                    }
+                } else {
+                    best_res.swap(std_res);
+                }
+            }
             refine_bisection(lo, hi);
 
             // the number of random draws inside the pairs depends on pruning: restore a fixed stream
@@ -1524,6 +1582,12 @@ namespace HeiProMap {
             qap_top_levels = config.qap_top_levels;
             qap_bands = config.qap_bands;
             use_ibfs = config.ibfs;
+            bnb_mode = config.bnb_mode;
+            bnb_params.ball_ratio = config.bnb_ball_ratio;
+            bnb_params.num_pairs = config.bnb_pairs;
+            bnb_params.beam_width = config.bnb_beam;
+            bnb_params.max_states = config.bnb_states;
+            bnb_params.keep_fraction = config.bnb_keep;
             small_n = (size_t) config.small_n;
             small_exact = config.small_exact;
             small_seeds = (size_t) config.small_seeds;

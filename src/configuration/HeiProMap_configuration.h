@@ -214,6 +214,7 @@ namespace HeiProMap {
             {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
             {"--perturb-cycles", "", "Perturbation steps after the V-cycles: move a random fraction of the boundary vertices, run a V-cycle, keep the result only if the QAP improved. 0 = off.", "0", "", false},
             {"--perturb-strength", "", "Fraction of the vertices that are tried to be moved to a neighbouring block by a perturbation step.", "0.01", "", false},
+            {"--deep-init", "", "Deep initial partitioning: coarsen to c*z vertices (z = top hierarchy factor), partition into z blocks, then split every block into the next hierarchy level once it has enough vertices while uncoarsening, 0 = off.", "0", "", false},
             {"--vcycles", "", "Number of V-cycles after the first multilevel cycle (re-coarsening restricted to the current partition), 0 = off.", "0", "", false},
             {"--fcycles", "", "Number of F-cycles after the V-cycles (recursive partition restricted re-coarsening: every level is descended twice, the second time with a V-cycle), 0 = off.", "0", "", false},
             {"--final-refine-rounds", "", "Extra refinement passes of the finest level after the uncoarsening, 0 = off.", "0", "", false},
@@ -253,6 +254,12 @@ namespace HeiProMap {
             {"--flow-bisection-seeds", "", "Number of seed vertices (all pairs are tried) for flow-bisection.", "16", "", false},
             {"--flow-bisection-seed-budget", "", "Flow bisection: a bisection with A arcs uses at most 1 + budget / A seeds (large sub problems get fewer seeds). 0 = no limit.", "300000", "", false},
             {"--flow-bisection-seeds-mid", "", "Flow bisection: seeds on the hierarchy levels between the top and the bottom one (the cuts there weigh less in the QAP).", "2", "", false},
+            {"--flow-bisection-bnb", "", "Flow bisection: multi-seed branch-and-bound balanced bisection: 0 = off, 1 = replaces the seed pair search, 2 = also runs it and keeps the smaller balanced cut.", "0", "", false},
+            {"--bnb-ball-ratio", "", "Branch-and-bound bisection: weight of a seed ball as a fraction of the total weight.", "0.05", "", false},
+            {"--bnb-pairs", "", "Branch-and-bound bisection: number of seed ball pairs (2 balls each).", "6", "", false},
+            {"--bnb-beam", "", "Branch-and-bound bisection: boundary vertices to branch on per state.", "4", "", false},
+            {"--bnb-states", "", "Branch-and-bound bisection: states expanded per seed ball pair.", "200", "", false},
+            {"--bnb-keep", "", "Branch-and-bound bisection: fraction of the seed ball pairs (best first solve flow) that are searched.", "1.0", "", false},
             {"--flow-bisection-seeds-bottom", "", "Flow bisection: seeds on the bottom hierarchy level (cheapest distance).", "2", "", false},
             {"--use-parallel-contraction", "", "Use parallel contraction (true/false).", "", "", false},
             {"--simple-accept-zero-gain", "", "With the simple refiners: the simple flow refinement applies zero-gain cuts like the regular one (true/false).", "true", "", false},
@@ -345,6 +352,7 @@ namespace HeiProMap {
         u64 fcycles = 0; // extra F-cycles
         u64 perturb_cycles = 0;
         f64 perturb_strength = 0.01;
+        u64 deep_init = 0;
         u64 vcycles = 0; // extra V-cycles (partition restricted re-coarsening + refinement)
         u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
         f64 final_refine_gain = 0.001;
@@ -545,6 +553,7 @@ namespace HeiProMap {
                 fcycles = std::stoull(get("--fcycles"));
             }
             if (is_set("--perturb-cycles")) { perturb_cycles = std::stoull(get("--perturb-cycles")); }
+            if (is_set("--deep-init")) { deep_init = std::stoull(get("--deep-init")); }
             if (is_set("--perturb-strength")) { perturb_strength = std::stod(get("--perturb-strength")); }
             if (is_set("--vcycles")) {
                 vcycles = std::stoull(get("--vcycles"));
@@ -663,6 +672,12 @@ namespace HeiProMap {
             if (is_set("--flow-bisection-seeds-mid")) {
                 flow_bisection_config.num_seeds_mid = std::stoull(get("--flow-bisection-seeds-mid"));
             }
+            if (is_set("--flow-bisection-bnb")) { flow_bisection_config.bnb_mode = std::stoull(get("--flow-bisection-bnb")); }
+            if (is_set("--bnb-ball-ratio")) { flow_bisection_config.bnb_ball_ratio = std::stod(get("--bnb-ball-ratio")); }
+            if (is_set("--bnb-pairs")) { flow_bisection_config.bnb_pairs = std::stoull(get("--bnb-pairs")); }
+            if (is_set("--bnb-beam")) { flow_bisection_config.bnb_beam = std::stoull(get("--bnb-beam")); }
+            if (is_set("--bnb-states")) { flow_bisection_config.bnb_states = std::stoull(get("--bnb-states")); }
+            if (is_set("--bnb-keep")) { flow_bisection_config.bnb_keep = std::stod(get("--bnb-keep")); }
             if (is_set("--flow-bisection-seeds-bottom")) {
                 flow_bisection_config.num_seeds_bottom = std::stoull(get("--flow-bisection-seeds-bottom"));
             }
@@ -849,7 +864,7 @@ namespace HeiProMap {
             size_constrained_lp_config.max_rounds = 5;
             size_constrained_lp_config.min_threshold = 0.05;
             size_constrained_lp_config.f = 18.0;
-            size_constrained_lp_config.rating_function = EdgeRatingFunction::WEIGHT;
+            size_constrained_lp_config.rating_function = EdgeRatingFunction::EXPANSIONSTAR;
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
@@ -914,7 +929,7 @@ namespace HeiProMap {
             size_constrained_lp_config.max_rounds = 5;
             size_constrained_lp_config.min_threshold = 0.05;
             size_constrained_lp_config.f = 18.0;
-            size_constrained_lp_config.rating_function = EdgeRatingFunction::WEIGHT;
+            size_constrained_lp_config.rating_function = EdgeRatingFunction::EXPANSIONSTAR;
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
@@ -991,13 +1006,18 @@ namespace HeiProMap {
             size_constrained_lp_config.max_rounds = 5;
             size_constrained_lp_config.min_threshold = 0.05;
             size_constrained_lp_config.f = 18.0;
-            size_constrained_lp_config.rating_function = EdgeRatingFunction::WEIGHT;
+            size_constrained_lp_config.rating_function = EdgeRatingFunction::EXPANSIONSTAR;
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
             partitioning_algorithm_string = "flow-bisection"; // the multisection (kaffpa-strong below) is still available with --partitioning multisection
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
+            // same initial partitioning as fast and eco (the stronger settings gave no better final QAP)
+            flow_bisection_config.num_seeds = 6;
+            flow_bisection_config.ml_n = 500;
+            flow_bisection_config.qap_rounds = 0;
             flow_bisection_config.kway_rounds = 1;
+            flow_bisection_config.low_kway_rounds = 1;
             // global_multisection_config.mode_string = "heipa-fast";
             // global_multisection_config.mode = GLOBAL_MULTISECTION_HEIPA_FAST;
             global_multisection_config.mode_string = "kaffpa-strong";
