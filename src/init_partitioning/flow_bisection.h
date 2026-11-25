@@ -41,6 +41,7 @@
 
 #include "flow_network.h"
 #include "bnb_bisection.h"
+#include "neg_cycle_refinement.h"
 #include "../datastructures/partition_manager.h"
 
 namespace HeiProMap {
@@ -124,6 +125,10 @@ namespace HeiProMap {
         u64 bnb_beam = 4;
         u64 bnb_states = 200;
         f64 bnb_keep = 1.0;
+        // negative cycle refinement of the final k-partition (neg_cycle_refinement.h): rounds (0 = off), max cycle length
+        u64 neg_cycle_rounds = 0;
+        u64 neg_cycle_len = 4;
+        u64 neg_cycle_steps = 4; // vertices moved by one localized search
     };
 
     /**
@@ -1780,6 +1785,9 @@ namespace HeiProMap {
                 cur.swap(next);
             }
             repair_global(g, p_manager, k, lmax);
+            if (config.neg_cycle_rounds > 0) {
+                NegativeCycleRefinement::run(g, p_manager, hierarchy, distance, lmax, config.neg_cycle_rounds, config.neg_cycle_len, config.neg_cycle_steps);
+            }
             if (config.qap_rounds > 0) {
                 mains[0]->reseed(seed, ~(u64) 0);
                 mains[0]->refine_qap(g, p_manager, hierarchy, distance, lmax, config.qap_rounds);

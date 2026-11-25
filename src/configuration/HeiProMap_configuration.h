@@ -230,6 +230,10 @@ namespace HeiProMap {
             {"--flow-bisection-low-small-seeds", "", "Flow bisection: small seeds for the levels below the top, -1 = same as the top level.", "2", "", false},
             {"--flow-bisection-low-refine-rounds", "", "Flow bisection: refine rounds for the levels below the top, -1 = same as the top level.", "-1", "", false},
             {"--flow-bisection-ml-n", "", "Flow bisection: multilevel top level, contracts to this many vertices, 0 = off.", "1000", "", false},
+            {"--neg-cycle-rounds", "", "Initial partitioning: rounds of negative cycle refinement (cycles of single vertex moves between blocks) after the flow bisection, 0 = off.", "0", "", false},
+            {"--neg-cycle-refine-rounds", "", "Refinement: rounds of negative cycle refinement on every uncoarsening level after the other refiners, 0 = off.", "0", "", false},
+            {"--neg-cycle-steps", "", "Initial partitioning: vertices moved by one localized search of the negative cycle refinement.", "4", "", false},
+            {"--neg-cycle-len", "", "Initial partitioning: Bellman-Ford passes (maximum cycle length) of the negative cycle refinement.", "4", "", false},
             {"--flow-bisection-qap-rounds", "", "Flow bisection: passes of QAP aware flow refinement between adjacent PEs after the multisection, 0 = off.", "1", "", false},
             {"--flow-bisection-qap-top-levels", "", "Flow bisection: QAP refinement only for PE pairs whose lowest common level is one of this many highest hierarchy levels, 0 = all pairs.", "1", "", false},
             {"--flow-bisection-qap-bands", "", "Flow bisection: number of corridor widths (1-5) of the QAP refinement.", "5", "", false},
@@ -355,6 +359,7 @@ namespace HeiProMap {
         u64 perturb_cycles = 0;
         f64 perturb_strength = 0.01;
         u64 deep_init = 0;
+        u64 neg_cycle_refine_rounds = 0;
         u64 vcycles = 0; // extra V-cycles (partition restricted re-coarsening + refinement)
         u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
         f64 final_refine_gain = 0.001;
@@ -559,6 +564,7 @@ namespace HeiProMap {
                 fcycles = std::stoull(get("--fcycles"));
             }
             if (is_set("--perturb-cycles")) { perturb_cycles = std::stoull(get("--perturb-cycles")); }
+            if (is_set("--neg-cycle-refine-rounds")) { neg_cycle_refine_rounds = std::stoull(get("--neg-cycle-refine-rounds")); }
             if (is_set("--deep-init")) { deep_init = std::stoull(get("--deep-init")); }
             if (is_set("--perturb-strength")) { perturb_strength = std::stod(get("--perturb-strength")); }
             if (is_set("--vcycles")) {
@@ -604,6 +610,9 @@ namespace HeiProMap {
             if (is_set("--flow-bisection-ml-n")) {
                 flow_bisection_config.ml_n = std::stoull(get("--flow-bisection-ml-n"));
             }
+            if (is_set("--neg-cycle-rounds")) { flow_bisection_config.neg_cycle_rounds = std::stoull(get("--neg-cycle-rounds")); }
+            if (is_set("--neg-cycle-steps")) { flow_bisection_config.neg_cycle_steps = std::stoull(get("--neg-cycle-steps")); }
+            if (is_set("--neg-cycle-len")) { flow_bisection_config.neg_cycle_len = std::stoull(get("--neg-cycle-len")); }
             if (is_set("--flow-bisection-qap-rounds")) {
                 flow_bisection_config.qap_rounds = std::stoull(get("--flow-bisection-qap-rounds"));
             }

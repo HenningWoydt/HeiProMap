@@ -33,6 +33,7 @@
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/subgraph_extractor.h"
+#include "../init_partitioning/neg_cycle_refinement.h"
 #include "../datastructures/quotient_graph.h"
 #include "../datastructures/large_quotient_graph.h"
 #include "../datastructures/block_conn.h"
@@ -986,6 +987,16 @@ namespace HeiProMap {
                     simple_flow_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                     flow_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 }
+            }
+
+            if (ac.neg_cycle_refine_rounds > 0 && ac.simple_refinement) {
+                graph_t &gr = graphs.back();
+                NegativeCycleRefinement::run(gr, p_manager, ac.hierarchy, ac.distance, 0, ac.neg_cycle_refine_rounds,
+                                             ac.flow_bisection_config.neg_cycle_len, ac.flow_bisection_config.neg_cycle_steps,
+                                             [&](const vertex_t u, const weight_t w, const partition_t from, const partition_t to) {
+                                                 bv_manager.move(gr, p_manager, u, from, to);
+                                                 p_manager.move_serial(u, w, from, to);
+                                             });
             }
 
             if (!ac.simple_refinement && ac.label_propagation_config.enabled) {
