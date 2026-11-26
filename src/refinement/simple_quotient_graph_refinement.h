@@ -76,6 +76,9 @@ namespace HeiProMap {
         BlockAdjacency block_adjacency;
 
         AlignedArray<u32> vertex_used;
+        // Per vertex: superset bitmask (bit = block id % 64) of the blocks its neighbors may be in.
+        // Lets the pair seeding skip boundary vertices that cannot touch the partner block.
+        AlignedArray<u64> m_conn_mask;
         u32 global_vertex_mark = 0;
 
         // Dense ID mapping: shared across threads (matching ensures disjoint vertex sets)
@@ -234,6 +237,7 @@ namespace HeiProMap {
 
             global_vertex_mark = 0;
             vertex_used.initialize(m_n, 0);
+            m_conn_mask.initialize(m_n, 0);
 
             m_dense_id.initialize(m_n);
             m_dense_epoch.initialize(m_n, 0);
@@ -279,6 +283,7 @@ namespace HeiProMap {
                          bv_manager_t &bv_manager,
                          p_manager_t &p_manager) {
             active_block_scheduling.reset(m_k);
+            build_conn_masks(g, bv_manager, p_manager);
 
             std::vector<std::vector<std::pair<partition_t, partition_t>>> static_matchings;
 
@@ -351,6 +356,21 @@ namespace HeiProMap {
         }
 
     private:
+        static inline u64 conn_bit(const partition_t id) { return u64(1) << (id & 63); }
+
+        void build_conn_masks(const graph_t &g, const bv_manager_t &bv_manager, const p_manager_t &p_manager) {
+            std::memset(m_conn_mask.get_ptr(), 0, m_n * sizeof(u64));
+            for (partition_t b = 0; b < m_k; ++b) {
+                for (const vertex_t x : bv_manager.boundary(b)) {
+                    u64 mask = 0;
+                    for (size_t i = g.neighborhoods[x]; i < g.neighborhoods[x + 1]; ++i) {
+                        mask |= conn_bit(p_manager[g.edges_v[i]]);
+                    }
+                    m_conn_mask[x] = mask;
+                }
+            }
+        }
+
         vertex_t get_or_assign_dense(const vertex_t v, AlignedArray<vertex_t> &dense_to_vertex,
                                      vertex_t &dense_counter) {
             if (m_dense_epoch[v] == m_dense_global_epoch) {
@@ -399,7 +419,10 @@ namespace HeiProMap {
             // Seed heaps: batch insert with O(n) heapify
             vertex_t seed_u_size = 0;
             vertex_t seed_v_size = 0;
+            const u64 bit_v = conn_bit(v_id);
+            const u64 bit_u = conn_bit(u_id);
             for (const vertex_t u : bv_manager.boundary(u_id)) {
+                if (!(m_conn_mask[u] & bit_v)) continue;
                 bool connected;
                 weight_t delta = compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
                     g, u, u_id, v_id, connected, p_manager, d_oracle);
@@ -410,6 +433,7 @@ namespace HeiProMap {
             }
 
             for (const vertex_t v : bv_manager.boundary(v_id)) {
+                if (!(m_conn_mask[v] & bit_u)) continue;
                 bool connected;
                 weight_t delta = compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
                     g, v, v_id, u_id, connected, p_manager, d_oracle);
@@ -531,6 +555,29 @@ namespace HeiProMap {
 
                     const partition_t new_id = neighbor_id == vertex_id ? move_id : vertex_id;
 
+                    // Neighbor already queued: its gain only changes through the edge to the moved
+                    // vertex (vertex_id -> move_id), so update it in O(1) instead of rescanning.
+                    // Stale connectivity is handled lazily when the entry reaches the top.
+                    IndexedMaxHeap<weight_t> &nheap = neighbor_id == u_id ? heap_u : heap_v;
+                    if (m_dense_epoch[neighbor] == m_dense_global_epoch) {
+                        const vertex_t qid = m_dense_id[neighbor];
+                        if (qid < nheap.capacity() && nheap.entry_exists(qid)) {
+                            auto term = [&](const partition_t p) -> weight_t {
+                                if constexpr (t_use_edge_cut) {
+                                    return (weight_t) (p != neighbor_id) - (weight_t) (p != new_id);
+                                } else {
+                                    return d_oracle.get(p, neighbor_id) - d_oracle.get(p, new_id);
+                                }
+                            };
+                            weight_t inc = term(move_id) - term(vertex_id);
+                            if constexpr (!t_uniform_e_weights) { inc *= g.edge_w(i); }
+                            if (inc != 0) { nheap.increment(qid, inc); }
+                            continue;
+                        }
+                    }
+                    // Not queued: it can only have become connected if the moved vertex entered new_id.
+                    if (move_id != new_id) continue;
+
                     bool is_connected;
                     weight_t new_delta = compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
                         g, neighbor, neighbor_id, new_id, is_connected, p_manager, d_oracle);
@@ -577,6 +624,12 @@ namespace HeiProMap {
 
                 bv_manager.move(g, p_manager, vertex, vertex_id, move_id);
                 p_manager.move_serial(vertex, vertex_weight, vertex_id, move_id);
+                const u64 nb = conn_bit(move_id);
+                // the moved vertex's neighbors may all sit in the block it just left
+                __atomic_fetch_or(&m_conn_mask[vertex], conn_bit(vertex_id), __ATOMIC_RELAXED);
+                for (size_t e = g.neighborhoods[vertex]; e < g.neighborhoods[vertex + 1]; ++e) {
+                    __atomic_fetch_or(&m_conn_mask[g.edges_v[e]], nb, __ATOMIC_RELAXED);
+                }
             }
 
             return max_qap_gain > 0;
