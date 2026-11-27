@@ -876,9 +876,9 @@ namespace HeiProMap {
 
             heavy_edge_matching_config.rating_function = EdgeRatingFunction::EXPANSION;
 
-            size_constrained_lp_config.max_rounds = 2; // more rounds cost time without improving the clustering
+            size_constrained_lp_config.max_rounds = 1; // a single round gives the same clustering quality
             size_constrained_lp_config.min_threshold = 0.05;
-            size_constrained_lp_config.f = 18.0;
+            size_constrained_lp_config.f = 12.0;
             size_constrained_lp_config.rating_function = EdgeRatingFunction::EXPANSIONSTAR;
             size_constrained_lp_config.use_degree_ordering = true;
 
@@ -907,9 +907,9 @@ namespace HeiProMap {
 
             // enable quotient graph refinement
             quotient_graph_refinement_config.enabled = true;
-            quotient_graph_refinement_config.max_iteration = 3; // the cheaper QG pass makes a third iteration pay off (-0.8% QAP for +11% time)
+            quotient_graph_refinement_config.max_iteration = 4; // tuned with f = 12 and long searches (-0.6% QAP and 10% less time than f = 18, 3 iterations)
             quotient_graph_refinement_config.alpha = 5.0;
-            quotient_graph_refinement_config.min_n_steps = 3;
+            quotient_graph_refinement_config.min_n_steps = 20; // longer fruitless-move budget per block pair pays off
             quotient_graph_refinement_config.use_preemptive_exit = true;
 
             // enable flow based refinement
