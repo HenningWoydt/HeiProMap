@@ -80,6 +80,9 @@ namespace HeiProMap {
         // `refine_rounds` improvements (it normally stops earlier, when no corridor improves the cut); 0 = off.
         u64 refine_rounds = 100;
         f64 refine_band = 0.1;
+        // corridor refinement of bisections with at least this many vertices solves on the network in which all
+        // terminals of a side are contracted into one node (only the corridor stays), 0 = off
+        u64 contract_min_n = 0;
         // After the recursive bisection of a level: passes of flow refinement between all pairs of adjacent blocks
         // (largest shared cut first), each pair as a bisection of the union of both blocks. 0 = off.
         u64 kway_rounds = 3;
@@ -252,6 +255,7 @@ namespace HeiProMap {
         size_t seed_pool = 1;
         size_t refine_rounds = 0;
         f64 refine_band = 0.1;
+        size_t contract_min_n = 0;
         size_t kway_rounds = 0;
         size_t max_bands = 5;
         bool use_ibfs = false;
@@ -264,6 +268,12 @@ namespace HeiProMap {
         int pair_proxy = 0; // 0 = hop distance, 1 = sum of the seed ball cuts
         size_t small_n = 0, small_seeds = 0;
         bool small_exact = true;
+        // corridor refinement on the contracted network (contract_min_n)
+        FlowNetwork sub_net;
+        AlignedArray<int> sub_idx;
+        AlignedArray<char> sub_mark;
+        AlignedArray<s64> sub_capS, sub_capT;
+        PairResult sub_res;
         AlignedArray<int> ref_q, ref_q2, ref_d, ref_d1, ref_d2;
         AlignedArray<char> ref_core;
         std::vector<std::pair<int, int> > far_top; // (distance, vertex), farthest first
@@ -780,6 +790,148 @@ namespace HeiProMap {
             }
         }
 
+        // One round of the corridor refinement on the contracted network: side[v] = 1 / 2 are the terminals of the source
+        // / sink side, 0 the free corridor. All source terminals (and the outside node nl) become one node S, all sink
+        // terminals one node T; parallel arcs are merged, so the network has only the corridor and two more nodes.
+        // The max flow, the piercing and the result are the same as on the full network (the terminals are roots of
+        // their search trees anyway). Returns 0: the flow reaches `before` (no better cut), 1: solved but the balanced
+        // cut found is not better, 2: best_res improved. Needs ref_d (distance to the cut) of the full network.
+        int refine_contracted(const char *side, const weight_t lo, const weight_t hi, const s64 before) {
+            HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", "refine_contracted");
+            const int n_full = nl;
+            sub_idx.initialize(n_full);
+            int c = 0;
+            for (int v = 0; v < n_full; ++v) { sub_idx[v] = side[v] == 0 ? c++ : -1; }
+            const int S = c, T = c + 1, ns = c + 2;
+            FlowNetwork &sn = sub_net;
+            sn.nl = ns;
+            sn.N = ns;
+            sn.total_w = total_w;
+            sn.vw.initialize(ns);
+            sn.deg_buf.initialize(ns);
+            sn.pos_buf.initialize(ns);
+            sn.first.initialize(ns + 1);
+            sub_capS.initialize(ns);
+            sub_capT.initialize(ns);
+            weight_t ws = 0, wt = 0;
+            size_t cntS = 0, cntT = 0;
+            for (int v = 0; v < n_full; ++v) {
+                if (side[v] == 1) { ws += vw[v]; continue; }
+                if (side[v] == 2) { wt += vw[v]; continue; }
+                const int u = sub_idx[v];
+                sn.vw[u] = vw[v];
+                s64 cs = 0, ct = 0;
+                int d = 0;
+                for (int i = first[v]; i < first[v + 1]; ++i) {
+                    const int q = base_arcs[i].to;
+                    const s64 cap = base_arcs[i].cap;
+                    if (q >= n_full) {
+                        if (q == n_full) { cs += cap; } else { ct += cap; }
+                    } else if (side[q] == 0) {
+                        ++d;
+                    } else if (side[q] == 1) {
+                        cs += cap;
+                    } else {
+                        ct += cap;
+                    }
+                }
+                sub_capS[u] = cs;
+                sub_capT[u] = ct;
+                cntS += cs > 0;
+                cntT += ct > 0;
+                sn.deg_buf[u] = d + (cs > 0) + (ct > 0);
+            }
+            sn.vw[S] = ws;
+            sn.vw[T] = wt;
+            // weight of the arcs between the two terminal sets (they are a flow of S -> T by themselves)
+            s64 X = 0;
+            for (int v = 0; v < n_full; ++v) {
+                if (side[v] == 0 || ref_d[v] != 0) { continue; }
+                for (int i = first[v]; i < first[v + 1]; ++i) {
+                    const int q = base_arcs[i].to;
+                    if (q < n_full && side[v] == 1 && side[q] == 2) { X += base_arcs[i].cap; }
+                }
+            }
+            if (N > n_full) {
+                for (int i = first[n_full]; i < first[n_full + 1]; ++i) { if (side[base_arcs[i].to] == 2) { X += base_arcs[i].cap; } }
+                for (int i = first[n_full + 1]; i < first[n_full + 2]; ++i) { if (side[base_arcs[i].to] == 1) { X += base_arcs[i].cap; } }
+            }
+            sn.deg_buf[S] = (int) cntS + (X > 0);
+            sn.deg_buf[T] = (int) cntT + (X > 0);
+            sn.first[0] = 0;
+            for (int i = 0; i < ns; ++i) { sn.first[i + 1] = sn.first[i] + sn.deg_buf[i]; }
+            sn.na = (size_t) sn.first[ns];
+            sn.arcs.initialize(sn.na);
+            sn.base_arcs.initialize(sn.na);
+            for (int i = 0; i < ns; ++i) { sn.pos_buf[i] = sn.first[i]; }
+            for (int v = 0; v < n_full; ++v) {
+                if (side[v] != 0) { continue; }
+                const int u = sub_idx[v];
+                for (int i = first[v]; i < first[v + 1]; ++i) {
+                    const int q = base_arcs[i].to;
+                    if (q >= n_full || side[q] != 0) { continue; }
+                    const int w = sub_idx[q];
+                    if (w < u) { continue; } // each undirected edge once
+                    const s64 cap = base_arcs[i].cap;
+                    const int a = sn.pos_buf[u]++, b = sn.pos_buf[w]++;
+                    sn.arcs[a] = {w, b, cap};
+                    sn.arcs[b] = {u, a, cap};
+                }
+                if (sub_capS[u] > 0) {
+                    const int a = sn.pos_buf[u]++, b = sn.pos_buf[S]++;
+                    sn.arcs[a] = {S, b, sub_capS[u]};
+                    sn.arcs[b] = {u, a, sub_capS[u]};
+                }
+                if (sub_capT[u] > 0) {
+                    const int a = sn.pos_buf[u]++, b = sn.pos_buf[T]++;
+                    sn.arcs[a] = {T, b, sub_capT[u]};
+                    sn.arcs[b] = {u, a, sub_capT[u]};
+                }
+            }
+            if (X > 0) {
+                const int a = sn.pos_buf[S]++, b = sn.pos_buf[T]++;
+                sn.arcs[a] = {T, b, X};
+                sn.arcs[b] = {S, a, X};
+            }
+            std::memcpy(sn.base_arcs.get_ptr(), sn.arcs.get_ptr(), sn.na * sizeof(Arc));
+            sn.label.initialize(ns, 0);
+            sn.isact.initialize(ns, 0);
+            sn.pa.initialize(ns, -1);
+            sn.act.initialize(ns + 1);
+            sn.orph.initialize(ns);
+            sn.verified.initialize(ns, Verified{0, 0});
+            sn.bk_time = 0;
+
+            swap_state(sn); // this = contracted network
+            reset_trees();
+            set_terminal(S, 1);
+            set_terminal(T, 2);
+            bk_activate(S);
+            bk_activate(T);
+            const s64 flow = bk_maxflow(before);
+            if (flow >= before) {
+                swap_state(sn);
+                return 0;
+            }
+            sub_mark.initialize(ns, 0);
+            sub_mark[S] = 1;
+            sub_mark[T] = 2;
+            multi_hop_distance(sub_mark.get_ptr(), 1, ref_d1.get_ptr(), ref_q2.get_ptr());
+            multi_hop_distance(sub_mark.get_ptr(), 2, ref_d2.get_ptr(), ref_q2.get_ptr());
+            sub_res.reset();
+            continue_job(lo, hi, flow, ref_d1.get_ptr(), ref_d2.get_ptr(), sub_res, before);
+            swap_state(sn);
+            if (!(sub_res.valid && sub_res.violation == 0 && sub_res.cut < before)) { return 1; }
+            best_res.in_source.initialize(nl);
+            for (int v = 0; v < nl; ++v) {
+                best_res.in_source[v] = side[v] == 1 ? 1 : (side[v] == 2 ? 0 : sub_res.in_source[sub_idx[v]]);
+            }
+            best_res.valid = true;
+            best_res.violation = 0;
+            best_res.cut = sub_res.cut;
+            return 2;
+        }
+
         // Flow refinement of best_res (feasible): free a corridor around the cut, make the rest of both sides
         // terminal and solve again. See FlowBisectionConfiguration::refine_rounds.
         void refine_bisection(const weight_t lo, const weight_t hi) {
@@ -836,6 +988,20 @@ namespace HeiProMap {
                 int n1 = 0, n2 = 0;
                 for (int v = 0; v < nl; ++v) { n1 += side[v] == 1; n2 += side[v] == 2; }
                 if (n1 == 0 || n2 == 0) { next_band(); continue; }
+
+                if (contract_min_n > 0 && (size_t) nl >= contract_min_n) {
+                    const s64 before_c = best_res.cut;
+                    rng.seed(pair_salt ^ (0x9E3779B97F4A7C15ULL * (improvements + 1)));
+                    if (refine_contracted(side.get_ptr(), lo, hi, before_c) == 2) {
+                        ++improvements;
+                        band_idx = 0;
+                        f = refine_band * BAND_FACTORS[0];
+                        order_valid = false;
+                    } else {
+                        next_band();
+                    }
+                    continue;
+                }
 
                 std::memcpy(arcs.get_ptr(), base_arcs.get_ptr(), na * sizeof(Arc));
                 reset_trees();
@@ -988,6 +1154,7 @@ namespace HeiProMap {
             small_seeds = o.small_seeds;
             refine_rounds = o.refine_rounds;
             refine_band = o.refine_band;
+            contract_min_n = o.contract_min_n;
             max_bands = o.max_bands;
         }
 
@@ -1219,6 +1386,7 @@ namespace HeiProMap {
                 if (&w != this) {
                     w.refine_rounds = refine_rounds;
                     w.refine_band = refine_band;
+                    w.contract_min_n = contract_min_n;
                     w.max_bands = max_bands;
                 }
                 const u64 salt = round_salt ^ ((u64) a * 0x9E3779B97F4A7C15ULL) ^ ((u64) b * 0xC2B2AE3D27D4EB4FULL);
@@ -1580,6 +1748,7 @@ namespace HeiProMap {
             seed_pool = (size_t) std::max<u64>(1, config.seed_pool);
             refine_rounds = (size_t) config.refine_rounds;
             refine_band = config.refine_band;
+            contract_min_n = (size_t) config.contract_min_n;
             kway_rounds = (size_t) config.kway_rounds;
             pair_fraction = config.pair_fraction;
             pair_proxy = config.pair_proxy;

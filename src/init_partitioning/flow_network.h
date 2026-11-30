@@ -36,6 +36,8 @@
 #include "../datastructures/csr_graph.h"
 
 namespace HeiProMap {
+    class FlowBisectionPartitioner;
+
     /**
      * Flow network of a sub graph with undirected edges (two paired arcs with the edge weight as capacity) on the
      * nodes 0..nl-1, and an incremental Boykov-Kolmogorov max flow between two growing terminal sets.
@@ -51,6 +53,7 @@ namespace HeiProMap {
      * exceeds the capacity). Their size() is the capacity, the logical sizes are nl, N and na.
      */
     class FlowNetwork {
+        friend class FlowBisectionPartitioner;
     protected:
         static constexpr s64 INF = (s64) 1 << 60;
 
@@ -87,6 +90,29 @@ namespace HeiProMap {
 
         // scratch of build_network
         AlignedArray<int> deg_buf, pos_buf;
+
+        /// exchanges the network and the search state with another network (O(1)): a second, smaller network
+        /// (e.g. a contracted one) can be solved with the same member functions
+        void swap_state(FlowNetwork &o) {
+            std::swap(nl, o.nl);
+            std::swap(N, o.N);
+            std::swap(na, o.na);
+            std::swap(total_w, o.total_w);
+            std::swap(bk_time, o.bk_time);
+            std::swap(act_h, o.act_h);
+            std::swap(act_t, o.act_t);
+            std::swap(orph_n, o.orph_n);
+            arcs.swap(o.arcs);
+            base_arcs.swap(o.base_arcs);
+            first.swap(o.first);
+            vw.swap(o.vw);
+            label.swap(o.label);
+            isact.swap(o.isact);
+            pa.swap(o.pa);
+            act.swap(o.act);
+            orph.swap(o.orph);
+            verified.swap(o.verified);
+        }
 
         /// builds the network of the vertices verts[0, cnt); loc[v] is the local index of a vertex of the graph or -1
         /// With pen_s / pen_t (QAP aware refinement) two extra nodes are added: nl = S* (a source terminal) and nl + 1

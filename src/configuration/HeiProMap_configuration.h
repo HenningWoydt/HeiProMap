@@ -248,6 +248,7 @@ namespace HeiProMap {
             {"--flow-bisection-repair", "", "Flow bisection: move vertices out of overloaded blocks after every k'-partition (0/1).", "1", "", false},
             {"--flow-bisection-ibfs", "", "Flow bisection: use IBFS instead of BK for the first max flow of every seed pair (0/1).", "0", "", false},
             {"--flow-bisection-refine-rounds", "", "Flow bisection: max number of improving flow refinements (corridor around the cut) of every bisection, 0 = off.", "100", "", false},
+            {"--flow-bisection-contract-min-n", "", "Flow bisection: the corridor refinement of bisections with at least this many vertices solves on the network with all terminals of a side contracted into one node, 0 = off.", "0", "", false},
             {"--flow-bisection-refine-band", "", "Flow bisection: weight fraction of the corridor (the refinement tries 0.2, 0.5, 1, 2, 4 times this).", "0.1", "", false},
             {"--flow-bisection-adaptive", "", "Flow bisection: every hierarchy level gets its own (adaptive) imbalance like the multisection, instead of the global one (true/false).", "true", "", false},
             {"--flow-bisection-prune", "", "Flow bisection: stop a seed pair once its cut cannot beat the best feasible cut (true/false).", "true", "", false},
@@ -655,6 +656,9 @@ namespace HeiProMap {
             if (is_set("--flow-bisection-refine-rounds")) {
                 flow_bisection_config.refine_rounds = std::stoull(get("--flow-bisection-refine-rounds"));
             }
+            if (is_set("--flow-bisection-contract-min-n")) {
+                flow_bisection_config.contract_min_n = std::stoull(get("--flow-bisection-contract-min-n"));
+            }
             if (is_set("--flow-bisection-refine-band")) {
                 flow_bisection_config.refine_band = std::stod(get("--flow-bisection-refine-band"));
             }
@@ -888,6 +892,7 @@ namespace HeiProMap {
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.refine_rounds = 6; // corridor refinement of each bisection; 6 keeps the quality of 100 within 0.4% at 25% less init time
             flow_bisection_config.ml_n = 500;
+            flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
             flow_bisection_config.qap_rounds = 0;
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 1;
@@ -954,6 +959,7 @@ namespace HeiProMap {
             flow_bisection_config.seed_budget = 0; // eco can afford all seeds on large and dense graphs
             flow_bisection_config.num_seeds = 8;
             flow_bisection_config.ml_n = 500;
+            flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 3;
             global_multisection_config.mode_string = "heipa-fast";
@@ -1031,6 +1037,7 @@ namespace HeiProMap {
             // same initial partitioning as fast and eco (the stronger settings gave no better final QAP)
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.ml_n = 500;
+            flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
             flow_bisection_config.qap_rounds = 0;
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 1;
