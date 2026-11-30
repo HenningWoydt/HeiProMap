@@ -123,6 +123,8 @@ namespace HeiProMap {
         // multi-seed branch-and-bound balanced bisection (bnb_bisection.h): 0 = off, 1 = replaces the seed pair search,
         // 2 = runs after it and keeps the smaller balanced cut
         u64 bnb_mode = 0;
+        u64 bnb_min_n = 0; // the branch and bound only runs for bisections with at least this many vertices
+        u64 bnb_max_n = 0; // ... and at most this many (0 = no limit); only small bisections gain from it
         f64 bnb_ball_ratio = 0.05;
         u64 bnb_pairs = 6;
         u64 bnb_beam = 4;
@@ -260,6 +262,7 @@ namespace HeiProMap {
         size_t max_bands = 5;
         bool use_ibfs = false;
         u64 bnb_mode = 0;
+        size_t bnb_min_n = 0, bnb_max_n = 0;
         BnbBisection::Params bnb_params;
         BnbBisection bnb;
         u64 bnb_states_total = 0;
@@ -1029,7 +1032,7 @@ namespace HeiProMap {
 
         // splits the sub problem; afterwards best_res.in_source[v] = 1 if local vertex v belongs to the first part
         /// multi-seed branch and bound on the network of this item; on success best_res holds the bisection
-        bool bisect_bnb(const weight_t lo, const weight_t hi, const bool symmetric) {
+        bool bisect_bnb(const weight_t lo, const weight_t hi, const bool symmetric, const s64 upper_bound = INF) {
             HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", "bnb");
             std::vector<int> a_to(na), a_rev(na), a_first(nl + 1);
             std::vector<s64> a_cap(na);
@@ -1043,7 +1046,7 @@ namespace HeiProMap {
             s64 cost = 0;
             u64 states = 0;
             const bool ok = bnb.solve(nl, a_first.data(), a_to.data(), a_rev.data(), a_cap.data(), vw.get_ptr(),
-                                      hi, total_w - lo, symmetric, bnb_params, rng(), in_s, cost, states);
+                                      hi, total_w - lo, symmetric, bnb_params, rng(), in_s, cost, states, upper_bound);
             bnb_states_total += states;
             if (!ok) { return false; }
             best_res.in_source.initialize(nl);
@@ -1060,7 +1063,8 @@ namespace HeiProMap {
             std::fill_n(best_res.in_source.get_ptr(), nl, 1);
             if (nl < 2) { return; }
 
-            if (bnb_mode == 1 && bisect_bnb(lo, hi, symmetric)) {
+            const bool use_bnb = bnb_mode != 0 && (size_t) nl >= bnb_min_n && (bnb_max_n == 0 || (size_t) nl <= bnb_max_n);
+            if (bnb_mode == 1 && use_bnb && bisect_bnb(lo, hi, symmetric)) {
                 refine_bisection(lo, hi);
                 return;
             }
@@ -1097,11 +1101,12 @@ namespace HeiProMap {
 
             keep_fraction = keep_saved;
             prune_factor = pf_saved;
-            if (bnb_mode == 2) {
+            if (bnb_mode == 2 && use_bnb) {
                 PairResult std_res;
                 std_res.swap(best_res);
                 best_res.reset();
-                if (bisect_bnb(lo, hi, symmetric)) {
+                const s64 ub = (std_res.valid && std_res.violation == 0) ? std_res.cut : INF;
+                if (bisect_bnb(lo, hi, symmetric, ub)) {
                     if (!(std_res.valid && std_res.violation == 0 && std_res.cut <= best_res.cut)) {
                         // the branch and bound cut is smaller (or the seed pair search found no balanced cut)
                     } else {
@@ -1757,6 +1762,8 @@ namespace HeiProMap {
             qap_bands = config.qap_bands;
             use_ibfs = config.ibfs;
             bnb_mode = config.bnb_mode;
+            bnb_min_n = (size_t) config.bnb_min_n;
+            bnb_max_n = (size_t) config.bnb_max_n;
             bnb_params.ball_ratio = config.bnb_ball_ratio;
             bnb_params.num_pairs = config.bnb_pairs;
             bnb_params.beam_width = config.bnb_beam;

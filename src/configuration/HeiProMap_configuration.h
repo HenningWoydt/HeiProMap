@@ -260,6 +260,8 @@ namespace HeiProMap {
             {"--flow-bisection-seed-budget", "", "Flow bisection: a bisection with A arcs uses at most 1 + budget / A seeds (large sub problems get fewer seeds). 0 = no limit.", "300000", "", false},
             {"--flow-bisection-seeds-mid", "", "Flow bisection: seeds on the hierarchy levels between the top and the bottom one (the cuts there weigh less in the QAP).", "2", "", false},
             {"--flow-bisection-bnb", "", "Flow bisection: multi-seed branch-and-bound balanced bisection: 0 = off, 1 = replaces the seed pair search, 2 = also runs it and keeps the smaller balanced cut.", "0", "", false},
+            {"--bnb-min-n", "", "Flow bisection: the branch-and-bound bisection only runs for bisections with at least this many vertices.", "0", "", false},
+            {"--bnb-max-n", "", "Flow bisection: the branch-and-bound bisection only runs for bisections with at most this many vertices, 0 = no limit.", "0", "", false},
             {"--bnb-ball-ratio", "", "Branch-and-bound bisection: weight of a seed ball as a fraction of the total weight.", "0.05", "", false},
             {"--bnb-pairs", "", "Branch-and-bound bisection: number of seed ball pairs (2 balls each).", "6", "", false},
             {"--bnb-beam", "", "Branch-and-bound bisection: boundary vertices to branch on per state.", "4", "", false},
@@ -692,6 +694,8 @@ namespace HeiProMap {
                 flow_bisection_config.num_seeds_mid = std::stoull(get("--flow-bisection-seeds-mid"));
             }
             if (is_set("--flow-bisection-bnb")) { flow_bisection_config.bnb_mode = std::stoull(get("--flow-bisection-bnb")); }
+            if (is_set("--bnb-min-n")) { flow_bisection_config.bnb_min_n = std::stoull(get("--bnb-min-n")); }
+            if (is_set("--bnb-max-n")) { flow_bisection_config.bnb_max_n = std::stoull(get("--bnb-max-n")); }
             if (is_set("--bnb-ball-ratio")) { flow_bisection_config.bnb_ball_ratio = std::stod(get("--bnb-ball-ratio")); }
             if (is_set("--bnb-pairs")) { flow_bisection_config.bnb_pairs = std::stoull(get("--bnb-pairs")); }
             if (is_set("--bnb-beam")) { flow_bisection_config.bnb_beam = std::stoull(get("--bnb-beam")); }
@@ -893,6 +897,7 @@ namespace HeiProMap {
             flow_bisection_config.refine_rounds = 6; // corridor refinement of each bisection; 6 keeps the quality of 100 within 0.4% at 25% less init time
             flow_bisection_config.ml_n = 500;
             flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
+            flow_bisection_config.ml_min_n = 5000; // splits of this size on lower levels are also bisected multilevel (-0.2% QAP, -6% time at k=8192)
             flow_bisection_config.qap_rounds = 0;
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 1;
@@ -960,6 +965,7 @@ namespace HeiProMap {
             flow_bisection_config.num_seeds = 8;
             flow_bisection_config.ml_n = 500;
             flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
+            flow_bisection_config.ml_min_n = 5000; // splits of this size on lower levels are also bisected multilevel (-0.2% QAP, -6% time at k=8192)
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 3;
             global_multisection_config.mode_string = "heipa-fast";
@@ -1038,6 +1044,7 @@ namespace HeiProMap {
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.ml_n = 500;
             flow_bisection_config.contract_min_n = 500; // corridor refinement on the contracted network (-25% init time, -0.3% QAP on large k)
+            flow_bisection_config.ml_min_n = 5000; // splits of this size on lower levels are also bisected multilevel (-0.2% QAP, -6% time at k=8192)
             flow_bisection_config.qap_rounds = 0;
             flow_bisection_config.kway_rounds = 1;
             flow_bisection_config.low_kway_rounds = 1;

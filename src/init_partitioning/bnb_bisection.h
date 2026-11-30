@@ -47,6 +47,9 @@ namespace HeiProMap {
         const weight_t *gvw = nullptr;
         weight_t W = 0, X = 0, Y = 0;
 
+        // memory limit of the solved root states kept from the ranking of the ball pairs
+        static constexpr size_t SNAPSHOT_BUDGET_BYTES = (size_t) 96 << 20;
+
         std::mt19937_64 rng;
         std::vector<u64> zob_s, zob_t; // Zobrist keys
 
@@ -196,10 +199,12 @@ namespace HeiProMap {
         /**
          * Returns true and sets in_source / cost if a balanced bisection was found.
          * first/to/rev/cap: arcs (2 per undirected edge), vweights: vertex weights, X/Y: bounds of the sides.
+         * upper_bound: only a balanced cut with a cost below it is searched for (false if there is none).
          */
         bool solve(const int n_, const int *first_, const int *to, const int *rev, const s64 *cap,
                    const weight_t *vweights, const weight_t x_max, const weight_t y_max, const bool symmetric,
-                   const Params &p, const u64 seed, std::vector<char> &in_source, s64 &cost, u64 &n_states) {
+                   const Params &p, const u64 seed, std::vector<char> &in_source, s64 &cost, u64 &n_states,
+                   const s64 upper_bound = std::numeric_limits<s64>::max()) {
             n = n_;
             g_first = first_;
             g_to = to;
@@ -239,8 +244,13 @@ namespace HeiProMap {
             }
             std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) { return a.dist > b.dist; });
 
-            // rank the pairs by the flow of their first solve (a lower bound of their cut): best first, weak ones dropped
+            // rank the pairs by the flow of their first solve (a lower bound of their cut): best first, weak ones dropped.
+            // The solved state of a pair is kept (up to a memory budget) as the root of its search.
+            std::vector<s64> pair_flow;
+            std::vector<std::shared_ptr<const Snapshot>> pair_snap;
             {
+                std::vector<std::shared_ptr<const Snapshot>> snaps(pairs.size());
+                size_t budget = SNAPSHOT_BUDGET_BYTES;
                 std::vector<std::pair<s64, size_t>> rank;
                 for (size_t q = 0; q < pairs.size(); ++q) {
                     const Ball &bs = balls[pairs[q].i];
@@ -251,28 +261,52 @@ namespace HeiProMap {
                     for (const int v: bs.verts) { set_terminal(v, 1); }
                     for (const int v: bt.verts) { set_terminal(v, 2); }
                     bk_start();
-                    rank.emplace_back(bk_maxflow(), q);
+                    const s64 f0 = bk_maxflow();
+                    rank.emplace_back(f0, q);
+                    if (budget > 0) {
+                        auto sn = std::make_shared<Snapshot>();
+                        for (size_t e = 0; e < na; ++e) {
+                            if (arcs[e].cap != base_arcs[e].cap) { sn->diff.emplace_back(e, arcs[e].cap); }
+                        }
+                        const size_t bytes = sn->diff.size() * sizeof(sn->diff[0]) + (size_t) N * (1 + sizeof(int));
+                        if (bytes <= budget) {
+                            sn->lab.assign(label.get_ptr(), label.get_ptr() + N);
+                            sn->par.assign(pa.get_ptr(), pa.get_ptr() + N);
+                            sn->flow = f0;
+                            budget -= bytes;
+                            snaps[q] = std::move(sn);
+                        } else {
+                            budget = 0;
+                        }
+                    }
                 }
                 std::stable_sort(rank.begin(), rank.end(),
                                  [](const std::pair<s64, size_t> &a, const std::pair<s64, size_t> &b) { return a.first < b.first; });
                 const size_t keep = std::max<size_t>(1, (size_t) std::ceil(p.keep_fraction * (f64) rank.size()));
                 if (rank.size() > keep) { rank.resize(keep); }
                 std::vector<Pair> sorted;
-                for (const auto &r: rank) { sorted.push_back(pairs[r.second]); }
+                for (const auto &r: rank) {
+                    sorted.push_back(pairs[r.second]);
+                    pair_flow.push_back(r.first);
+                    pair_snap.push_back(std::move(snaps[r.second]));
+                }
                 pairs.swap(sorted);
             }
 
             bool found = false;
-            s64 best_cost = std::numeric_limits<s64>::max();
+            s64 best_cost = upper_bound; // only cuts below a known balanced cut are of interest
             std::vector<char> best_s, cur_s(n), locked_s(n, 0), locked_t(n, 0);
             std::unordered_set<u64> cut_cache;
             std::vector<int> cand, chain;
             std::vector<Node> pool;
 
-            for (const Pair &pr: pairs) {
+            for (size_t pi = 0; pi < pairs.size(); ++pi) {
+                const Pair &pr = pairs[pi];
                 const Ball &bs = balls[pr.i];
                 const Ball &bt = balls[pr.j];
                 if (bs.weight > X || bt.weight > Y) { continue; }
+                // the first flow of a pair is a lower bound of all its cuts, and the pairs are sorted by it
+                if (pair_flow[pi] >= best_cost) { break; }
 
                 for (const int v: bs.verts) { locked_s[v] = 1; }
                 for (const int v: bt.verts) { locked_t[v] = 1; }
@@ -284,6 +318,7 @@ namespace HeiProMap {
                 root.w_ls = bs.weight;
                 root.w_lt = bt.weight;
                 root.key = 0;
+                root.snap = pair_snap[pi]; // solved state of the root (vtx = -1: no terminal to add)
                 for (const int v: bs.verts) { root.key ^= zob_s[v]; }
                 for (const int v: bt.verts) { root.key ^= zob_t[v]; }
                 pool.push_back(std::move(root));
@@ -322,7 +357,9 @@ namespace HeiProMap {
                         std::fill_n(isact.get_ptr(), N, 0);
                         act_h = act_t = 0;
                         orph_n = 0;
-                        if (nd.to_t) { bk_add_sink(nd.vtx); } else { bk_add_source(nd.vtx); }
+                        if (nd.vtx >= 0) {
+                            if (nd.to_t) { bk_add_sink(nd.vtx); } else { bk_add_source(nd.vtx); }
+                        }
                         cut = flow0 + bk_maxflow(best_cost - flow0);
                     }
                     if (cut >= best_cost) { continue; }
