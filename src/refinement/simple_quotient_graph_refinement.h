@@ -76,9 +76,28 @@ namespace HeiProMap {
         BlockAdjacency block_adjacency;
 
         AlignedArray<u32> vertex_used;
-        // Per vertex: superset bitmask (bit = block id % 64) of the blocks its neighbors may be in.
-        // Lets the pair seeding skip boundary vertices that cannot touch the partner block.
+        // Per vertex: superset bitmask (CONN_WORDS * 64 bits, bit = block id % (64 * CONN_WORDS)) of the blocks its
+        // neighbors may be in. Lets the pair seeding skip boundary vertices that cannot touch the partner block;
+        // the wider the mask, the fewer false positives (a false positive costs a scan of the whole neighborhood).
+        static constexpr size_t CONN_WORDS = 4;
         AlignedArray<u64> m_conn_mask;
+
+        // Uniform edge weights: per vertex the number of its arcs into every block (at most GT_MAX_BLOCKS blocks), built
+        // by one scan of the neighborhood on first use and dropped when a neighbor moves. The gain of moving the vertex
+        // to any adjacent block is then a sum over these entries instead of a scan over all arcs, and the pair seeding
+        // evaluates every boundary vertex once per adjacent block. The gains are the same integers as without the table.
+        static constexpr u16 GT_INVALID = 0xFFFF;      // not built, or a neighbor moved
+        static constexpr u16 GT_UNCACHEABLE = 0xFFFE;  // too many blocks / small degree: always scan
+        static constexpr u32 GT_MAX_BLOCKS = 32;
+        static constexpr size_t GT_MIN_DEG = 12;
+        static constexpr size_t GT_MAX_ENTRIES = (size_t) 32 << 20; // 8 bytes each
+        static constexpr u32 GT_SLACK = 2; // free entries behind a table (a move can bring a new block)
+        bool m_gt_enabled = false; // single thread only: the tables are updated in place when a vertex moves
+        AlignedArray<u16> m_gt_len, m_gt_cap;
+        AlignedArray<u32> m_gt_off;
+        AlignedArray<u64> m_gt_arena; // entry: block (low 32 bits), number of arcs into it (high 32 bits)
+        size_t m_gt_arena_n = 0;
+        size_t m_gt_top = 0;
         u32 global_vertex_mark = 0;
 
         // Dense ID mapping: shared across threads (matching ensures disjoint vertex sets)
@@ -171,6 +190,111 @@ namespace HeiProMap {
             return delta;
         }
 
+        /// builds the block table of u; false if it cannot be cached (the entry is then marked)
+        bool gt_build(const graph_t &g, const vertex_t u, const p_manager_t &p_manager) {
+            const size_t deg = g.neighborhoods[u + 1] - g.neighborhoods[u];
+            if (deg < GT_MIN_DEG) {
+                m_gt_len[u] = GT_UNCACHEABLE;
+                return false;
+            }
+            if (m_gt_top + GT_MAX_BLOCKS > m_gt_arena_n && m_gt_cap[u] < GT_MAX_BLOCKS) { return false; } // arena full
+            u32 blk[GT_MAX_BLOCKS], cnt[GT_MAX_BLOCKS];
+            u32 m = 0, last = 0;
+            for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                const u32 b = (u32) p_manager[g.edges_v[i]];
+                if (m > 0 && blk[last] == b) {
+                    ++cnt[last];
+                    continue;
+                }
+                u32 j = 0;
+                while (j < m && blk[j] != b) { ++j; }
+                if (j == m) {
+                    if (m == GT_MAX_BLOCKS) {
+                        m_gt_len[u] = GT_UNCACHEABLE;
+                        return false;
+                    }
+                    blk[m] = b;
+                    cnt[m] = 0;
+                    ++m;
+                }
+                ++cnt[j];
+                last = j;
+            }
+            if (m > m_gt_cap[u]) {
+                const u32 cap = std::min<u32>(GT_MAX_BLOCKS, m + GT_SLACK);
+                const size_t off = __atomic_fetch_add(&m_gt_top, (size_t) cap, __ATOMIC_RELAXED);
+                if (off + cap > m_gt_arena_n) { return false; }
+                m_gt_off[u] = (u32) off;
+                m_gt_cap[u] = (u16) cap;
+            }
+            u64 *dst = &m_gt_arena[m_gt_off[u]];
+            for (u32 j = 0; j < m; ++j) { dst[j] = (u64) blk[j] | ((u64) cnt[j] << 32); }
+            m_gt_len[u] = (u16) m;
+            return true;
+        }
+
+        /// the vertex x has an arc to a vertex that moved from block a to block b: updates its table (or drops it)
+        inline void gt_update(const vertex_t x, const u32 a, const u32 b) {
+            u64 *e = &m_gt_arena[m_gt_off[x]];
+            u16 len = m_gt_len[x];
+            u16 ia = len;
+            for (u16 j = 0; j < len; ++j) {
+                if ((u32) e[j] == a) { ia = j; break; }
+            }
+            if (ia == len) { // cannot happen
+                m_gt_len[x] = GT_INVALID;
+                return;
+            }
+            if ((e[ia] >> 32) == 1) {
+                e[ia] = e[len - 1];
+                --len;
+            } else {
+                e[ia] -= (u64) 1 << 32;
+            }
+            for (u16 j = 0; j < len; ++j) {
+                if ((u32) e[j] == b) {
+                    e[j] += (u64) 1 << 32;
+                    m_gt_len[x] = len;
+                    return;
+                }
+            }
+            if (len < m_gt_cap[x]) {
+                e[len] = (u64) b | ((u64) 1 << 32);
+                m_gt_len[x] = len + 1;
+            } else {
+                m_gt_len[x] = GT_INVALID; // no room: rebuilt (and moved to a larger slot) on the next use
+            }
+        }
+
+        /// compute_gain_and_connected through the block table of u (uniform edge weights), the scan otherwise
+        template<bool t_uniform_e_weights, bool t_use_edge_cut, typename DistanceOracleT>
+        inline weight_t gain_and_connected(const graph_t &g, const vertex_t u, const partition_t old_id,
+                                           const partition_t new_id, bool &is_connected,
+                                           const p_manager_t &p_manager, DistanceOracleT &d_oracle) {
+            if constexpr (t_uniform_e_weights) {
+                u16 len = m_gt_enabled ? m_gt_len[u] : GT_UNCACHEABLE;
+                if (len == GT_INVALID && gt_build(g, u, p_manager)) { len = m_gt_len[u]; }
+                if (len < GT_UNCACHEABLE) {
+                    const u64 *e = &m_gt_arena[m_gt_off[u]];
+                    weight_t delta = 0;
+                    bool con = false;
+                    for (u16 j = 0; j < len; ++j) {
+                        const partition_t b = (partition_t) (e[j] & 0xFFFFFFFFULL);
+                        const weight_t c = (weight_t) (e[j] >> 32);
+                        con |= (b == new_id);
+                        if constexpr (t_use_edge_cut) {
+                            delta += c * ((weight_t) (b != old_id) - (weight_t) (b != new_id));
+                        } else {
+                            delta += c * (d_oracle.get(b, old_id) - d_oracle.get(b, new_id));
+                        }
+                    }
+                    is_connected = con;
+                    return delta;
+                }
+            }
+            return compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(g, u, old_id, new_id, is_connected, p_manager, d_oracle);
+        }
+
         static inline bool is_connected_to(const graph_t &g,
                                             const p_manager_t &p_manager,
                                             const vertex_t u,
@@ -237,7 +361,7 @@ namespace HeiProMap {
 
             global_vertex_mark = 0;
             vertex_used.initialize(m_n, 0);
-            m_conn_mask.initialize(m_n, 0);
+            m_conn_mask.initialize(m_n * CONN_WORDS, 0);
 
             m_dense_id.initialize(m_n);
             m_dense_epoch.initialize(m_n, 0);
@@ -284,6 +408,20 @@ namespace HeiProMap {
                          p_manager_t &p_manager) {
             active_block_scheduling.reset(m_k);
             build_conn_masks(g, bv_manager, p_manager);
+            m_gt_enabled = false;
+            if constexpr (t_uniform_e_weights) {
+                m_gt_enabled = m_threads == 1 && m_k < ((partition_t) 1 << 32);
+                if (m_gt_enabled) {
+                    m_gt_len.initialize(m_n);
+                    m_gt_cap.initialize(m_n);
+                    m_gt_off.initialize(m_n);
+                    m_gt_arena_n = std::min<size_t>(GT_MAX_ENTRIES, (size_t) m_n * 12);
+                    m_gt_arena.initialize(m_gt_arena_n);
+                    std::fill_n(m_gt_len.get_ptr(), m_n, GT_INVALID);
+                    std::fill_n(m_gt_cap.get_ptr(), m_n, (u16) 0);
+                    m_gt_top = 0;
+                }
+            }
 
             std::vector<std::vector<std::pair<partition_t, partition_t>>> static_matchings;
 
@@ -357,16 +495,17 @@ namespace HeiProMap {
 
     private:
         static inline u64 conn_bit(const partition_t id) { return u64(1) << (id & 63); }
+        static inline size_t conn_word(const partition_t id) { return (id >> 6) & (CONN_WORDS - 1); }
 
         void build_conn_masks(const graph_t &g, const bv_manager_t &bv_manager, const p_manager_t &p_manager) {
-            std::memset(m_conn_mask.get_ptr(), 0, m_n * sizeof(u64));
+            std::memset(m_conn_mask.get_ptr(), 0, m_n * CONN_WORDS * sizeof(u64));
             for (partition_t b = 0; b < m_k; ++b) {
                 for (const vertex_t x : bv_manager.boundary(b)) {
-                    u64 mask = 0;
+                    u64 *mask = &m_conn_mask[x * CONN_WORDS];
                     for (size_t i = g.neighborhoods[x]; i < g.neighborhoods[x + 1]; ++i) {
-                        mask |= conn_bit(p_manager[g.edges_v[i]]);
+                        const partition_t nb = p_manager[g.edges_v[i]];
+                        mask[conn_word(nb)] |= conn_bit(nb);
                     }
-                    m_conn_mask[x] = mask;
                 }
             }
         }
@@ -421,10 +560,12 @@ namespace HeiProMap {
             vertex_t seed_v_size = 0;
             const u64 bit_v = conn_bit(v_id);
             const u64 bit_u = conn_bit(u_id);
+            const size_t word_v = conn_word(v_id);
+            const size_t word_u = conn_word(u_id);
             for (const vertex_t u : bv_manager.boundary(u_id)) {
-                if (!(m_conn_mask[u] & bit_v)) continue;
+                if (!(m_conn_mask[u * CONN_WORDS + word_v] & bit_v)) continue;
                 bool connected;
-                weight_t delta = compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
+                weight_t delta = gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
                     g, u, u_id, v_id, connected, p_manager, d_oracle);
                 if (connected) {
                     vertex_t did = get_or_assign_dense(u, dense_to_vertex, dense_counter);
@@ -433,9 +574,9 @@ namespace HeiProMap {
             }
 
             for (const vertex_t v : bv_manager.boundary(v_id)) {
-                if (!(m_conn_mask[v] & bit_u)) continue;
+                if (!(m_conn_mask[v * CONN_WORDS + word_u] & bit_u)) continue;
                 bool connected;
-                weight_t delta = compute_gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
+                weight_t delta = gain_and_connected<t_uniform_e_weights, t_use_edge_cut>(
                     g, v, v_id, u_id, connected, p_manager, d_oracle);
                 if (connected) {
                     vertex_t did = get_or_assign_dense(v, dense_to_vertex, dense_counter);
@@ -625,10 +766,15 @@ namespace HeiProMap {
                 bv_manager.move(g, p_manager, vertex, vertex_id, move_id);
                 p_manager.move_serial(vertex, vertex_weight, vertex_id, move_id);
                 const u64 nb = conn_bit(move_id);
+                const size_t nb_word = conn_word(move_id);
                 // the moved vertex's neighbors may all sit in the block it just left
-                __atomic_fetch_or(&m_conn_mask[vertex], conn_bit(vertex_id), __ATOMIC_RELAXED);
+                __atomic_fetch_or(&m_conn_mask[vertex * CONN_WORDS + conn_word(vertex_id)], conn_bit(vertex_id), __ATOMIC_RELAXED);
                 for (size_t e = g.neighborhoods[vertex]; e < g.neighborhoods[vertex + 1]; ++e) {
-                    __atomic_fetch_or(&m_conn_mask[g.edges_v[e]], nb, __ATOMIC_RELAXED);
+                    const vertex_t x = g.edges_v[e];
+                    __atomic_fetch_or(&m_conn_mask[x * CONN_WORDS + nb_word], nb, __ATOMIC_RELAXED);
+                    if constexpr (t_uniform_e_weights) {
+                        if (m_gt_enabled && m_gt_len[x] < GT_UNCACHEABLE) { gt_update(x, (u32) vertex_id, (u32) move_id); }
+                    }
                 }
             }
 
