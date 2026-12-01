@@ -248,6 +248,7 @@ namespace HeiProMap {
             {"--max-vertex-swaps", "", "Swap refinement, third stage: the most swaps of a vertex of each of two PEs (0: skip the stage, the default).", "", "", false},
             {"--link-refinement", "", "Run link-congestion refinement to reduce peak directed 2D mesh link load via targeted PE swaps (0/1).", "", "", false},
             {"--link-threshold", "", "Only run link refinement if initial max link load exceeds this threshold (0: always run when enabled).", "0.0", "", false},
+            {"--link-min-ratio", "", "Scale-invariant threshold: only run link refinement while max_link_load / max_endpoint_load >= min_ratio (default 0.75, 0: off).", "0.75", "", false},
             {"--link-passes", "", "Maximum passes of link-congestion refinement.", "4", "", false},
             {"--link-hot-links", "", "Number of highest-load directed links to seed link refinement search.", "32", "", false},
             {"--link-hot-blocks", "", "Maximum number of link-contributing PEs examined per link refinement pass.", "128", "", false},
@@ -848,6 +849,7 @@ namespace HeiProMap {
             if (is_set("--message-verbose")) waver_message_refinement_config.verbose = std::stoull(get("--message-verbose")) != 0;
             if (is_set("--link-refinement")) waver_link_refinement_config.enabled = std::stoull(get("--link-refinement")) != 0;
             if (is_set("--link-threshold")) waver_link_refinement_config.min_threshold = std::stod(get("--link-threshold"));
+            if (is_set("--link-min-ratio")) waver_link_refinement_config.min_ratio = std::stod(get("--link-min-ratio"));
             if (is_set("--link-passes")) waver_link_refinement_config.max_passes = std::stoull(get("--link-passes"));
             if (is_set("--link-hot-links")) waver_link_refinement_config.hot_links = std::stoull(get("--link-hot-links"));
             if (is_set("--link-hot-blocks")) waver_link_refinement_config.hot_blocks = std::stoull(get("--link-hot-blocks"));

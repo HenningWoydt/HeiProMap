@@ -2427,7 +2427,8 @@ namespace HeiProMap {
                 WaverLinkRefinement::refine(graphs.back(), p_manager, d_oracle,
                                             ac.waver_link_refinement_config,
                                             ac.alpha_link, ac.beta_link,
-                                            &m_pool());
+                                            &m_pool(),
+                                            ac.alpha_end(), ac.beta_end());
                 timings.link_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("link");
             }

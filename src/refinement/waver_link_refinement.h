@@ -76,7 +76,8 @@ namespace HeiProMap {
         u64 hot_links = 32;              // number of highest-load directed links to seed search
         u64 hot_blocks = 128;            // maximum number of link-contributing PEs examined per pass
         u64 random_candidates = 2;       // additional random swap partners tried per hot PE
-        f64 min_threshold = 8000.0;      // only activate if max_link_load >= min_threshold (avoids disturbing engine balance on uncongested meshes)
+        f64 min_threshold = 0.0;         // optional absolute threshold: only activate if max_link_load >= min_threshold
+        f64 min_ratio = 0.75;            // scale-invariant threshold: only activate if max_link_load / max_endpoint_load >= min_ratio
         bool finest_topology = true;     // run only on finest topology level (depth == 0)
         u64 threads = 1;                 // number of threads for parallel quotient and scoring
         bool verbose = false;
@@ -90,6 +91,7 @@ namespace HeiProMap {
             partition_t source = 0;
             partition_t target = 0;
             f64 volume = 0.0;
+            f64 end_cost = 0.0;
         };
 
         struct Objective {
@@ -114,7 +116,9 @@ namespace HeiProMap {
                            const WaverLinkRefinementConfiguration &config,
                            f64                   alpha_link,
                            f64                   beta_link,
-                           MemoryPool           *pool = nullptr) {
+                           MemoryPool           *pool = nullptr,
+                           f64                   alpha_end = 0.0,
+                           f64                   beta_end = 0.0) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverLinkRefinement", "refine");
             const size_t W = static_cast<size_t>(d_oracle.current_W());
             const partition_t k = p_manager.get_k();
@@ -194,7 +198,8 @@ namespace HeiProMap {
 
                     for (const partition_t nb : sc.touched) {
                         const f64 cost = alpha_link + beta_link * sc.weight[nb];
-                        thread_arcs[tid].push_back({p, nb, cost});
+                        const f64 e_cost = alpha_end + beta_end * sc.weight[nb];
+                        thread_arcs[tid].push_back({p, nb, cost, e_cost});
                     }
                     sc.touched.clear();
                 }
@@ -290,6 +295,19 @@ namespace HeiProMap {
                 }
             }
 
+            // Compute max PE endpoint load for scale-invariant link/endpoint ratio guarding
+            f64 max_endpoint_load = 0.0;
+            if (alpha_end > 0.0 || beta_end > 0.0) {
+                std::vector<f64> ep_load(k, 0.0);
+                for (const Arc &arc : arcs) {
+                    ep_load[arc.source] += arc.end_cost;
+                    ep_load[arc.target] += arc.end_cost;
+                }
+                for (partition_t p = 0; p < k; ++p) {
+                    if (ep_load[p] > max_endpoint_load) max_endpoint_load = ep_load[p];
+                }
+            }
+
             // Initial objective calculation
             Objective current_obj;
             for (size_t l = 0; l < num_links; ++l) {
@@ -297,10 +315,19 @@ namespace HeiProMap {
                 if (load > current_obj.maximum_load) current_obj.maximum_load = load;
                 current_obj.squared_load += static_cast<long double>(load) * static_cast<long double>(load);
             }
+            const f64 link_ep_ratio = max_endpoint_load > 0.0 ? (current_obj.maximum_load / max_endpoint_load) : 0.0;
             if (config.min_threshold > 0.0 && current_obj.maximum_load < config.min_threshold) {
                 if (config.verbose) {
                     std::cout << "[LinkRefine] Bypassing: max_link_load=" << current_obj.maximum_load
                               << " < min_threshold=" << config.min_threshold << std::endl;
+                }
+                return;
+            }
+            if (config.min_ratio > 0.0 && max_endpoint_load > 0.0 && link_ep_ratio < config.min_ratio) {
+                if (config.verbose) {
+                    std::cout << "[LinkRefine] Bypassing: max_link_load=" << current_obj.maximum_load
+                              << " max_endpoint_load=" << max_endpoint_load
+                              << " ratio=" << link_ep_ratio << " < min_ratio=" << config.min_ratio << std::endl;
                 }
                 return;
             }
@@ -610,6 +637,10 @@ namespace HeiProMap {
                 }
 
                 if (pass_accepted == 0) break;
+                if (config.min_ratio > 0.0 && max_endpoint_load > 0.0 &&
+                    current_obj.maximum_load < config.min_ratio * max_endpoint_load) {
+                    break;
+                }
             }
 
             // Apply final block placement permutation to partition_manager
