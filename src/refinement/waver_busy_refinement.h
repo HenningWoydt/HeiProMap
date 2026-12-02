@@ -247,6 +247,8 @@ namespace HeiProMap {
                         f64 before, after;
                         if (busy.exact) {
                             // the blocks whose counters change are only known once the move is made
+                            // Speculative trial move: skip BoundaryVertexManager updates (tracker/load never read bv)
+                            this->set_use_bv(false);
                             tracker.clear_dirty();
                             apply(group, a, c);
                             for (const vertex_t u: group.group) { tracker.move(u, a, c); }
@@ -259,6 +261,7 @@ namespace HeiProMap {
                             for (const vertex_t u: group.group) { tracker.move(u, c, a); }
                             typename Base::Move m{group.group, a, c};
                             undo(m);
+                            this->set_use_bv(true);
                             before = cost(affected);
                         } else {
                             const bool c_in_base = std::binary_search(base_affected.begin(), base_affected.end(), c);
