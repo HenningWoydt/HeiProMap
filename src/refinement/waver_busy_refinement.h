@@ -126,9 +126,20 @@ namespace HeiProMap {
                 return l;
             }
 
+            static inline f64 fast_pow(const f64 x, const f64 p) {
+                if (p == 4.0) {
+                    const f64 x2 = x * x;
+                    return x2 * x2;
+                }
+                if (p == 2.0) { return x * x; }
+                if (p == 1.0) { return x; }
+                return std::pow(x, p);
+            }
+
             f64 cost(const std::vector<partition_t> &blocks) {
                 f64 c = 0.0;
-                for (const partition_t x: blocks) { c += std::pow(load(x), busy.power); }
+                const f64 p = busy.power;
+                for (const partition_t x: blocks) { c += fast_pow(load(x), p); }
                 return c;
             }
 
@@ -217,13 +228,16 @@ namespace HeiProMap {
                     full.clear();
 
                     // Precompute base_cost = sum_{x in {a} U group.ext} load(x)^power
-                    // and cache membership in {a} U group.ext
+                    // only when !busy.exact (unused in exact mode)
                     std::vector<partition_t> base_affected;
-                    base_affected.push_back(a);
-                    for (const auto &[d, dw]: group.ext) { base_affected.push_back(d); }
-                    std::sort(base_affected.begin(), base_affected.end());
-                    base_affected.erase(std::unique(base_affected.begin(), base_affected.end()), base_affected.end());
-                    const f64 base_cost = cost(base_affected);
+                    f64 base_cost = 0.0;
+                    if (!busy.exact) {
+                        base_affected.push_back(a);
+                        for (const auto &[d, dw]: group.ext) { base_affected.push_back(d); }
+                        std::sort(base_affected.begin(), base_affected.end());
+                        base_affected.erase(std::unique(base_affected.begin(), base_affected.end()), base_affected.end());
+                        base_cost = cost(base_affected);
+                    }
 
                     for (const partition_t c: targets) {
                         if (pm.bweights[c] + group.weight > pm.get_lmax(c)) {
@@ -248,7 +262,7 @@ namespace HeiProMap {
                             before = cost(affected);
                         } else {
                             const bool c_in_base = std::binary_search(base_affected.begin(), base_affected.end(), c);
-                            before = c_in_base ? base_cost : base_cost + std::pow(load(c), busy.power);
+                            before = c_in_base ? base_cost : base_cost + fast_pow(load(c), busy.power);
 
                             affected = base_affected;
                             if (!c_in_base) {

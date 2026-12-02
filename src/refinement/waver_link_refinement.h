@@ -128,38 +128,45 @@ namespace HeiProMap {
 
             const int n_threads = std::max(1, static_cast<int>(config.threads));
 
-            // Gather vertices of each PE
-            std::vector<std::vector<vertex_t>> blk_verts(k);
-            {
-                std::vector<std::vector<vertex_t>> thread_blk_verts(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    thread_blk_verts[t].resize(k, 0);
-                }
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &local_cnt = thread_blk_verts[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        ++local_cnt[p_manager.partition[u]];
-                    }
-                }
-                #pragma omp parallel for schedule(static) num_threads(n_threads)
-                for (partition_t p = 0; p < k; ++p) {
-                    size_t tot = 0;
-                    for (int t = 0; t < n_threads; ++t) tot += thread_blk_verts[t][p];
-                    blk_verts[p].reserve(tot);
-                }
-                for (vertex_t u = 0; u < g.n; ++u) {
-                    blk_verts[p_manager.partition[u]].push_back(u);
-                }
-            }
-
-            // Build parallel quotient graph communication arcs
-            // Arc index representation
+            // Build parallel quotient graph communication arcs using a temporary flat CSR of vertices per PE
             std::vector<Arc> arcs;
             std::vector<std::vector<size_t>> incident_arcs(k);
             {
+                std::vector<size_t> blk_offset(k + 1, 0);
+                std::vector<vertex_t> blk_verts(g.n);
+                {
+                    std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_cnt = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            ++local_cnt[p_manager.partition[u]];
+                        }
+                    }
+                    size_t run = 0;
+                    for (partition_t p = 0; p < k; ++p) {
+                        blk_offset[p] = run;
+                        for (int t = 0; t < n_threads; ++t) {
+                            const size_t c = thread_cnt[t][p];
+                            thread_cnt[t][p] = run;
+                            run += c;
+                        }
+                    }
+                    blk_offset[k] = run;
+
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_off = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            blk_verts[local_off[p_manager.partition[u]]++] = u;
+                        }
+                    }
+                }
+
                 struct QuotThreadScratch {
                     AlignedArray<f64> weight;
                     AlignedArray<u32> stamp;
@@ -178,12 +185,14 @@ namespace HeiProMap {
 
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (partition_t p = 0; p < k; ++p) {
-                    if (blk_verts[p].empty()) continue;
+                    const size_t beg = blk_offset[p], end = blk_offset[p + 1];
+                    if (beg == end) continue;
                     const int tid = omp_get_thread_num();
                     auto &sc = q_sc[tid];
                     const u32 cur_stamp = p + 1;
 
-                    for (const vertex_t u : blk_verts[p]) {
+                    for (size_t idx = beg; idx < end; ++idx) {
+                        const vertex_t u = blk_verts[idx];
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const partition_t nb = p_manager.partition[g.edges_v[j]];
                             if (nb <= p) continue; // record undirected pair once (p < nb)
@@ -646,10 +655,10 @@ namespace HeiProMap {
             // Apply final block placement permutation to partition_manager
             if (total_swaps_accepted > 0) {
                 #pragma omp parallel for schedule(static) num_threads(n_threads)
-                for (partition_t b = 0; b < k; ++b) {
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t b = p_manager.partition[u];
                     const partition_t target_cell = pos[b];
-                    if (target_cell == b) continue;
-                    for (const vertex_t u : blk_verts[b]) {
+                    if (target_cell != b) {
                         p_manager.partition[u] = target_cell;
                     }
                 }
