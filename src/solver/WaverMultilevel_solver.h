@@ -1519,6 +1519,86 @@ namespace HeiProMap {
 
         }
 
+        // Reusable thread-local scratch for refine_split_cell (zero heap allocs per cell across 230k+ calls).
+        struct SplitRefineScratch {
+            static constexpr u64 kEmpty = ~u64{0};
+            std::vector<u64> vol_keys;
+            std::vector<f64> vol_vals;
+            std::vector<u32> vol_used;
+            u32 vol_mask = 0;
+
+            std::vector<weight_t> load;
+            std::vector<weight_t> child_lmin;
+            std::vector<weight_t> child_lmax;
+            std::vector<std::pair<u64, f64> > change;
+
+            SplitRefineScratch() { init_table(256); }
+
+            void init_table(const u32 cap) {
+                vol_keys.assign(cap, kEmpty);
+                vol_vals.assign(cap, 0.0);
+                vol_used.clear();
+                vol_mask = cap - 1;
+            }
+
+            void clear_vol() {
+                for (const u32 idx : vol_used) {
+                    vol_keys[idx] = kEmpty;
+                    vol_vals[idx] = 0.0;
+                }
+                vol_used.clear();
+            }
+
+            void grow_table() {
+                const u32 new_cap = static_cast<u32>(vol_keys.size()) * 2;
+                std::vector<u64> nk(new_cap, kEmpty);
+                std::vector<f64> nv(new_cap, 0.0);
+                std::vector<u32> nu;
+                nu.reserve(vol_used.size());
+                const u32 nm = new_cap - 1;
+                for (const u32 old_idx : vol_used) {
+                    const u64 k = vol_keys[old_idx];
+                    const f64 v = vol_vals[old_idx];
+                    u32 h = static_cast<u32>((k * 0x9E3779B97F4A7C15ULL) >> 32) & nm;
+                    while (nk[h] != kEmpty) { h = (h + 1) & nm; }
+                    nk[h] = k;
+                    nv[h] = v;
+                    nu.push_back(h);
+                }
+                vol_keys.swap(nk);
+                vol_vals.swap(nv);
+                vol_used.swap(nu);
+                vol_mask = nm;
+            }
+
+            inline void vol_add(const u64 k, const f64 delta) {
+                if (vol_used.size() * 2 >= vol_keys.size()) { grow_table(); }
+                u32 h = static_cast<u32>((k * 0x9E3779B97F4A7C15ULL) >> 32) & vol_mask;
+                while (true) {
+                    if (vol_keys[h] == k) {
+                        vol_vals[h] += delta;
+                        return;
+                    }
+                    if (vol_keys[h] == kEmpty) {
+                        vol_keys[h] = k;
+                        vol_vals[h] = delta;
+                        vol_used.push_back(h);
+                        return;
+                    }
+                    h = (h + 1) & vol_mask;
+                }
+            }
+
+            inline f64 vol_get(const u64 k) const {
+                u32 h = static_cast<u32>((k * 0x9E3779B97F4A7C15ULL) >> 32) & vol_mask;
+                while (true) {
+                    if (vol_keys[h] == k) { return vol_vals[h]; }
+                    if (vol_keys[h] == kEmpty) { return 0.0; }
+                    h = (h + 1) & vol_mask;
+                }
+            }
+        };
+
         // Refines the placement of one coarse PE right after it was split, before the next one is: its vertices move
         // between its child cells (within their weight limits) while that lowers the message cost of the edges they
         // have. The neighbors outside the PE count at their cell if they are split already, otherwise at the centre
@@ -1526,94 +1606,128 @@ namespace HeiProMap {
         void refine_split_cell(const partition_t c, const std::vector<partition_t> &children, const vertex_t *verts,
                                const size_t nv, const std::vector<partition_t> &old_partition,
                                const std::vector<f64> &centre_row, const std::vector<f64> &centre_col,
-                               const size_t fine_w, std::vector<partition_t> &assignment) const {
+                               const size_t fine_w, const u64 inv_fine_w,
+                               std::vector<partition_t> &assignment, SplitRefineScratch &sc) const {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSolver", "refine_split_cell");
             const graph_t &g = graphs.back();
             constexpr u64 kCoarse = 1ULL << 31; // keys at or above this are coarse PEs that are not split yet
             const auto key_of = [&](const vertex_t v) -> u64 {
                 return assignment[v] != NO_ID ? static_cast<u64>(assignment[v]) : kCoarse + old_partition[v];
             };
-            const auto row_of = [&](const u64 key) {
-                return key >= kCoarse ? centre_row[key - kCoarse] : static_cast<f64>(key / fine_w);
+            const auto row_col_of = [&](const u64 key, f64 &r, f64 &col) {
+                if (key >= kCoarse) {
+                    const size_t idx = static_cast<size_t>(key - kCoarse);
+                    r = centre_row[idx];
+                    col = centre_col[idx];
+                } else if (__builtin_expect(fine_w >= 2, 1)) {
+                    const u64 ry = static_cast<u64>((static_cast<__uint128_t>(key) * inv_fine_w) >> 64);
+                    r = static_cast<f64>(ry);
+                    col = static_cast<f64>(key - ry * fine_w);
+                } else {
+                    r = static_cast<f64>(key);
+                    col = 0.0;
+                }
             };
-            const auto col_of = [&](const u64 key) {
-                return key >= kCoarse ? centre_col[key - kCoarse] : static_cast<f64>(key % fine_w);
+            const auto pair_key = [](const u64 a, const u64 b) -> u64 {
+                return a < b ? ((a << 32) | b) : ((b << 32) | a);
             };
-            const auto pair_key = [](const u64 a, const u64 b) { return std::min(a, b) * 4294967296ULL + std::max(a, b); };
-            const auto pair_cost = [&](const u64 key, const f64 weight) {
+            const f64 alpha_end_v = ac.alpha_end();
+            const f64 beta_end_v = ac.beta_end();
+            const f64 alpha_link_v = ac.alpha_link;
+            const f64 beta_link_v = ac.beta_link;
+            const auto pair_cost = [&](const u64 key, const f64 weight) -> f64 {
                 if (weight <= 0.0) { return 0.0; }
-                const u64 a = key / 4294967296ULL, b = key % 4294967296ULL;
-                const f64 d = std::abs(row_of(a) - row_of(b)) + std::abs(col_of(a) - col_of(b));
-                return ac.alpha_end() + ac.alpha_link * d + (ac.beta_end() + ac.beta_link * d) * weight;
+                f64 ra, ca, rb, cb;
+                row_col_of(key >> 32, ra, ca);
+                row_col_of(key & 0xFFFFFFFFULL, rb, cb);
+                const f64 d = std::abs(ra - rb) + std::abs(ca - cb);
+                return alpha_end_v + alpha_link_v * d + (beta_end_v + beta_link_v * d) * weight;
+            };
+
+            const size_t nc = children.size();
+            auto child_slot = [&](const partition_t p) -> size_t {
+                for (size_t s = 0; s < nc; ++s) {
+                    if (children[s] == p) { return s; }
+                }
+                return nc;
             };
 
             // the weight between every pair of cells that has an edge of the PE's vertices
-            std::unordered_map<u64, f64> volume;
+            sc.clear_vol();
+            sc.load.assign(nc, 0);
+            sc.child_lmin.resize(nc);
+            sc.child_lmax.resize(nc);
+            for (size_t s = 0; s < nc; ++s) {
+                sc.child_lmin[s] = p_manager.get_lmin(children[s]);
+                sc.child_lmax[s] = p_manager.get_lmax(children[s]);
+            }
             for (size_t i = 0; i < nv; ++i) {
                 const vertex_t u = verts[i];
+                const u64 ku = assignment[u];
+                sc.load[child_slot(static_cast<partition_t>(ku))] += g.v_weight(u);
                 for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                     const vertex_t v = g.edges_v[j];
-                    const u64 ku = assignment[u], kv = key_of(v);
+                    const u64 kv = key_of(v);
                     if (ku == kv) { continue; }
-                    volume[pair_key(ku, kv)] += static_cast<f64>(g.edge_w(j)) * (old_partition[v] == c ? 0.5 : 1.0);
+                    sc.vol_add(pair_key(ku, kv), static_cast<f64>(g.edge_w(j)) * (old_partition[v] == c ? 0.5 : 1.0));
                 }
             }
-            std::unordered_map<partition_t, weight_t> load;
-            for (const partition_t t: children) { load[t] = 0; }
-            for (size_t i = 0; i < nv; ++i) { load[assignment[verts[i]]] += g.v_weight(verts[i]); }
 
-            std::vector<std::pair<u64, f64> > change;
             for (u64 pass = 0; pass < ac.split_refine_passes; ++pass) {
                 size_t moved = 0;
                 for (size_t i = 0; i < nv; ++i) {
                     const vertex_t u = verts[i];
                     const partition_t a = assignment[u];
+                    const size_t sa = child_slot(a);
                     const weight_t uw = g.v_weight(u);
-                    if (load[a] - uw < p_manager.get_lmin(a)) { continue; }
+                    if (sc.load[sa] - uw < sc.child_lmin[sa]) { continue; }
                     bool boundary = false;
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         if (key_of(g.edges_v[j]) != a) { boundary = true; break; }
                     }
                     if (!boundary) { continue; }
 
-                    partition_t best = NO_ID;
+                    size_t best_s = nc;
                     f64 best_delta = -1e-9;
-                    for (const partition_t t: children) {
-                        if (t == a || load[t] + uw > p_manager.get_lmax(t)) { continue; }
+                    for (size_t st = 0; st < nc; ++st) {
+                        const partition_t t = children[st];
+                        if (st == sa || sc.load[st] + uw > sc.child_lmax[st]) { continue; }
                         // the change of the volume of every pair the edges of u are in
-                        change.clear();
+                        sc.change.clear();
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const vertex_t v = g.edges_v[j];
                             const u64 kv = key_of(v);
                             const f64 w = static_cast<f64>(g.edge_w(j));
-                            if (kv != a) { change.emplace_back(pair_key(a, kv), -w); }
-                            if (kv != t) { change.emplace_back(pair_key(t, kv), w); }
+                            if (kv != a) { sc.change.emplace_back(pair_key(a, kv), -w); }
+                            if (kv != t) { sc.change.emplace_back(pair_key(t, kv), w); }
                         }
-                        std::sort(change.begin(), change.end());
+                        std::sort(sc.change.begin(), sc.change.end());
                         f64 delta = 0.0;
-                        for (size_t x = 0; x < change.size();) {
+                        const size_t ch_sz = sc.change.size();
+                        for (size_t x = 0; x < ch_sz;) {
+                            const u64 pk = sc.change[x].first;
                             size_t y = x;
                             f64 d = 0.0;
-                            while (y < change.size() && change[y].first == change[x].first) { d += change[y++].second; }
-                            const auto it = volume.find(change[x].first);
-                            const f64 before = it == volume.end() ? 0.0 : it->second;
-                            delta += pair_cost(change[x].first, before + d) - pair_cost(change[x].first, before);
+                            while (y < ch_sz && sc.change[y].first == pk) { d += sc.change[y++].second; }
+                            const f64 before = sc.vol_get(pk);
+                            delta += pair_cost(pk, before + d) - pair_cost(pk, before);
                             x = y;
                         }
                         if (delta < best_delta) {
                             best_delta = delta;
-                            best = t;
+                            best_s = st;
                         }
                     }
-                    if (best == NO_ID) { continue; }
+                    if (best_s == nc) { continue; }
+                    const partition_t best = children[best_s];
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const u64 kv = key_of(g.edges_v[j]);
                         const f64 w = static_cast<f64>(g.edge_w(j));
-                        if (kv != a) { volume[pair_key(a, kv)] -= w; }
-                        if (kv != best) { volume[pair_key(best, kv)] += w; }
+                        if (kv != a) { sc.vol_add(pair_key(a, kv), -w); }
+                        if (kv != best) { sc.vol_add(pair_key(best, kv), w); }
                     }
-                    load[a] -= uw;
-                    load[best] += uw;
+                    sc.load[sa] -= uw;
+                    sc.load[best_s] += uw;
                     assignment[u] = best;
                     ++moved;
                 }
@@ -1657,10 +1771,18 @@ namespace HeiProMap {
             smoothing.threads = 1;
             std::vector<partition_t> assignment(g.n, NO_ID);
 
+            const u64 inv_fine_w = (fine_w >= 2)
+                                       ? static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(fine_w) - 1) /
+                                                          static_cast<__uint128_t>(fine_w))
+                                       : 0;
+            // Disjoint cells write disjoint vertex subsets of shared_local_id -> 1 copy instead of n_threads copies
+            // (saves ~1.0 GB on L1 / ~9.5 GB on L4).
+            std::vector<vertex_t> shared_local_id(g.n);
+
             const int n_threads = std::max(1, static_cast<int>(ac.threads));
             #pragma omp parallel num_threads(n_threads)
             {
-                std::vector<vertex_t> thread_local_id(g.n);
+                SplitRefineScratch split_sc;
                 #pragma omp for schedule(dynamic, 64)
                 for (partition_t c = 0; c < coarse_k; ++c) {
                     const std::vector<partition_t> &children = coarse_to_fine[c];
@@ -1695,11 +1817,11 @@ namespace HeiProMap {
                                     [&](const vertex_t v) { return old_partition[v] == c; },
                                     [&](const vertex_t v) { return std::pair<f64, f64>(centre_row[old_partition[v]], centre_col[old_partition[v]]); },
                                     [&](const vertex_t v) { return static_cast<unsigned long long>(old_partition[v]); },
-                                    assignment, thread_local_id, ac.seed + c, placed);
+                                    assignment, shared_local_id, ac.seed + c, placed);
                     for (size_t i = 0; i < nv; ++i) { assignment[members[first[c] + i]] = placed[i]; }
                     if (ac.split_refine_passes > 0) {
                         refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
-                                          fine_w, assignment);
+                                          fine_w, inv_fine_w, assignment, split_sc);
                     }
                 }
             }
