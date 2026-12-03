@@ -855,6 +855,17 @@ namespace HeiProMap {
                 if (over <= 0) { return true; }
                 if (cfg.max_depth < 2) { return false; }
                 if (cfg.max_depth > 2) { return true; }
+                if (base_room) {
+                    if (base_pm.get_lmax(a) - (bweight(a) - group_weight) >= over) { return true; }
+                    for (const auto &he : q_neighbors(c)) {
+                        const partition_t e = he.target;
+                        if (e == c) { continue; }
+                        const BlockRoom &br = (*base_room)[e];
+                        const weight_t r_nbr = (br.id1 != c) ? br.max1 : br.max2;
+                        if (br.self >= over || r_nbr >= over) { return true; }
+                    }
+                    return false;
+                }
                 const auto room = [&](const partition_t t) {
                     const weight_t w = t == a ? bweight(a) - group_weight : bweight(t);
                     return base_pm.get_lmax(t) - w;

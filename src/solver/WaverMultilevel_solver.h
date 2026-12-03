@@ -2398,8 +2398,12 @@ namespace HeiProMap {
 
             if (ac.waver_message_refinement_config.enabled) {
                 auto sp_local = get_time_point();
+                auto msg_cfg = ac.waver_message_refinement_config;
+                if (graphs.size() > 1 && msg_cfg.max_iters > 2) {
+                    msg_cfg.max_iters = 2;
+                }
                 WaverMessageRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                               ac.waver_message_refinement_config,
+                                               msg_cfg,
                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                &m_pool());
                 timings.msg_refine_ms += get_milli_seconds(sp_local, get_time_point());

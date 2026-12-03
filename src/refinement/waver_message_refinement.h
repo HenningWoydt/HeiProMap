@@ -1253,7 +1253,7 @@ namespace HeiProMap {
                 }
             }
             }
-            malloc_trim(0);
+            if (k >= 65536) { malloc_trim(0); }
         }
 
         template<typename DistanceOracleT>
