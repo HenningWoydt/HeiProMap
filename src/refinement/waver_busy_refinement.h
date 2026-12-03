@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iostream>
 #include <vector>
+#include <omp.h>
 
 #include "waver_group_moves.h"
 #include "waver_region_load.h"
@@ -77,6 +78,8 @@ namespace HeiProMap {
                 u64 stale = 0;
                 for (u64 round = 0; round < busy.max_rounds; ++round) {
                     std::vector<f64> loads(k);
+                    quotient.build_all_parallel(omp_get_max_threads());
+                    #pragma omp parallel for schedule(static) if(k >= 4096)
                     for (partition_t x = 0; x < k; ++x) { loads[x] = load(x); }
                     std::vector<partition_t> order(k);
                     for (partition_t x = 0; x < k; ++x) { order[x] = x; }

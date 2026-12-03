@@ -146,6 +146,9 @@ namespace HeiProMap {
 
             // The blocks with the most messages first: they decide the busiest endpoint.
             std::vector<partition_t> blocks_by_degree() {
+                if (!omp_in_parallel()) {
+                    quotient.build_all_parallel(omp_get_max_threads());
+                }
                 std::vector<partition_t> order(k);
                 std::vector<size_t> degree(k);
                 for (partition_t a = 0; a < k; ++a) {

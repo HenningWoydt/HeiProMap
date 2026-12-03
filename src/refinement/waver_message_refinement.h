@@ -141,6 +141,46 @@ namespace HeiProMap {
                 return rows[x];
             }
 
+            void build_all_parallel(const int n_threads) {
+                const partition_t k = rows.size();
+                if (n_threads <= 1 || k < 256) {
+                    for (partition_t x = 0; x < k; ++x) {
+                        if (!valid[x]) { build(x); }
+                    }
+                    return;
+                }
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    std::vector<weight_t> local_acc(k, 0);
+                    std::vector<partition_t> local_dirty;
+                    #pragma omp for schedule(dynamic, 64)
+                    for (partition_t x = 0; x < k; ++x) {
+                        if (valid[x]) { continue; }
+                        const size_t n = bv->size(x);
+                        for (size_t i = 0; i < n; ++i) {
+                            prefetch_ahead(*g, *pm, i, n, [&](const size_t at) { return bv->get(x, at); });
+                            const vertex_t u = bv->get(x, i);
+                            for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
+                                const partition_t d = (*pm)[g->edges_v[j]];
+                                if (d == x) { continue; }
+                                if (local_acc[d] == 0) { local_dirty.push_back(d); }
+                                local_acc[d] += g->edge_w(j);
+                            }
+                        }
+                        std::sort(local_dirty.begin(), local_dirty.end());
+                        std::vector<Entry> &row = rows[x];
+                        row.clear();
+                        row.reserve(local_dirty.size());
+                        for (const partition_t d: local_dirty) {
+                            row.push_back({d, local_acc[d]});
+                            local_acc[d] = 0;
+                        }
+                        local_dirty.clear();
+                        valid[x] = 1;
+                    }
+                }
+            }
+
             // Requests the row of x, if it is built: the vector header, then the entries (a row has a few lines of them).
             void prefetch(const partition_t x) const {
                 if (!valid[x]) { return; }
