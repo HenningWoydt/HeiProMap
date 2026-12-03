@@ -78,10 +78,20 @@ namespace HeiProMap {
         using Candidate = Base::Candidate;
         using Move = Base::Move;
 
+        struct SpecMove {
+            std::vector<vertex_t> group;
+            partition_t from = NO_ID;
+            partition_t to = NO_ID;
+            weight_t weight_to_own = 0;
+            u32 e_off = 0;
+            u32 e_len = 0;
+        };
+
         struct SpecChain {
-            std::vector<Move> moves;
+            std::vector<SpecMove> moves;
             f64 gain = 0.0;
             partition_t a = NO_ID, b = NO_ID;
+            int tid = -1;
         };
 
         struct DeltaMove {
@@ -236,7 +246,13 @@ namespace HeiProMap {
                     resolved = pm.bweights[cur] <= pm.get_lmax(cur);
                 }
                 const bool keep = resolved && total > cfg.min_gain;
-                if (keep) { out.moves = spec_chain; out.gain = total; out.a = a; out.b = b; }
+                if (keep) {
+                    out.moves.clear();
+                    for (const Move &m : spec_chain) {
+                        out.moves.push_back(SpecMove{m.group, m.from, m.to, 0, 0, 0});
+                    }
+                    out.gain = total; out.a = a; out.b = b; out.tid = -1;
+                }
                 finish(spec_chain, false, total, cfg.min_gain); // unlocks and undoes everything
                 return keep;
             }
@@ -249,8 +265,17 @@ namespace HeiProMap {
             std::vector<Move> replay_chain;
             void reset_touched() { touched_blocks.assign(k, 0); }
 
+            // Thread-safe fast commit for a conflict-free SpecMove (caller guarantees disjoint {from, to} U ext)
+            void apply_committed_move(const SpecMove &m, const std::pair<partition_t, weight_t> *e_ptr) {
+                for (const vertex_t u : m.group) {
+                    this->bv.move(g, pm, u, m.from, m.to);
+                    pm.move_serial(u, g.v_weight(u), m.from, m.to);
+                }
+                quotient.apply_group_move(m.from, m.to, e_ptr, m.e_len, m.weight_to_own);
+            }
+
             bool is_touched(const SpecChain &sc) const {
-                for (const Move &m: sc.moves) {
+                for (const SpecMove &m: sc.moves) {
                     if (touched_blocks[m.from] || touched_blocks[m.to]) { return true; }
                 }
                 return false;
@@ -266,7 +291,7 @@ namespace HeiProMap {
                 bool ok = true;
                 int reason = 0;
                 int tb = 0;
-                for (const Move &m: sc.moves) {
+                for (const SpecMove &m: sc.moves) {
                     for (const vertex_t u: m.group) { if (pm.partition[u] != m.from) { ok = false; reason = 1; break; } }
                     if (!ok) { break; }
                     replay_cand.group = m.group;
@@ -355,7 +380,10 @@ namespace HeiProMap {
             Candidate spec_first;
             std::vector<partition_t> spec_targets;
             std::vector<f64> target_deltas;
-            std::vector<Move> spec_chain;
+            std::vector<SpecMove> spec_chain;
+            std::vector<std::pair<partition_t, weight_t> > tmp_chain_exts;
+            std::vector<std::pair<partition_t, weight_t> > *ext_arena = nullptr;
+            int worker_tid = -1;
             std::vector<char> vanishes;
             std::vector<partition_t> ext_x, ext_y;
 
@@ -574,27 +602,45 @@ namespace HeiProMap {
                 } else {
                     for (const vertex_t u : c.group) { c.weight += g.v_weight(u); }
                 }
-                const bool use_bsearch = c.group.size() > 16;
-                if (use_bsearch) { std::sort(c.group.begin(), c.group.end()); }
-                auto in_grp = [&](const vertex_t v) {
-                    if (use_bsearch) { return std::binary_search(c.group.begin(), c.group.end(), v); }
-                    for (const vertex_t gv : c.group) { if (gv == v) { return true; } }
-                    return false;
-                };
+                const size_t gsz = c.group.size();
                 c.ext.clear();
-                for (const vertex_t u : c.group) {
+                if (gsz == 1) {
+                    const vertex_t u = c.group[0];
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const vertex_t v = g.edges_v[j];
-                        const partition_t d = part_of(v);
+                        const partition_t d = part_of(g.edges_v[j]);
                         const weight_t w = g.edge_w(j);
                         if (d == x) {
-                            if (!in_grp(v)) { c.weight_to_own += w; }
+                            c.weight_to_own += w;
                             continue;
                         }
                         if (!c.ext.empty() && c.ext.back().first == d) {
                             c.ext.back().second += w;
                         } else {
                             c.ext.emplace_back(d, w);
+                        }
+                    }
+                } else {
+                    const bool use_bsearch = gsz > 16;
+                    if (use_bsearch) { std::sort(c.group.begin(), c.group.end()); }
+                    auto in_grp = [&](const vertex_t v) {
+                        if (use_bsearch) { return std::binary_search(c.group.begin(), c.group.end(), v); }
+                        for (const vertex_t gv : c.group) { if (gv == v) { return true; } }
+                        return false;
+                    };
+                    for (const vertex_t u : c.group) {
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const vertex_t v = g.edges_v[j];
+                            const partition_t d = part_of(v);
+                            const weight_t w = g.edge_w(j);
+                            if (d == x) {
+                                if (!in_grp(v)) { c.weight_to_own += w; }
+                                continue;
+                            }
+                            if (!c.ext.empty() && c.ext.back().first == d) {
+                                c.ext.back().second += w;
+                            } else {
+                                c.ext.emplace_back(d, w);
+                            }
                         }
                     }
                 }
@@ -733,7 +779,7 @@ namespace HeiProMap {
                 return false;
             }
 
-            bool eject(const partition_t from, const bool last, std::vector<Move> &chain,
+            bool eject(const partition_t from, const bool last, std::vector<SpecMove> &chain,
                        f64 &total, partition_t &cur, const bool partial, const f64 min_chain_gain) {
                 const weight_t bw_from = bweight(from);
                 const weight_t over = bw_from - base_pm.get_lmax(from);
@@ -820,7 +866,10 @@ namespace HeiProMap {
                     add_bweight(best_to, +ej_best.weight);
                 }
                 total += best_delta;
-                chain.push_back(Move{ej_best.group, from, best_to});
+                const u32 e_off = static_cast<u32>(tmp_chain_exts.size());
+                const u32 e_len = static_cast<u32>(ej_best.ext.size());
+                tmp_chain_exts.insert(tmp_chain_exts.end(), ej_best.ext.begin(), ej_best.ext.end());
+                chain.push_back(SpecMove{ej_best.group, from, best_to, ej_best.weight_to_own, e_off, e_len});
                 cur = best_to;
                 return true;
             }
@@ -830,9 +879,13 @@ namespace HeiProMap {
                                          const f64 best_delta, const f64 min_chain_gain, SpecChain &out) {
                 if (best_c == NO_ID || !can_resolve(a, best_c, first_cand.weight)) { return false; }
                 spec_chain.clear();
+                tmp_chain_exts.clear();
                 f64 total = best_delta;
                 spec_apply(first_cand, a, best_c);
-                spec_chain.push_back(Move{first_cand.group, a, best_c});
+                const u32 e_off0 = 0;
+                const u32 e_len0 = static_cast<u32>(first_cand.ext.size());
+                tmp_chain_exts.insert(tmp_chain_exts.end(), first_cand.ext.begin(), first_cand.ext.end());
+                spec_chain.push_back(SpecMove{first_cand.group, a, best_c, first_cand.weight_to_own, e_off0, e_len0});
                 partition_t cur = best_c;
                 bool resolved = bweight(cur) <= base_pm.get_lmax(cur);
                 for (u64 depth = 1; !resolved && depth < cfg.max_depth; ++depth) {
@@ -841,7 +894,18 @@ namespace HeiProMap {
                     resolved = bweight(cur) <= base_pm.get_lmax(cur);
                 }
                 const bool keep = resolved && total > min_chain_gain;
-                if (keep) { out.moves = spec_chain; out.gain = total; out.a = a; out.b = b; }
+                if (keep) {
+                    const u32 arena_base = ext_arena ? static_cast<u32>(ext_arena->size()) : 0;
+                    if (ext_arena) {
+                        ext_arena->insert(ext_arena->end(), tmp_chain_exts.begin(), tmp_chain_exts.end());
+                        for (SpecMove &m : spec_chain) { m.e_off += arena_base; }
+                    }
+                    out.moves = spec_chain;
+                    out.gain = total;
+                    out.a = a;
+                    out.b = b;
+                    out.tid = worker_tid;
+                }
                 spec_reset();
                 return keep;
             }
@@ -865,10 +929,13 @@ namespace HeiProMap {
             SpecWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
                        const FlatView &t_q, const DistanceOracleT &t_oracle,
                        const WaverChainRefinementConfiguration &t_cfg,
-                       const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl)
+                       const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl,
+                       std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
+                       const int t_tid = -1)
                 : g(t_g), base_pm(t_pm), bv(t_bv), base_q(t_q), oracle(t_oracle), cfg(t_cfg),
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl),
-                  can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0) {
+                  can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0),
+                  ext_arena(t_ext_arena), worker_tid(t_tid) {
                 grid_W = oracle.current_W();
                 if (grid_W >= 2) {
                     grid_inv_W = static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(grid_W) - 1) /
@@ -892,18 +959,9 @@ namespace HeiProMap {
                 for (const vertex_t u : bv.boundary(a)) { bnd_verts.push_back(u); }
                 const size_t nb = bnd_verts.size();
                 if (nb == 0) { return; }
-                const bool use_bnd_bsearch = (nb > 16);
-                if (use_bnd_bsearch) {
-                    bnd_sorted.resize(nb);
-                    for (size_t vi = 0; vi < nb; ++vi) { bnd_sorted[vi] = {bnd_verts[vi], static_cast<u32>(vi)}; }
-                    std::sort(bnd_sorted.begin(), bnd_sorted.end(),
-                              [](const auto &x, const auto &y) { return x.first < y.first; });
-                }
-                bnd_own_total.assign(nb, 0);
+                bnd_own_total.resize(nb);
                 bnd_ext_off.resize(nb + 1);
-                bnd_own_off.resize(nb + 1);
                 bnd_ext_data.clear();
-                bnd_own_data.clear();
 
                 for (size_t vi = 0; vi < nb; ++vi) {
                     const vertex_t u = bnd_verts[vi];
@@ -911,7 +969,6 @@ namespace HeiProMap {
                     const weight_t uw = g.v_weight(u);
                     const u32 ext_beg = static_cast<u32>(bnd_ext_data.size());
                     bnd_ext_off[vi] = ext_beg;
-                    bnd_own_off[vi] = static_cast<u32>(bnd_own_data.size());
                     weight_t own_tot = 0;
 
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -920,20 +977,6 @@ namespace HeiProMap {
                         const weight_t w = g.edge_w(j);
                         if (d == a) {
                             own_tot += w;
-                            if (bv.is_boundary(v)) {
-                                u32 vj = UINT32_MAX;
-                                if (!use_bnd_bsearch) {
-                                    for (size_t k_i = 0; k_i < nb; ++k_i) {
-                                        if (bnd_verts[k_i] == v) { vj = static_cast<u32>(k_i); break; }
-                                    }
-                                } else {
-                                    const auto it = std::lower_bound(
-                                        bnd_sorted.begin(), bnd_sorted.end(), v,
-                                        [](const auto &p, const vertex_t t) { return p.first < t; });
-                                    if (it != bnd_sorted.end() && it->first == v) { vj = it->second; }
-                                }
-                                if (vj != UINT32_MAX) { bnd_own_data.emplace_back(vj, w); }
-                            }
                             continue;
                         }
                         bool merged = false;
@@ -966,8 +1009,6 @@ namespace HeiProMap {
                     bnd_own_total[vi] = own_tot;
                 }
                 bnd_ext_off[nb] = static_cast<u32>(bnd_ext_data.size());
-                bnd_own_off[nb] = static_cast<u32>(bnd_own_data.size());
-                if (local_in_grp.size() < nb) { local_in_grp.assign(nb, 0); }
 
                 const weight_t a_avail = base_pm.bweights[a] - base_pm.get_lmin(a);
                 // Keep top-2 depth-0 moves by best_delta descending
@@ -980,20 +1021,15 @@ namespace HeiProMap {
                     const weight_t gw = outer_weights[idx];
                     if (gw == 0 || gw > a_avail) { continue; }
                     const auto &idx_grp = outer_idx_groups[idx];
-                    if (idx_grp.empty()) { continue; }
+                    const size_t gsz = idx_grp.size();
+                    if (gsz == 0) { continue; }
 
-                    // Measure group purely in L1 cache
-                    for (const u32 vi : idx_grp) { local_in_grp[vi] = 1; }
+                    // Measure group: external edges from L1 summary, intra-group edges via gsz==1/2/>=3 fast-path
                     spec_first.weight = gw;
                     spec_first.weight_to_own = 0;
                     spec_first.ext.clear();
                     for (const u32 vi : idx_grp) {
                         spec_first.weight_to_own += bnd_own_total[vi];
-                        for (u32 oi = bnd_own_off[vi], oe = bnd_own_off[vi + 1]; oi < oe; ++oi) {
-                            if (local_in_grp[bnd_own_data[oi].first]) {
-                                spec_first.weight_to_own -= bnd_own_data[oi].second;
-                            }
-                        }
                         for (u32 ei = bnd_ext_off[vi], ee = bnd_ext_off[vi + 1]; ei < ee; ++ei) {
                             const auto &[d, w] = bnd_ext_data[ei];
                             if (!spec_first.ext.empty() && spec_first.ext.back().first == d) {
@@ -1003,7 +1039,42 @@ namespace HeiProMap {
                             }
                         }
                     }
-                    for (const u32 vi : idx_grp) { local_in_grp[vi] = 0; }
+                    if (gsz == 2) {
+                        const vertex_t u0 = bnd_verts[idx_grp[0]];
+                        const vertex_t u1 = bnd_verts[idx_grp[1]];
+                        for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
+                            if (g.edges_v[j] == u1) {
+                                spec_first.weight_to_own -= 2 * g.edge_w(j);
+                                break;
+                            }
+                        }
+                    } else if (gsz >= 3) {
+                        bnd_sorted.resize(gsz);
+                        for (size_t gi = 0; gi < gsz; ++gi) { bnd_sorted[gi] = {bnd_verts[idx_grp[gi]], 0}; }
+                        const bool use_bs = (gsz > 16);
+                        if (use_bs) {
+                            std::sort(bnd_sorted.begin(), bnd_sorted.end(),
+                                      [](const auto &x, const auto &y) { return x.first < y.first; });
+                        }
+                        for (size_t gi = 0; gi < gsz; ++gi) {
+                            const vertex_t u = bnd_sorted[gi].first;
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = g.edges_v[j];
+                                bool in_g = false;
+                                if (!use_bs) {
+                                    for (size_t k_i = 0; k_i < gsz; ++k_i) {
+                                        if (bnd_sorted[k_i].first == v) { in_g = true; break; }
+                                    }
+                                } else {
+                                    const auto it = std::lower_bound(
+                                        bnd_sorted.begin(), bnd_sorted.end(), v,
+                                        [](const auto &p, const vertex_t t) { return p.first < t; });
+                                    in_g = (it != bnd_sorted.end() && it->first == v);
+                                }
+                                if (in_g) { spec_first.weight_to_own -= g.edge_w(j); }
+                            }
+                        }
+                    }
 
                     if (spec_first.ext.size() > 1) {
                         std::sort(spec_first.ext.begin(), spec_first.ext.end(),
@@ -1061,11 +1132,12 @@ namespace HeiProMap {
                     }
                 }
 
-                // Run eject() only on top-2 starting moves and keep the single best chain for block a
+                // Run eject() on top-2 starting moves; skip #2 only if #1's resolved gain already >= #2's depth-0 gain.
                 SpecChain best_sc;
                 bool has_best = false;
                 f64 best_gain = cfg.min_gain;
                 for (int ti = 0; ti < n_top; ++ti) {
+                    if (ti > 0 && has_best && best_gain >= top_d[ti]) { break; }
                     SpecChain sc;
                     if (run_chain_from_measured(a, top_b[ti], top_cand[ti], top_c[ti], top_d[ti], best_gain, sc)) {
                         best_gain = sc.gain;
@@ -1124,6 +1196,9 @@ namespace HeiProMap {
 
             f64 first_gain = 0.0;
             std::vector<std::vector<SpecChain> > found(n_threads);
+            std::vector<std::vector<std::pair<partition_t, weight_t> > > t_exts(n_threads);
+            std::vector<u32> wave_stamp(K, 0);
+            u32 wave_epoch = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
                 typename Base::Quotient::FlatView flat_q;
@@ -1133,7 +1208,10 @@ namespace HeiProMap {
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
                 }
                 primary.reset_touched();
-                for (int t = 0; t < n_threads; ++t) { found[t].clear(); }
+                for (int t = 0; t < n_threads; ++t) {
+                    found[t].clear();
+                    t_exts[t].clear();
+                }
                 const f64 t1 = omp_get_wtime();
 
                 {
@@ -1142,7 +1220,8 @@ namespace HeiProMap {
                 {
                     const int tid = omp_get_thread_num();
                     SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
-                                                       d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
+                                                       d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
+                                                       &t_exts[tid], tid);
                     auto &local_found = found[tid];
                     #pragma omp for schedule(dynamic, 128)
                     for (u32 a = 0; a < K; ++a) {
@@ -1209,9 +1288,71 @@ namespace HeiProMap {
                 }
                 const f64 cutoff = config.gain_cutoff_fraction * remaining;
 
+                // Conflict-free parallel wave (disjoint {from, to} U ext across all moves) + serial replay tail
+                ++wave_epoch;
+                std::vector<u32> wave_batch;
+                std::vector<u32> serial_queue;
+                wave_batch.reserve(std::min<size_t>(total_found, K / 4 + 64));
+
                 for (const auto &[g_val, idx] : order) {
                     if (remaining < cutoff) { break; }
                     remaining -= g_val;
+                    const auto &c = all[idx];
+                    if (primary.is_touched(c)) {
+                        retry.push_back(&c);
+                        continue;
+                    }
+                    const auto *base_ext = t_exts[c.tid].data();
+                    bool conflict = false;
+                    for (const SpecMove &m : c.moves) {
+                        if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
+                            conflict = true;
+                            break;
+                        }
+                        const auto *ep = base_ext + m.e_off;
+                        for (u32 ei = 0; ei < m.e_len; ++ei) {
+                            if (wave_stamp[ep[ei].first] == wave_epoch) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (conflict) { break; }
+                    }
+                    if (!conflict) {
+                        for (const SpecMove &m : c.moves) {
+                            wave_stamp[m.from] = wave_epoch;
+                            wave_stamp[m.to] = wave_epoch;
+                            primary.touched_blocks[m.from] = 1;
+                            primary.touched_blocks[m.to] = 1;
+                            const auto *ep = base_ext + m.e_off;
+                            for (u32 ei = 0; ei < m.e_len; ++ei) {
+                                wave_stamp[ep[ei].first] = wave_epoch;
+                            }
+                        }
+                        wave_batch.push_back(idx);
+                        ++committed;
+                        gain += c.gain;
+                        ++primary.diag[0][0];
+                    } else {
+                        for (const SpecMove &m : c.moves) {
+                            wave_stamp[m.from] = wave_epoch;
+                            wave_stamp[m.to] = wave_epoch;
+                        }
+                        serial_queue.push_back(idx);
+                    }
+                }
+
+                const size_t wb_sz = wave_batch.size();
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(wb_sz >= 256 && n_threads > 1)
+                for (size_t wi = 0; wi < wb_sz; ++wi) {
+                    const auto &c = all[wave_batch[wi]];
+                    const auto *base_ext = t_exts[c.tid].data();
+                    for (const SpecMove &m : c.moves) {
+                        primary.apply_committed_move(m, base_ext + m.e_off);
+                    }
+                }
+
+                for (const u32 idx : serial_queue) {
                     const auto &c = all[idx];
                     if (primary.is_touched(c)) {
                         retry.push_back(&c);
@@ -1225,6 +1366,7 @@ namespace HeiProMap {
                         retry.push_back(&c);
                     }
                 }
+                for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
                 }
 
                 // Step 2: Retry conflicting chains on the already-updated shared p_manager & primary.quotient
@@ -1256,7 +1398,8 @@ namespace HeiProMap {
                     {
                         const int tid = omp_get_thread_num();
                         SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
-                                                           d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
+                                                           d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
+                                                           &t_exts[tid], tid);
                         #pragma omp for schedule(dynamic, 128)
                         for (size_t i = 0; i < n_cands; ++i) {
                             const auto &[a, b] = cand_edges[i];
@@ -1278,9 +1421,67 @@ namespace HeiProMap {
                                          std::make_move_iterator(retry_found[t].end()));
                         retry_found[t].clear();
                     }
-                    std::sort(retry_all.begin(), retry_all.end(), [](const SpecChain &x, const SpecChain &y) { return x.gain > y.gain; });
+                    std::vector<std::pair<f64, u32>> r_order(total_rf);
+                    for (size_t i = 0; i < total_rf; ++i) { r_order[i] = {retry_all[i].gain, static_cast<u32>(i)}; }
+                    std::sort(r_order.begin(), r_order.end(),
+                              [](const auto &x, const auto &y) { return x.first > y.first; });
 
-                    for (const auto &rc : retry_all) {
+                    ++wave_epoch;
+                    std::vector<u32> r_wave;
+                    std::vector<u32> r_serial;
+                    for (const auto &[g_val, idx] : r_order) {
+                        const auto &rc = retry_all[idx];
+                        if (primary.is_touched(rc)) continue;
+                        const auto *base_ext = t_exts[rc.tid].data();
+                        bool conflict = false;
+                        for (const SpecMove &m : rc.moves) {
+                            if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
+                                conflict = true;
+                                break;
+                            }
+                            const auto *ep = base_ext + m.e_off;
+                            for (u32 ei = 0; ei < m.e_len; ++ei) {
+                                if (wave_stamp[ep[ei].first] == wave_epoch) {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                            if (conflict) { break; }
+                        }
+                        if (!conflict) {
+                            for (const SpecMove &m : rc.moves) {
+                                wave_stamp[m.from] = wave_epoch;
+                                wave_stamp[m.to] = wave_epoch;
+                                primary.touched_blocks[m.from] = 1;
+                                primary.touched_blocks[m.to] = 1;
+                                const auto *ep = base_ext + m.e_off;
+                                for (u32 ei = 0; ei < m.e_len; ++ei) {
+                                    wave_stamp[ep[ei].first] = wave_epoch;
+                                }
+                            }
+                            r_wave.push_back(idx);
+                            ++committed;
+                            ++retried_ok;
+                            gain += rc.gain;
+                        } else {
+                            for (const SpecMove &m : rc.moves) {
+                                wave_stamp[m.from] = wave_epoch;
+                                wave_stamp[m.to] = wave_epoch;
+                            }
+                            r_serial.push_back(idx);
+                        }
+                    }
+                    const size_t rw_sz = r_wave.size();
+                    #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(rw_sz >= 256 && n_threads > 1)
+                    for (size_t wi = 0; wi < rw_sz; ++wi) {
+                        const auto &rc = retry_all[r_wave[wi]];
+                        const auto *base_ext = t_exts[rc.tid].data();
+                        for (const SpecMove &m : rc.moves) {
+                            primary.apply_committed_move(m, base_ext + m.e_off);
+                        }
+                    }
+                    for (const u32 idx : r_serial) {
+                        const auto &rc = retry_all[idx];
                         if (primary.is_touched(rc)) continue;
                         f64 g_real = 0.0;
                         if (primary.replay(rc, g_real)) {
@@ -1289,6 +1490,7 @@ namespace HeiProMap {
                             gain += g_real;
                         }
                     }
+                    for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
                 }
                 rolled_back = retry.size() - retried_ok;
                 const f64 t3 = omp_get_wtime();
