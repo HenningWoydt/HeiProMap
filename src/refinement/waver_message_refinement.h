@@ -499,15 +499,26 @@ namespace HeiProMap {
             quotient.build_all_parallel(n_threads);
 
             struct ThreadScratch {
-                std::vector<std::vector<vertex_t>> groups;
+                std::vector<std::vector<u32>> groups;
                 std::vector<partition_t> targets;
                 std::vector<std::pair<partition_t, int32_t>> active_targets;
                 std::vector<char> group_valid;
                 std::vector<std::pair<partition_t, weight_t>> ext_neighbors;
-                std::vector<f64> ext_h;
                 std::vector<partition_t> ext_x;
                 std::vector<partition_t> ext_y;
                 std::vector<char> ext_removed;
+                // Single-pass L1-cached block boundary summary (eliminates 3-4x redundant DRAM graph scans per block)
+                std::vector<vertex_t> bnd_verts;
+                std::vector<std::pair<vertex_t, u32>> bnd_sorted;
+                std::vector<weight_t> bnd_vweight;
+                std::vector<weight_t> bnd_own_total;
+                std::vector<u32> bnd_ext_off;
+                std::vector<std::pair<partition_t, weight_t>> bnd_ext_data;
+                std::vector<u32> bnd_own_off;
+                std::vector<std::pair<u32, weight_t>> bnd_own_data;
+                std::vector<u8> local_in_grp;
+                // Best candidate per block A
+                std::vector<std::pair<partition_t, weight_t>> best_A_exts;
                 std::vector<CandidateGroupMove> local_moves;
                 std::vector<vertex_t> cand_verts;
                 std::vector<std::pair<partition_t, weight_t>> cand_exts;
@@ -633,59 +644,132 @@ namespace HeiProMap {
                         return max_room_for(B) >= min_vw;
                     };
 
-                    for (size_t idx = 0; idx < sc.targets.size(); ++idx) {
-                        const partition_t B = sc.targets[idx];
+                    // Collect active targets that may move
+                    sc.active_targets.clear();
+                    for (size_t i = 0; i < sc.targets.size(); ++i) {
                         ++n_pairs;
-                        if (!may_move(B)) { ++n_no_move; continue; }
+                        if (may_move(sc.targets[i])) {
+                            sc.groups[i].clear();
+                            sc.active_targets.emplace_back(sc.targets[i], static_cast<int32_t>(i));
+                        } else {
+                            ++n_no_move;
+                        }
+                    }
+                    const size_t n_act = sc.active_targets.size();
+                    if (n_act == 0) { continue; }
 
-                        if (!sc.group_valid[idx]) {
-                            ++n_scans;
-                            sc.active_targets.clear();
-                            for (size_t i = idx; i < sc.targets.size(); ++i) {
-                                sc.group_valid[i] = (i == idx || may_move(sc.targets[i]));
-                                if (sc.group_valid[i]) {
-                                    sc.groups[i].clear();
-                                    sc.active_targets.emplace_back(sc.targets[i], static_cast<int32_t>(i));
-                                }
-                            }
-                            const size_t n_act = sc.active_targets.size();
-                            for (const vertex_t u : bv_manager.boundary(A)) {
-                                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                    const partition_t D = p_manager[g.edges_v[j]];
-                                    if (D == A) { continue; }
-                                    int32_t slot = -1;
-                                    if (n_act <= 16) {
-                                        for (size_t a_i = 0; a_i < n_act; ++a_i) {
-                                            if (sc.active_targets[a_i].first == D) {
-                                                slot = sc.active_targets[a_i].second;
-                                                break;
-                                            }
+                    // Single DRAM pass over bv_manager.boundary(A): build all active groups AND L1-cached
+                    // per-vertex external/internal adjacency summaries so we NEVER rescan g.edges_v for A.
+                    ++n_scans;
+                    sc.bnd_verts.clear();
+                    for (const vertex_t u : bv_manager.boundary(A)) { sc.bnd_verts.push_back(u); }
+                    const size_t nb = sc.bnd_verts.size();
+                    if (nb == 0) { continue; }
+                    const bool use_bnd_bsearch = (nb > 16);
+                    if (use_bnd_bsearch) {
+                        sc.bnd_sorted.resize(nb);
+                        for (size_t vi = 0; vi < nb; ++vi) {
+                            sc.bnd_sorted[vi] = {sc.bnd_verts[vi], static_cast<u32>(vi)};
+                        }
+                        std::sort(sc.bnd_sorted.begin(), sc.bnd_sorted.end(),
+                                  [](const auto &x, const auto &y) { return x.first < y.first; });
+                    }
+                    if (!g.uniform_v_weights) {
+                        sc.bnd_vweight.resize(nb);
+                        for (size_t vi = 0; vi < nb; ++vi) { sc.bnd_vweight[vi] = g.v_weight(sc.bnd_verts[vi]); }
+                    }
+                    sc.bnd_own_total.assign(nb, 0);
+                    sc.bnd_ext_off.resize(nb + 1);
+                    sc.bnd_own_off.resize(nb + 1);
+                    sc.bnd_ext_data.clear();
+                    sc.bnd_own_data.clear();
+
+                    for (size_t vi = 0; vi < nb; ++vi) {
+                        const vertex_t u = sc.bnd_verts[vi];
+                        const u32 vi32 = static_cast<u32>(vi);
+                        const u32 ext_beg = static_cast<u32>(sc.bnd_ext_data.size());
+                        sc.bnd_ext_off[vi] = ext_beg;
+                        sc.bnd_own_off[vi] = static_cast<u32>(sc.bnd_own_data.size());
+                        weight_t own_tot = 0;
+
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const vertex_t v = g.edges_v[j];
+                            const partition_t D = p_manager[v];
+                            const weight_t w = g.edge_w(j);
+                            if (D == A) {
+                                own_tot += w;
+                                if (bv_manager.is_boundary(v)) {
+                                    u32 vj = UINT32_MAX;
+                                    if (!use_bnd_bsearch) {
+                                        for (size_t k_i = 0; k_i < nb; ++k_i) {
+                                            if (sc.bnd_verts[k_i] == v) { vj = static_cast<u32>(k_i); break; }
                                         }
                                     } else {
                                         const auto it = std::lower_bound(
-                                            sc.active_targets.begin(), sc.active_targets.end(), D,
-                                            [](const auto &p, const partition_t t) { return p.first < t; });
-                                        if (it != sc.active_targets.end() && it->first == D) {
-                                            slot = it->second;
-                                        }
+                                            sc.bnd_sorted.begin(), sc.bnd_sorted.end(), v,
+                                            [](const auto &p, const vertex_t t) { return p.first < t; });
+                                        if (it != sc.bnd_sorted.end() && it->first == v) { vj = it->second; }
                                     }
-                                    if (slot >= 0) {
-                                        auto &grp = sc.groups[slot];
-                                        if (grp.empty() || grp.back() != u) { grp.push_back(u); }
-                                    }
+                                    if (vj != UINT32_MAX) { sc.bnd_own_data.emplace_back(vj, w); }
+                                }
+                                continue;
+                            }
+                            // Accumulate (D, w) into per-vertex external slice
+                            bool merged = false;
+                            for (size_t ei = ext_beg; ei < sc.bnd_ext_data.size(); ++ei) {
+                                if (sc.bnd_ext_data[ei].first == D) {
+                                    sc.bnd_ext_data[ei].second += w;
+                                    merged = true;
+                                    break;
                                 }
                             }
+                            if (!merged) {
+                                sc.bnd_ext_data.emplace_back(D, w);
+                                // First time this vertex u sees external block D -> add vi32 to group(D) if active
+                                int32_t slot = -1;
+                                if (n_act <= 16) {
+                                    for (size_t a_i = 0; a_i < n_act; ++a_i) {
+                                        if (sc.active_targets[a_i].first == D) {
+                                            slot = sc.active_targets[a_i].second;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    const auto it = std::lower_bound(
+                                        sc.active_targets.begin(), sc.active_targets.end(), D,
+                                        [](const auto &p, const partition_t t) { return p.first < t; });
+                                    if (it != sc.active_targets.end() && it->first == D) { slot = it->second; }
+                                }
+                                if (slot >= 0) { sc.groups[slot].push_back(vi32); }
+                            }
                         }
+                        sc.bnd_own_total[vi] = own_tot;
+                    }
+                    sc.bnd_ext_off[nb] = static_cast<u32>(sc.bnd_ext_data.size());
+                    sc.bnd_own_off[nb] = static_cast<u32>(sc.bnd_own_data.size());
+                    if (sc.local_in_grp.size() < nb) { sc.local_in_grp.assign(nb, 0); }
 
-                        std::vector<vertex_t> &group = sc.groups[idx];
+                    partition_t ax, ay;
+                    grid_xy(A, ax, ay);
+
+                    // Track only the single best move out of block A across all active targets B
+                    partition_t best_A_C = NO_ID;
+                    f64 best_A_delta = 0.0;
+                    size_t best_A_idx = 0;
+                    weight_t best_A_gw = 0;
+                    weight_t best_A_w_to_A = 0;
+
+                    for (size_t a_i = 0; a_i < n_act; ++a_i) {
+                        const partition_t B = sc.active_targets[a_i].first;
+                        const size_t idx = static_cast<size_t>(sc.active_targets[a_i].second);
+                        const std::vector<u32> &group = sc.groups[idx];
                         if (group.empty()) { continue; }
 
                         weight_t group_weight = 0;
-                        weight_t weight_to_A = 0;
                         if (g.uniform_v_weights) {
                             group_weight = static_cast<weight_t>(group.size());
                         } else {
-                            for (const vertex_t u: group) { group_weight += g.v_weight(u); }
+                            for (const u32 vi : group) { group_weight += sc.bnd_vweight[vi]; }
                         }
 
                         if (bw_A - group_weight < lmin_A || max_room_for(B) < group_weight) {
@@ -694,30 +778,21 @@ namespace HeiProMap {
                         }
                         ++n_evaluated;
 
-                        const bool use_bsearch_grp = group.size() > 16;
-                        if (use_bsearch_grp) { std::sort(group.begin(), group.end()); }
-                        auto is_in_group = [&](const vertex_t v) {
-                            if (use_bsearch_grp) {
-                                return std::binary_search(group.begin(), group.end(), v);
-                            }
-                            for (const vertex_t gv : group) {
-                                if (gv == v) { return true; }
-                            }
-                            return false;
-                        };
-
+                        // Compute weight_to_A and ext_neighbors purely from L1-cached block summary (zero DRAM reads!)
+                        for (const u32 vi : group) { sc.local_in_grp[vi] = 1; }
+                        weight_t weight_to_A = 0;
                         sc.ext_neighbors.clear();
-                        for (size_t i = 0; i < group.size(); ++i) {
-                            prefetch_ahead(g, p_manager, i, group.size(), [&](const size_t at) { return group[at]; });
-                            const vertex_t u = group[i];
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const vertex_t v = g.edges_v[j];
-                                const partition_t D = p_manager[v];
-                                const weight_t w = g.edge_w(j);
-                                if (D == A) {
-                                    if (!is_in_group(v)) { weight_to_A += w; }
-                                    continue;
+                        for (const u32 vi : group) {
+                            weight_to_A += sc.bnd_own_total[vi];
+                            const u32 ob = sc.bnd_own_off[vi], oe = sc.bnd_own_off[vi + 1];
+                            for (u32 oi = ob; oi < oe; ++oi) {
+                                if (sc.local_in_grp[sc.bnd_own_data[oi].first]) {
+                                    weight_to_A -= sc.bnd_own_data[oi].second;
                                 }
+                            }
+                            const u32 eb = sc.bnd_ext_off[vi], ee = sc.bnd_ext_off[vi + 1];
+                            for (u32 ei = eb; ei < ee; ++ei) {
+                                const auto &[D, w] = sc.bnd_ext_data[ei];
                                 if (!sc.ext_neighbors.empty() && sc.ext_neighbors.back().first == D) {
                                     sc.ext_neighbors.back().second += w;
                                 } else {
@@ -725,6 +800,8 @@ namespace HeiProMap {
                                 }
                             }
                         }
+                        for (const u32 vi : group) { sc.local_in_grp[vi] = 0; }
+
                         if (sc.ext_neighbors.size() > 1) {
                             std::sort(sc.ext_neighbors.begin(), sc.ext_neighbors.end(),
                                       [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -746,8 +823,6 @@ namespace HeiProMap {
                         sc.ext_x.resize(n_ext);
                         sc.ext_y.resize(n_ext);
                         sc.ext_removed.resize(n_ext);
-                        partition_t ax, ay;
-                        grid_xy(A, ax, ay);
                         {
                             const auto *row_A = flat_q.row_begin(A);
                             const size_t r_sz = flat_q.row_size(A);
@@ -765,15 +840,15 @@ namespace HeiProMap {
                             }
                         }
 
-                        // Exact mathematical upper bound across all candidates C != A (h(C, A) >= 1)
+                        // Exact mathematical upper bound against current best_A_delta (prunes worse groups of A!)
                         if (can_prune_ub) {
                             const f64 ub = removal_gain + hop_base + beta_end * static_cast<f64>(max_ext_w)
                                            - (weight_to_A > 0 ? (beta_end + beta_link) * static_cast<f64>(weight_to_A) : 0.0);
-                            if (ub <= kMinGain) { continue; }
+                            if (ub <= best_A_delta + kMinGain) { continue; }
                         }
 
                         partition_t best_C = NO_ID;
-                        f64 best_delta = 0.0;
+                        f64 best_delta = best_A_delta;
 
                         auto try_candidate = [&](const partition_t C) {
                             if (C == A || block_slack[C] < group_weight) { return; }
@@ -834,21 +909,31 @@ namespace HeiProMap {
                         }
 
                         if (best_C != NO_ID) {
-                            CandidateGroupMove cand;
-                            cand.from = A;
-                            cand.to = best_C;
-                            cand.group_weight = group_weight;
-                            cand.weight_to_from = weight_to_A;
-                            cand.gain = best_delta;
-                            cand.v_off = static_cast<u32>(sc.cand_verts.size());
-                            cand.v_len = static_cast<u32>(group.size());
-                            cand.e_off = static_cast<u32>(sc.cand_exts.size());
-                            cand.e_len = static_cast<u32>(sc.ext_neighbors.size());
-                            cand.tid = tid;
-                            sc.cand_verts.insert(sc.cand_verts.end(), group.begin(), group.end());
-                            sc.cand_exts.insert(sc.cand_exts.end(), sc.ext_neighbors.begin(), sc.ext_neighbors.end());
-                            sc.local_moves.push_back(cand);
+                            best_A_C = best_C;
+                            best_A_delta = best_delta;
+                            best_A_idx = idx;
+                            best_A_gw = group_weight;
+                            best_A_w_to_A = weight_to_A;
+                            sc.best_A_exts.swap(sc.ext_neighbors);
                         }
+                    }
+
+                    if (best_A_C != NO_ID) {
+                        const std::vector<u32> &win_grp = sc.groups[best_A_idx];
+                        CandidateGroupMove cand;
+                        cand.from = A;
+                        cand.to = best_A_C;
+                        cand.group_weight = best_A_gw;
+                        cand.weight_to_from = best_A_w_to_A;
+                        cand.gain = best_A_delta;
+                        cand.v_off = static_cast<u32>(sc.cand_verts.size());
+                        cand.v_len = static_cast<u32>(win_grp.size());
+                        cand.e_off = static_cast<u32>(sc.cand_exts.size());
+                        cand.e_len = static_cast<u32>(sc.best_A_exts.size());
+                        cand.tid = tid;
+                        for (const u32 vi : win_grp) { sc.cand_verts.push_back(sc.bnd_verts[vi]); }
+                        sc.cand_exts.insert(sc.cand_exts.end(), sc.best_A_exts.begin(), sc.best_A_exts.end());
+                        sc.local_moves.push_back(cand);
                     }
                 }
                 }
