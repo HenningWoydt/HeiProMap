@@ -269,8 +269,23 @@ namespace HeiProMap {
             u64 diag[5][2] = {{0,0},{0,0},{0,0},{0,0},{0,0}};
             std::vector<char> touched_blocks;
             Candidate replay_cand;
+            Candidate replay_m0_cand;
             std::vector<Move> replay_chain;
             void reset_touched() { touched_blocks.assign(k, 0); }
+
+            struct VerifiedMove {
+                weight_t weight = 0;
+                weight_t weight_to_own = 0;
+                std::vector<std::pair<partition_t, weight_t>> ext;
+            };
+
+            struct VerifiedChain {
+                u32 idx = 0;
+                bool ok = false;
+                f64 gain = 0.0;
+                u8 n_moves = 0;
+                VerifiedMove mv[2];
+            };
 
             // Thread-safe fast commit for a conflict-free SpecMove (caller guarantees disjoint {from, to} U ext)
             void apply_committed_move(const SpecMove &m, const std::pair<partition_t, weight_t> *e_ptr) {
@@ -279,6 +294,187 @@ namespace HeiProMap {
                     pm.move_serial(u, g.v_weight(u), m.from, m.to);
                 }
                 quotient.apply_group_move(m.from, m.to, e_ptr, m.e_len, m.weight_to_own);
+            }
+
+            void apply_verified_move(const SpecMove &m, const VerifiedMove &vm) {
+                for (const vertex_t u : m.group) {
+                    this->bv.move(g, pm, u, m.from, m.to);
+                    pm.move_serial(u, g.v_weight(u), m.from, m.to);
+                }
+                quotient.apply_group_move(m.from, m.to, vm.ext.data(), vm.ext.size(), vm.weight_to_own);
+            }
+
+            // Thread-safe read-only verification of a 1- or 2-move SpecChain against live p_manager & quotient.
+            // Does NOT mutate any shared state; caller guarantees no concurrent writes.
+            void verify_chain_ro(const SpecChain &sc, VerifiedChain &vc) const {
+                vc.ok = false;
+                const size_t nm = sc.moves.size();
+                if (nm == 0 || nm > 2) { return; }
+
+                auto measure_ro = [&](const partition_t x, const std::vector<vertex_t> &grp,
+                                      const std::vector<vertex_t> *m0_grp, const partition_t m0_from,
+                                      const partition_t m0_to, VerifiedMove &out) {
+                    out.weight = 0;
+                    out.weight_to_own = 0;
+                    out.ext.clear();
+                    const size_t gsz = grp.size();
+                    if (g.uniform_v_weights) {
+                        out.weight = static_cast<weight_t>(gsz);
+                    } else {
+                        for (const vertex_t u : grp) { out.weight += g.v_weight(u); }
+                    }
+                    auto part_v = [&](const vertex_t v) -> partition_t {
+                        const partition_t p = pm.partition[v];
+                        if (m0_grp && p == m0_from) {
+                            for (const vertex_t mv0 : *m0_grp) { if (mv0 == v) { return m0_to; } }
+                        }
+                        return p;
+                    };
+                    auto in_grp = [&](const vertex_t v) -> bool {
+                        for (const vertex_t gv : grp) { if (gv == v) { return true; } }
+                        return false;
+                    };
+                    for (const vertex_t u : grp) {
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const vertex_t v = g.edges_v[j];
+                            const partition_t d = part_v(v);
+                            const weight_t w = g.edge_w(j);
+                            if (d == x) {
+                                if (gsz == 1 || !in_grp(v)) { out.weight_to_own += w; }
+                                continue;
+                            }
+                            if (!out.ext.empty() && out.ext.back().first == d) {
+                                out.ext.back().second += w;
+                            } else {
+                                out.ext.emplace_back(d, w);
+                            }
+                        }
+                    }
+                    if (out.ext.size() > 1) {
+                        std::sort(out.ext.begin(), out.ext.end(),
+                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                        size_t wr = 0;
+                        for (size_t rd = 1; rd < out.ext.size(); ++rd) {
+                            if (out.ext[rd].first == out.ext[wr].first) {
+                                out.ext[wr].second += out.ext[rd].second;
+                            } else {
+                                out.ext[++wr] = out.ext[rd];
+                            }
+                        }
+                        out.ext.resize(wr + 1);
+                    }
+                };
+
+                auto gdist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
+                    return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
+                };
+
+                // Move 0
+                const SpecMove &m0 = sc.moves[0];
+                for (const vertex_t u : m0.group) { if (pm.partition[u] != m0.from) { return; } }
+                measure_ro(m0.from, m0.group, nullptr, NO_ID, NO_ID, vc.mv[0]);
+                const weight_t w0 = vc.mv[0].weight;
+                if (pm.bweights[m0.from] - w0 < pm.get_lmin(m0.from)) { return; }
+
+                auto delta_ro = [&](const partition_t A, const partition_t C, const VerifiedMove &vm,
+                                    const bool has_m0, const partition_t m0f, const partition_t m0t,
+                                    const VerifiedMove &vm0) -> f64 {
+                    auto m0_ext_w = [&](const partition_t d) -> weight_t {
+                        for (const auto &[ed, ew] : vm0.ext) {
+                            if (ed == d) { return ew; }
+                            if (ed > d) { break; }
+                        }
+                        return 0;
+                    };
+                    auto q_delta = [&](const partition_t X, const partition_t Y) -> weight_t {
+                        if (!has_m0) { return 0; }
+                        if ((X == m0f && Y == m0t) || (X == m0t && Y == m0f)) {
+                            return vm0.weight_to_own - m0_ext_w(m0t);
+                        }
+                        if (X == m0f) { return -m0_ext_w(Y); }
+                        if (Y == m0f) { return -m0_ext_w(X); }
+                        if (X == m0t) { return m0_ext_w(Y); }
+                        if (Y == m0t) { return m0_ext_w(X); }
+                        return 0;
+                    };
+                    partition_t ax, ay, cx, cy;
+                    ce_grid_xy(A, ax, ay);
+                    ce_grid_xy(C, cx, cy);
+                    const auto &row_A = quotient.neighbors_const(A);
+                    const auto &row_C = quotient.neighbors_const(C);
+                    const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
+                    size_t ra_i = 0, rc_i = 0;
+                    f64 d = 0.0;
+                    bool pair_A_C_removed = false;
+                    bool c_in_ext = false;
+                    for (const auto &[D, w] : vm.ext) {
+                        partition_t dx, dy;
+                        ce_grid_xy(D, dx, dy);
+                        const f64 h_ad = gdist(ax, ay, dx, dy);
+                        while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
+                        const weight_t base_w_AD = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
+                        const weight_t w_A_D = base_w_AD + q_delta(A, D);
+                        if (w_A_D > 0 && w_A_D == w) {
+                            d += alpha_end + this->alpha_link * h_ad;
+                            if (D == C) { pair_A_C_removed = true; }
+                        }
+                        if (D == C) {
+                            c_in_ext = true;
+                            d += (beta_end + this->beta_link * h_ad) * static_cast<f64>(w);
+                        } else {
+                            while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
+                            const weight_t base_w_CD = (rc_i < rc_sz && row_C[rc_i].target == D) ? row_C[rc_i].weight : 0;
+                            const weight_t w_C_D = base_w_CD + q_delta(C, D);
+                            const f64 h_cd = gdist(cx, cy, dx, dy);
+                            if (w_C_D == 0) {
+                                d -= alpha_end + this->alpha_link * h_cd;
+                            }
+                            d += this->beta_link * static_cast<f64>(w) * (h_ad - h_cd);
+                        }
+                    }
+                    if (vm.weight_to_own > 0) {
+                        const f64 h_ca = gdist(cx, cy, ax, ay);
+                        const f64 w = static_cast<f64>(vm.weight_to_own);
+                        const bool has_C_A = c_in_ext ? true : ((quotient.weight_const(C, A) + q_delta(C, A)) > 0);
+                        if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }
+                        d -= (beta_end + this->beta_link * h_ca) * w;
+                    }
+                    return d;
+                };
+
+                const f64 d0 = delta_ro(m0.from, m0.to, vc.mv[0], false, NO_ID, NO_ID, vc.mv[0]);
+                if (nm == 1) {
+                    if (pm.bweights[m0.to] + w0 > pm.get_lmax(m0.to) ||
+                        pm.bweights[m0.from] - w0 > pm.get_lmax(m0.from)) { return; }
+                    if (d0 <= cfg.min_gain) { return; }
+                    vc.ok = true;
+                    vc.gain = d0;
+                    vc.n_moves = 1;
+                    return;
+                }
+
+                // Move 1
+                const SpecMove &m1 = sc.moves[1];
+                if (m1.from == m0.from) { return; } // shouldn't happen in chains
+                for (const vertex_t u : m1.group) { if (pm.partition[u] != m1.from) { return; } }
+                measure_ro(m1.from, m1.group, &m0.group, m0.from, m0.to, vc.mv[1]);
+                const weight_t w1 = vc.mv[1].weight;
+                auto bw_after_m0 = [&](const partition_t b) -> weight_t {
+                    return pm.bweights[b] - (b == m0.from ? w0 : 0) + (b == m0.to ? w0 : 0);
+                };
+                if (bw_after_m0(m1.from) - w1 < pm.get_lmin(m1.from)) { return; }
+                auto bw_final = [&](const partition_t b) -> weight_t {
+                    return bw_after_m0(b) - (b == m1.from ? w1 : 0) + (b == m1.to ? w1 : 0);
+                };
+                if (bw_final(m0.from) > pm.get_lmax(m0.from) ||
+                    bw_final(m0.to) > pm.get_lmax(m0.to) ||
+                    bw_final(m1.from) > pm.get_lmax(m1.from) ||
+                    bw_final(m1.to) > pm.get_lmax(m1.to)) { return; }
+                const f64 d1 = delta_ro(m1.from, m1.to, vc.mv[1], true, m0.from, m0.to, vc.mv[0]);
+                if (d0 + d1 <= cfg.min_gain) { return; }
+                vc.ok = true;
+                vc.gain = d0 + d1;
+                vc.n_moves = 2;
             }
 
             bool is_touched(const SpecChain &sc) const {
@@ -399,6 +595,11 @@ namespace HeiProMap {
                         if (!bounds_ok) { ok = false; reason = 3; break; }
                     }
                     apply(replay_cand, m.from, m.to);
+                    if (mi == 0 && nm > 1) {
+                        replay_m0_cand.weight = replay_cand.weight;
+                        replay_m0_cand.weight_to_own = replay_cand.weight_to_own;
+                        replay_m0_cand.ext = replay_cand.ext;
+                    }
                     ++applied_cnt;
                 }
                 const bool keep = ok && (applied_cnt == nm) && total > cfg.min_gain;
@@ -417,12 +618,31 @@ namespace HeiProMap {
                     }
                     return true;
                 }
-                // Undo applied moves in reverse order without copying Move vectors
-                for (size_t i = applied_cnt; i-- > 0;) {
-                    const SpecMove &m = sc.moves[i];
+                // Undo applied moves in reverse order; fast zero-DRAM-scan undo when only Move 0 was applied
+                if (applied_cnt == 1) {
+                    const SpecMove &m = sc.moves[0];
                     replay_cand.group.assign(m.group.begin(), m.group.end());
-                    measure(m.to, replay_cand);
+                    replay_cand.weight = replay_m0_cand.weight;
+                    replay_cand.weight_to_own = 0;
+                    replay_cand.ext.clear();
+                    for (const auto &[d, w] : replay_m0_cand.ext) {
+                        if (d == m.to) {
+                            replay_cand.weight_to_own = w;
+                        } else {
+                            replay_cand.ext.emplace_back(d, w);
+                        }
+                    }
+                    if (replay_m0_cand.weight_to_own > 0) {
+                        replay_cand.ext.emplace_back(m.from, replay_m0_cand.weight_to_own);
+                    }
                     apply(replay_cand, m.to, m.from);
+                } else {
+                    for (size_t i = applied_cnt; i-- > 0;) {
+                        const SpecMove &m = sc.moves[i];
+                        replay_cand.group.assign(m.group.begin(), m.group.end());
+                        measure(m.to, replay_cand);
+                        apply(replay_cand, m.to, m.from);
+                    }
                 }
                 return false;
             }
@@ -443,6 +663,7 @@ namespace HeiProMap {
             const bv_manager_t::FlatView *flat_bv;
             const FlatView &base_q;
             const std::vector<BlockRoom> *base_room;
+            const char *touched_filter = nullptr;
             const DistanceOracleT &oracle;
             const WaverChainRefinementConfiguration &cfg;
             const f64 alpha_end, beta_end, alpha_link, beta_link;
@@ -494,6 +715,9 @@ namespace HeiProMap {
 
             // Single-pass outer block L1-cache summary scratch (slot-indexed into row_a, zero std::sort)
             std::vector<partition_t> outer_nbrs;
+            std::vector<partition_t> outer_x, outer_y;
+            std::vector<f64> outer_h;
+            std::vector<weight_t> outer_row_w;
             std::vector<std::vector<u32> > outer_idx_groups;
             std::vector<weight_t> outer_weights;
             std::vector<vertex_t> bnd_verts;
@@ -505,10 +729,16 @@ namespace HeiProMap {
             std::vector<weight_t> slot_w;
             Candidate top_cand[2];
 
-            // Reusable eject() scratch (supports depth up to max_depth without reallocating)
+            // Reusable eject() scratch (single-pass L1 summary + slot-indexed ext, zero measure() DRAM rescans)
             std::vector<partition_t> ej_nbrs;
-            std::vector<std::vector<vertex_t> > ej_groups;
+            std::vector<u8> ej_keep;
+            std::vector<std::vector<u32> > ej_idx_groups;
             std::vector<weight_t> ej_weights;
+            std::vector<weight_t> ej_own_total;
+            std::vector<u32> ej_ext_off;
+            std::vector<std::pair<u32, weight_t> > ej_ext_data;
+            std::vector<weight_t> ej_slot_w;
+            std::vector<vertex_t> ej_grp_sorted;
             Candidate ej_best, ej_cand;
             std::vector<partition_t> ej_targets;
             std::vector<f64> ej_deltas;
@@ -558,6 +788,13 @@ namespace HeiProMap {
                 inline const Entry &operator[](const size_t i) const { return ptr[i]; }
             };
 
+            inline bool has_mod_row(const partition_t x) const {
+                for (size_t i = 0; i < n_mod_rows; ++i) {
+                    if (mod_rows[i].first == x) { return true; }
+                }
+                return false;
+            }
+
             inline RowSpan q_neighbors(const partition_t x) const {
                 if (__builtin_expect(n_mod_rows > 0, 0)) {
                     for (size_t i = 0; i < n_mod_rows; ++i) {
@@ -605,10 +842,10 @@ namespace HeiProMap {
             void q_apply_group_move(const partition_t a, const partition_t c,
                                     const std::vector<std::pair<partition_t, weight_t> > &ext,
                                     const weight_t to_a) {
+                weight_t ac_delta = to_a;
                 for (const auto &[d, dw] : ext) {
                     if (d == c) {
-                        q_add(a, c, -dw);
-                        q_add(c, a, -dw);
+                        ac_delta -= dw;
                     } else {
                         q_add(a, d, -dw);
                         q_add(d, a, -dw);
@@ -616,9 +853,9 @@ namespace HeiProMap {
                         q_add(d, c, +dw);
                     }
                 }
-                if (to_a > 0) {
-                    q_add(a, c, +to_a);
-                    q_add(c, a, +to_a);
+                if (ac_delta != 0) {
+                    q_add(a, c, ac_delta);
+                    q_add(c, a, ac_delta);
                 }
             }
 
@@ -725,14 +962,21 @@ namespace HeiProMap {
 
             void collect_group(const partition_t x, const partition_t e, std::vector<vertex_t> &out) const {
                 out.clear();
-                for (const vertex_t u : bv.boundary(x)) {
-                    if (is_locked(u)) { continue; }
+                const auto scan = [&](const vertex_t u) {
+                    if (is_locked(u)) { return; }
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         if (part_of(g.edges_v[j]) == e) {
                             out.push_back(u);
                             break;
                         }
                     }
+                };
+                if (flat_bv) {
+                    const vertex_t *bp = flat_bv->begin(x);
+                    const size_t nb = flat_bv->size(x);
+                    for (size_t i = 0; i < nb; ++i) { scan(bp[i]); }
+                } else {
+                    for (const vertex_t u : bv.boundary(x)) { scan(u); }
                 }
             }
 
@@ -826,10 +1070,10 @@ namespace HeiProMap {
                 f64 removed = 0.0, beta_from = 0.0;
                 weight_t max_ext_w = 0;
                 vanishes.assign(ne, 0);
+                const auto &row_from = q_neighbors(from);
+                const size_t rf_sz = row_from.size();
                 {
-                    const auto &row_from = q_neighbors(from);
                     size_t rf_j = 0;
-                    const size_t rf_sz = row_from.size();
                     for (size_t i = 0; i < ne; ++i) {
                         const auto &[d, w] = ext_sorted[i];
                         if (w > max_ext_w) { max_ext_w = w; }
@@ -858,48 +1102,204 @@ namespace HeiProMap {
                     const partition_t to = targets[t];
                     partition_t to_x, to_y;
                     grid_xy(to, to_x, to_y);
-                    f64 delta = removed + beta_from;
-                    const f64 dist_ca = (c.weight_to_own > 0) ? dist(to_x, to_y, from_x, from_y) : 0.0;
+                    weight_t w_to = 0;
+                    bool to_in_ext = false;
+                    bool pair_removed = false;
+                    for (size_t i = 0; i < ne; ++i) {
+                        const partition_t d = ext_sorted[i].first;
+                        if (d == to) {
+                            to_in_ext = true;
+                            w_to = ext_sorted[i].second;
+                            pair_removed = (vanishes[i] != 0);
+                            break;
+                        }
+                        if (d > to) { break; }
+                    }
+                    f64 delta = removed + beta_from + beta_end * static_cast<f64>(w_to);
                     if (c.weight_to_own > 0) {
+                        const f64 dist_ca = dist(to_x, to_y, from_x, from_y);
                         const f64 w = static_cast<f64>(c.weight_to_own);
                         delta -= beta_end * w + beta_link * w * dist_ca;
-                        if (prune && delta + beta_end * static_cast<f64>(max_ext_w) <= min_threshold) {
+                        bool has_to_from = to_in_ext;
+                        if (!has_to_from) {
+                            if (rf_sz <= 16) {
+                                for (size_t s = 0; s < rf_sz; ++s) {
+                                    if (row_from[s].target == to) { has_to_from = true; break; }
+                                }
+                            } else {
+                                const Entry *it = std::lower_bound(row_from.begin(), row_from.end(), to,
+                                                                   [](const Entry &e, const partition_t x) { return e.target < x; });
+                                has_to_from = (it != row_from.end() && it->target == to);
+                            }
+                        }
+                        if (!has_to_from || pair_removed) { delta -= alpha_end + alpha_link * dist_ca; }
+                    }
+                    if (prune && delta <= min_threshold) {
+                        out[t] = -1e300;
+                        continue;
+                    }
+                    f64 ext_dc_buf[64];
+                    if (ne <= 64) {
+                        for (size_t i = 0; i < ne; ++i) {
+                            const auto &[d, w] = ext_sorted[i];
+                            if (d == to) { ext_dc_buf[i] = 0.0; continue; }
+                            const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                            ext_dc_buf[i] = dist_c;
+                            delta -= beta_link * static_cast<f64>(w) * dist_c;
+                        }
+                        if (prune && delta <= min_threshold) {
                             out[t] = -1e300;
                             continue;
                         }
+                        const auto &row = q_neighbors(to);
+                        bool pruned = false;
+                        size_t j = 0;
+                        const size_t r_sz = row.size();
+                        for (size_t i = 0; i < ne; ++i) {
+                            const partition_t d = ext_sorted[i].first;
+                            if (d == to) { continue; }
+                            while (j < r_sz && row[j].target < d) { ++j; }
+                            if (j >= r_sz || row[j].target != d) {
+                                delta -= alpha_end + alpha_link * ext_dc_buf[i];
+                                if (prune && delta <= min_threshold) {
+                                    pruned = true;
+                                    break;
+                                }
+                            }
+                        }
+                        out[t] = pruned ? -1e300 : delta;
+                        continue;
                     }
                     const auto &row = q_neighbors(to);
-                    bool pair_removed = false;
-                    bool to_in_ext = false;
                     bool pruned = false;
                     size_t j = 0;
                     const size_t r_sz = row.size();
                     for (size_t i = 0; i < ne; ++i) {
                         const auto &[d, w] = ext_sorted[i];
-                        if (d == to) {
-                            to_in_ext = true;
-                            pair_removed = vanishes[i] != 0;
-                            delta += beta_end * static_cast<f64>(w);
-                            continue;
-                        }
+                        if (d == to) { continue; }
                         while (j < r_sz && row[j].target < d) { ++j; }
                         const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
                         if (j >= r_sz || row[j].target != d) { delta -= alpha_end + alpha_link * dist_c; }
                         delta -= beta_link * static_cast<f64>(w) * dist_c;
-                        if (prune && (to_in_ext || d > to) && delta <= min_threshold) {
+                        if (prune && delta <= min_threshold) {
                             pruned = true;
                             break;
                         }
                     }
-                    if (pruned) {
+                    out[t] = pruned ? -1e300 : delta;
+                }
+            }
+
+            // Fast depth-0 deltas using precomputed from_x, from_y, ext_x, ext_y, vanishes, removed, beta_from, max_ext_w,
+            // and direct base_q access (n_mod_rows == 0 in explore_block).
+            void deltas_from_precomp(const partition_t /*from*/, const partition_t from_x, const partition_t from_y,
+                                     const std::vector<partition_t> &targets, const Candidate &c,
+                                     const f64 removed, const f64 beta_from, const weight_t max_ext_w,
+                                     std::vector<f64> &out, const f64 min_threshold) const {
+                const auto &ext_sorted = c.ext;
+                const size_t ne = ext_sorted.size();
+                const auto dist = [](const partition_t xp, const partition_t yp, const partition_t xq, const partition_t yq) {
+                    return static_cast<f64>((xp > xq ? xp - xq : xq - xp) + (yp > yq ? yp - yq : yq - yp));
+                };
+                out.resize(targets.size());
+                const bool prune = can_prune_ub && (min_threshold > -1e299);
+                if (prune) {
+                    const f64 ub = removed + beta_from + beta_end * static_cast<f64>(max_ext_w)
+                                   - (c.weight_to_own > 0 ? (beta_end + beta_link) * static_cast<f64>(c.weight_to_own) : 0.0);
+                    if (ub <= min_threshold) {
+                        std::fill(out.begin(), out.end(), -1e300);
+                        return;
+                    }
+                }
+                const size_t nn_from = outer_nbrs.size();
+                const size_t nt = targets.size();
+                for (size_t t = 0; t < nt; ++t) {
+                    const partition_t to = targets[t];
+                    partition_t to_x, to_y;
+                    grid_xy(to, to_x, to_y);
+                    weight_t w_to = 0;
+                    bool to_in_ext = false;
+                    bool pair_removed = false;
+                    for (size_t i = 0; i < ne; ++i) {
+                        const partition_t d = ext_sorted[i].first;
+                        if (d == to) {
+                            to_in_ext = true;
+                            w_to = ext_sorted[i].second;
+                            pair_removed = (vanishes[i] != 0);
+                            break;
+                        }
+                        if (d > to) { break; }
+                    }
+                    f64 delta = removed + beta_from + beta_end * static_cast<f64>(w_to);
+                    if (c.weight_to_own > 0) {
+                        const f64 dist_ca = dist(to_x, to_y, from_x, from_y);
+                        const f64 w = static_cast<f64>(c.weight_to_own);
+                        delta -= beta_end * w + beta_link * w * dist_ca;
+                        bool has_to_from = to_in_ext;
+                        if (!has_to_from) {
+                            if (nn_from <= 16) {
+                                for (size_t s = 0; s < nn_from; ++s) {
+                                    if (outer_nbrs[s] == to) { has_to_from = true; break; }
+                                }
+                            } else {
+                                has_to_from = std::binary_search(outer_nbrs.begin(), outer_nbrs.end(), to);
+                            }
+                        }
+                        if (!has_to_from || pair_removed) { delta -= alpha_end + alpha_link * dist_ca; }
+                    }
+                    if (prune && delta <= min_threshold) {
                         out[t] = -1e300;
                         continue;
                     }
-                    if (c.weight_to_own > 0) {
-                        const bool has_to_from = to_in_ext ? true : (q_weight(to, from) > 0);
-                        if (!has_to_from || pair_removed) { delta -= alpha_end + alpha_link * dist_ca; }
+                    f64 ext_dc_buf[64];
+                    if (ne <= 64) {
+                        for (size_t i = 0; i < ne; ++i) {
+                            const auto &[d, w] = ext_sorted[i];
+                            if (d == to) { ext_dc_buf[i] = 0.0; continue; }
+                            const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                            ext_dc_buf[i] = dist_c;
+                            delta -= beta_link * static_cast<f64>(w) * dist_c;
+                        }
+                        if (prune && delta <= min_threshold) {
+                            out[t] = -1e300;
+                            continue;
+                        }
+                        const Entry *row = base_q.row_begin(to);
+                        const size_t r_sz = base_q.row_size(to);
+                        bool pruned = false;
+                        size_t j = 0;
+                        for (size_t i = 0; i < ne; ++i) {
+                            const partition_t d = ext_sorted[i].first;
+                            if (d == to) { continue; }
+                            while (j < r_sz && row[j].target < d) { ++j; }
+                            if (j >= r_sz || row[j].target != d) {
+                                delta -= alpha_end + alpha_link * ext_dc_buf[i];
+                                if (prune && delta <= min_threshold) {
+                                    pruned = true;
+                                    break;
+                                }
+                            }
+                        }
+                        out[t] = pruned ? -1e300 : delta;
+                        continue;
                     }
-                    out[t] = delta;
+                    const Entry *row = base_q.row_begin(to);
+                    const size_t r_sz = base_q.row_size(to);
+                    bool pruned = false;
+                    size_t j = 0;
+                    for (size_t i = 0; i < ne; ++i) {
+                        const auto &[d, w] = ext_sorted[i];
+                        if (d == to) { continue; }
+                        while (j < r_sz && row[j].target < d) { ++j; }
+                        const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                        if (j >= r_sz || row[j].target != d) { delta -= alpha_end + alpha_link * dist_c; }
+                        delta -= beta_link * static_cast<f64>(w) * dist_c;
+                        if (prune && delta <= min_threshold) {
+                            pruned = true;
+                            break;
+                        }
+                    }
+                    out[t] = pruned ? -1e300 : delta;
                 }
             }
 
@@ -949,14 +1349,20 @@ namespace HeiProMap {
                     }
                 }
 
-                // On final depth (`last == true`), pre-filter `ej_nbrs` to ONLY neighbors with >= `over` 1-/2-hop room
-                if (last) {
-                    ej_nbrs.clear();
-                    const bool check_delta = (max_delta_room >= over);
-                    for (const auto &he : q_neighbors(from)) {
-                        const partition_t e = he.target;
+                // Build full row_from slot table + per-slot `ej_keep` filter (on final depth, keep only neighbors with >= `over` 1-/2-hop room)
+                const RowSpan row_from = q_neighbors(from);
+                const size_t nn = row_from.size();
+                if (nn == 0) { return false; }
+                ej_nbrs.resize(nn);
+                ej_keep.assign(nn, last ? 0 : 1);
+                bool any_kept = !last;
+                const bool check_delta = (max_delta_room >= over);
+                for (size_t s = 0; s < nn; ++s) {
+                    const partition_t e = row_from[s].target;
+                    ej_nbrs[s] = e;
+                    if (last) {
                         bool ok = false;
-                        if (base_room && !check_delta) {
+                        if (base_room && !check_delta && !has_mod_row(e)) {
                             const BlockRoom &br = (*base_room)[e];
                             const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
                             ok = (br.self >= over || r_nbr >= over);
@@ -972,28 +1378,131 @@ namespace HeiProMap {
                                 }
                             }
                         }
-                        if (ok) { ej_nbrs.push_back(e); }
+                        if (ok) { ej_keep[s] = 1; any_kept = true; }
                     }
-                    if (ej_nbrs.empty()) { return false; }
-                    collect_groups_for_nbrs(from, ej_nbrs, ej_groups, ej_weights);
-                } else {
-                    collect_all_groups(from, ej_nbrs, ej_groups, ej_weights);
                 }
+                if (!any_kept) { return false; }
+
+                // Single DRAM pass over flat_bv(from): build all kept sender groups AND L1-cached slot-indexed
+                // external summaries + own-block weight, eliminating 100% of measure() DRAM rescans & std::sort(ext)!
+                if (ej_idx_groups.size() < nn) { ej_idx_groups.resize(nn); }
+                for (size_t s = 0; s < nn; ++s) {
+                    if (ej_keep[s]) { ej_idx_groups[s].clear(); }
+                }
+                ej_weights.assign(nn, 0);
+
+                const bool check_lock = has_moved_from(from);
+                const vertex_t *bptr = nullptr;
+                size_t nb = 0;
+                if (flat_bv && !check_lock) {
+                    bptr = flat_bv->begin(from);
+                    nb = flat_bv->size(from);
+                } else {
+                    ej_bnd_verts.clear();
+                    if (flat_bv) {
+                        const vertex_t *fp = flat_bv->begin(from);
+                        const size_t fn = flat_bv->size(from);
+                        for (size_t i = 0; i < fn; ++i) {
+                            if (!is_locked(fp[i])) { ej_bnd_verts.push_back(fp[i]); }
+                        }
+                    } else {
+                        for (const vertex_t u : bv.boundary(from)) {
+                            if (check_lock && is_locked(u)) { continue; }
+                            ej_bnd_verts.push_back(u);
+                        }
+                    }
+                    bptr = ej_bnd_verts.data();
+                    nb = ej_bnd_verts.size();
+                }
+                if (nb == 0) { return false; }
+                ej_own_total.resize(nb);
+                ej_ext_off.resize(nb + 1);
+                ej_ext_data.clear();
+
+                for (size_t vi = 0; vi < nb; ++vi) {
+                    if (vi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[bptr[vi + 6]]); }
+                    if (vi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[bptr[vi + 3]]]); }
+                    if (vi + 1 < nb) {
+                        const vertex_t pu = bptr[vi + 1];
+                        for (size_t pj = g.neighborhoods[pu]; pj < g.neighborhoods[pu + 1]; ++pj) {
+                            __builtin_prefetch(&base_pm[g.edges_v[pj]]);
+                        }
+                    }
+                    const vertex_t u = bptr[vi];
+                    const u32 vi32 = static_cast<u32>(vi);
+                    const weight_t uw = g.v_weight(u);
+                    const u32 ext_beg = static_cast<u32>(ej_ext_data.size());
+                    ej_ext_off[vi] = ext_beg;
+                    weight_t own_tot = 0;
+
+                    partition_t last_d = NO_ID;
+                    u32 last_slot = UINT32_MAX;
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        const partition_t d = part_of(v);
+                        const weight_t w = g.edge_w(j);
+                        if (d == from) {
+                            own_tot += w;
+                            continue;
+                        }
+                        u32 slot = UINT32_MAX;
+                        if (d == last_d) {
+                            slot = last_slot;
+                        } else {
+                            if (nn <= 16) {
+                                for (size_t s = 0; s < nn; ++s) {
+                                    if (ej_nbrs[s] == d) { slot = static_cast<u32>(s); break; }
+                                }
+                            } else {
+                                const auto it = std::lower_bound(ej_nbrs.begin(), ej_nbrs.end(), d);
+                                if (it != ej_nbrs.end() && *it == d) {
+                                    slot = static_cast<u32>(it - ej_nbrs.begin());
+                                }
+                            }
+                            last_d = d;
+                            last_slot = slot;
+                        }
+                        if (slot == UINT32_MAX) { continue; }
+                        bool merged = false;
+                        for (size_t ei = ext_beg; ei < ej_ext_data.size(); ++ei) {
+                            if (ej_ext_data[ei].first == slot) {
+                                ej_ext_data[ei].second += w;
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            ej_ext_data.emplace_back(slot, w);
+                            if (ej_keep[slot]) {
+                                ej_idx_groups[slot].push_back(vi32);
+                                ej_weights[slot] += uw;
+                            }
+                        }
+                    }
+                    ej_own_total[vi] = own_tot;
+                }
+                ej_ext_off[nb] = static_cast<u32>(ej_ext_data.size());
+                ej_slot_w.assign(nn, 0);
 
                 partition_t best_to = NO_ID;
                 bool best_fits = false;
                 f64 best_delta = -1e300;
+                size_t best_idx = nn;
 
-                for (size_t idx = 0; idx < ej_nbrs.size(); ++idx) {
+                for (size_t idx = 0; idx < nn; ++idx) {
+                    if (!ej_keep[idx]) { continue; }
                     const partition_t e = ej_nbrs[idx];
                     const weight_t group_weight = ej_weights[idx];
                     if (group_weight == 0) { continue; }
+                    const auto &idx_grp = ej_idx_groups[idx];
+                    const size_t gsz = idx_grp.size();
+                    if (gsz == 0) { continue; }
                     const bool need_fit = last || best_fits;
                     if (!partial) {
                         if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
                         if (need_fit) {
                             bool room = false;
-                            if (base_room && max_delta_room < group_weight) {
+                            if (base_room && max_delta_room < group_weight && !has_mod_row(e)) {
                                 const BlockRoom &br = (*base_room)[e];
                                 const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
                                 room = (br.self >= group_weight || r_nbr >= group_weight);
@@ -1006,29 +1515,84 @@ namespace HeiProMap {
                             }
                             if (!room) { continue; }
                         }
+                    } else {
+                        if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
                     }
-                    ej_cand.group.swap(ej_groups[idx]);
-                    if (ej_cand.group.empty()) { continue; }
-                    measure(from, ej_cand);
-                    if (ej_cand.weight < over || bw_from - ej_cand.weight < lmin_from) { continue; }
-                    if (need_fit && base_room && max_delta_room < ej_cand.weight && (*base_room)[e].max1 < ej_cand.weight) {
+                    if (need_fit && base_room && max_delta_room < group_weight && !has_mod_row(e) && (*base_room)[e].max1 < group_weight) {
                         ej_targets.clear();
-                        if (bweight(e) + ej_cand.weight <= base_pm.get_lmax(e)) { ej_targets.push_back(e); }
+                        if (bweight(e) + group_weight <= base_pm.get_lmax(e)) { ej_targets.push_back(e); }
                         if (ej_targets.empty()) { continue; }
                     } else {
                         targets_of(from, e, ej_targets);
                         if (need_fit) {
                             size_t kept = 0;
                             for (const partition_t to : ej_targets) {
-                                if (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
+                                if (bweight(to) + group_weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
                             }
                             ej_targets.resize(kept);
                             if (ej_targets.empty()) { continue; }
                         }
                     }
+
+                    // Measure group from L1-cached summary (zero std::sort!) + gsz==1/2/>=3 intra-group fast-path
+                    ej_cand.weight = group_weight;
+                    ej_cand.weight_to_own = 0;
+                    for (const u32 vi : idx_grp) {
+                        ej_cand.weight_to_own += ej_own_total[vi];
+                        for (u32 ei = ej_ext_off[vi], ee = ej_ext_off[vi + 1]; ei < ee; ++ei) {
+                            ej_slot_w[ej_ext_data[ei].first] += ej_ext_data[ei].second;
+                        }
+                    }
+                    ej_cand.ext.clear();
+                    for (size_t s = 0; s < nn; ++s) {
+                        const weight_t w = ej_slot_w[s];
+                        if (w != 0) {
+                            ej_slot_w[s] = 0;
+                            ej_cand.ext.emplace_back(ej_nbrs[s], w);
+                        }
+                    }
+                    if (gsz == 2) {
+                        const vertex_t u0 = bptr[idx_grp[0]];
+                        const vertex_t u1 = bptr[idx_grp[1]];
+                        for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
+                            if (g.edges_v[j] == u1) {
+                                ej_cand.weight_to_own -= 2 * g.edge_w(j);
+                                break;
+                            }
+                        }
+                    } else if (gsz >= 3) {
+                        ej_grp_sorted.resize(gsz);
+                        for (size_t gi = 0; gi < gsz; ++gi) { ej_grp_sorted[gi] = bptr[idx_grp[gi]]; }
+                        const bool use_bs = (gsz > 16);
+                        if (use_bs) { std::sort(ej_grp_sorted.begin(), ej_grp_sorted.end()); }
+                        for (size_t gi = 0; gi < gsz; ++gi) {
+                            const vertex_t u = ej_grp_sorted[gi];
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = g.edges_v[j];
+                                bool in_g = false;
+                                if (!use_bs) {
+                                    for (size_t k_i = 0; k_i < gsz; ++k_i) {
+                                        if (ej_grp_sorted[k_i] == v) { in_g = true; break; }
+                                    }
+                                } else {
+                                    in_g = std::binary_search(ej_grp_sorted.begin(), ej_grp_sorted.end(), v);
+                                }
+                                if (in_g) { ej_cand.weight_to_own -= g.edge_w(j); }
+                            }
+                        }
+                    }
+
                     const f64 min_thr = last
                                             ? std::max(best_delta, min_chain_gain - total)
                                             : (best_fits ? best_delta : -1e300);
+                    if (touched_filter) {
+                        size_t kept = 0;
+                        for (const partition_t to : ej_targets) {
+                            if (!touched_filter[to]) { ej_targets[kept++] = to; }
+                        }
+                        ej_targets.resize(kept);
+                        if (ej_targets.empty()) { continue; }
+                    }
                     deltas(from, ej_targets, ej_cand, ej_deltas, min_thr);
                     for (size_t t = 0; t < ej_targets.size(); ++t) {
                         const partition_t to = ej_targets[t];
@@ -1037,7 +1601,10 @@ namespace HeiProMap {
                         if (last && total + d <= min_chain_gain) { continue; }
                         const bool better = best_to == NO_ID || (fits && !best_fits) || (fits == best_fits && d > best_delta);
                         if (better) {
-                            ej_best = ej_cand;
+                            ej_best.weight = ej_cand.weight;
+                            ej_best.weight_to_own = ej_cand.weight_to_own;
+                            ej_best.ext = ej_cand.ext;
+                            best_idx = idx;
                             best_to = to;
                             best_fits = fits;
                             best_delta = d;
@@ -1045,6 +1612,10 @@ namespace HeiProMap {
                     }
                 }
                 if (best_to == NO_ID) { return false; }
+                ej_best.group.clear();
+                const auto &win_grp = ej_idx_groups[best_idx];
+                ej_best.group.reserve(win_grp.size());
+                for (const u32 vi : win_grp) { ej_best.group.push_back(bptr[vi]); }
                 // On the final depth (`last == true`), `best_to` is guaranteed to fit and the loop terminates
                 // immediately, so skip mutating mod_rows in spec_apply.
                 if (!last) {
@@ -1065,7 +1636,7 @@ namespace HeiProMap {
             bool run_chain_from_measured(const partition_t a, const partition_t b,
                                          const Candidate &first_cand, const partition_t best_c,
                                          const f64 best_delta, const f64 min_chain_gain, SpecChain &out) {
-                if (best_c == NO_ID || !can_resolve(a, best_c, first_cand.weight)) { return false; }
+                if (best_c == NO_ID || (touched_filter && touched_filter[best_c]) || !can_resolve(a, best_c, first_cand.weight)) { return false; }
                 // Fast-path: if best_c already has room at depth 0, skip spec_apply / mod_rows completely!
                 if (base_pm.bweights[best_c] + first_cand.weight <= base_pm.get_lmax(best_c)) {
                     if (best_delta <= min_chain_gain) { return false; }
@@ -1137,8 +1708,9 @@ namespace HeiProMap {
                        std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
                        const int t_tid = -1,
                        const std::vector<BlockRoom> *t_room = nullptr,
-                       const bv_manager_t::FlatView *t_flat_bv = nullptr)
-                : g(t_g), base_pm(t_pm), bv(t_bv), flat_bv(t_flat_bv), base_q(t_q), base_room(t_room), oracle(t_oracle), cfg(t_cfg),
+                       const bv_manager_t::FlatView *t_flat_bv = nullptr,
+                       const char *t_touched = nullptr)
+                : g(t_g), base_pm(t_pm), bv(t_bv), flat_bv(t_flat_bv), base_q(t_q), base_room(t_room), touched_filter(t_touched), oracle(t_oracle), cfg(t_cfg),
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl),
                   can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0),
                   ext_arena(t_ext_arena), worker_tid(t_tid) {
@@ -1155,8 +1727,21 @@ namespace HeiProMap {
                 const RowSpan row = q_neighbors(a);
                 const size_t nn = row.size();
                 if (nn == 0) { return; }
+                partition_t ax, ay;
+                grid_xy(a, ax, ay);
                 outer_nbrs.resize(nn);
-                for (size_t i = 0; i < nn; ++i) { outer_nbrs[i] = row[i].target; }
+                outer_x.resize(nn);
+                outer_y.resize(nn);
+                outer_h.resize(nn);
+                outer_row_w.resize(nn);
+                for (size_t i = 0; i < nn; ++i) {
+                    const partition_t nb_id = row[i].target;
+                    outer_nbrs[i] = nb_id;
+                    outer_row_w[i] = row[i].weight;
+                    grid_xy(nb_id, outer_x[i], outer_y[i]);
+                    outer_h[i] = static_cast<f64>((ax > outer_x[i] ? ax - outer_x[i] : outer_x[i] - ax) +
+                                                  (ay > outer_y[i] ? ay - outer_y[i] : outer_y[i] - ay));
+                }
                 if (outer_idx_groups.size() < nn) { outer_idx_groups.resize(nn); }
                 for (size_t i = 0; i < nn; ++i) { outer_idx_groups[i].clear(); }
                 outer_weights.assign(nn, 0);
@@ -1264,11 +1849,27 @@ namespace HeiProMap {
                         }
                     }
                     spec_first.ext.clear();
+                    ext_x.clear();
+                    ext_y.clear();
+                    vanishes.clear();
+                    f64 removed = 0.0, beta_from = 0.0;
+                    weight_t max_ext_w = 0;
                     for (size_t s = 0; s < nn; ++s) {
                         const weight_t w = slot_w[s];
                         if (w != 0) {
                             slot_w[s] = 0;
                             spec_first.ext.emplace_back(outer_nbrs[s], w);
+                            ext_x.push_back(outer_x[s]);
+                            ext_y.push_back(outer_y[s]);
+                            if (w > max_ext_w) { max_ext_w = w; }
+                            const f64 dist_a = outer_h[s];
+                            if (outer_row_w[s] == w) {
+                                vanishes.push_back(1);
+                                removed += alpha_end + alpha_link * dist_a;
+                            } else {
+                                vanishes.push_back(0);
+                            }
+                            beta_from += beta_link * static_cast<f64>(w) * dist_a;
                         }
                     }
                     if (gsz == 2) {
@@ -1308,10 +1909,20 @@ namespace HeiProMap {
                         }
                     }
 
-                    const partition_t b = outer_nbrs[idx];
-                    targets_of(a, b, spec_targets);
                     const f64 min_thr = (n_top == 2) ? top_d[1] : cfg.min_gain;
-                    deltas(a, spec_targets, spec_first, target_deltas, min_thr);
+                    if (can_prune_ub && min_thr > -1e299) {
+                        const f64 ub = removed + beta_from + beta_end * static_cast<f64>(max_ext_w)
+                                       - (spec_first.weight_to_own > 0 ? (beta_end + beta_link) * static_cast<f64>(spec_first.weight_to_own) : 0.0);
+                        if (ub <= min_thr) { continue; }
+                    }
+                    const partition_t b = outer_nbrs[idx];
+                    spec_targets.clear();
+                    spec_targets.push_back(b);
+                    for (const Entry *it = base_q.row_begin(b), *end = base_q.row_end(b); it != end; ++it) {
+                        if (it->target != a) { spec_targets.push_back(it->target); }
+                    }
+                    deltas_from_precomp(a, ax, ay, spec_targets, spec_first,
+                                        removed, beta_from, max_ext_w, target_deltas, min_thr);
                     partition_t best_c = NO_ID;
                     f64 best_delta = min_thr;
                     for (size_t t = 0; t < spec_targets.size(); ++t) {
@@ -1482,6 +2093,7 @@ namespace HeiProMap {
                 std::vector<const SpecChain *> retry;
                 {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase2");
+                const f64 tp2_0 = omp_get_wtime();
                 size_t total_found = 0;
                 for (int t = 0; t < n_threads; ++t) { total_found += found[t].size(); }
                 all.reserve(total_found);
@@ -1529,6 +2141,7 @@ namespace HeiProMap {
                 } else {
                     std::sort(order.begin(), order.end(), cmp_ord);
                 }
+                const f64 tp2_sort = omp_get_wtime();
                 const f64 cutoff = config.gain_cutoff_fraction * remaining;
 
                 // Conflict-free parallel wave (disjoint {from, to} U ext across all moves) + serial replay tail
@@ -1577,14 +2190,11 @@ namespace HeiProMap {
                         gain += c.gain;
                         ++primary.diag[0][0];
                     } else {
-                        for (const SpecMove &m : c.moves) {
-                            wave_stamp[m.from] = wave_epoch;
-                            wave_stamp[m.to] = wave_epoch;
-                        }
                         serial_queue.push_back(idx);
                     }
                 }
 
+                const f64 tp2_sel = omp_get_wtime();
                 const size_t wb_sz = wave_batch.size();
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(wb_sz >= 256 && n_threads > 1)
                 for (size_t wi = 0; wi < wb_sz; ++wi) {
@@ -1594,20 +2204,157 @@ namespace HeiProMap {
                         primary.apply_committed_move(m, base_ext + m.e_off);
                     }
                 }
+                const f64 tp2_wave = omp_get_wtime();
 
+                // Additional parallel waves (Waves 2..6): pre-filter by disjoint {from, to} U phase1_ext,
+                // verify read-only against live state (ZERO flat_q rebuild!), confirm disjoint current_ext, and commit in parallel!
+                if (n_threads > 1 && serial_queue.size() >= 512) {
+                    std::vector<u32> next_serial;
+                    std::vector<u32> cand_batch;
+                    std::vector<typename ChainEngine<DistanceOracleT>::VerifiedChain> verified;
+                    std::vector<u32> commit_batch;
+                    for (int wave = 1; wave < 6 && serial_queue.size() >= 512; ++wave) {
+                        ++wave_epoch;
+                        cand_batch.clear();
+                        next_serial.clear();
+                        for (const u32 idx : serial_queue) {
+                            const auto &c = all[idx];
+                            if (primary.is_touched(c)) {
+                                retry.push_back(&c);
+                                continue;
+                            }
+                            if (c.moves.size() > 2) {
+                                next_serial.push_back(idx);
+                                continue;
+                            }
+                            const auto *base_ext = t_exts[c.tid].data();
+                            bool conflict = false;
+                            for (const SpecMove &m : c.moves) {
+                                if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
+                                    conflict = true;
+                                    break;
+                                }
+                                const auto *ep = base_ext + m.e_off;
+                                for (u32 ei = 0; ei < m.e_len; ++ei) {
+                                    if (wave_stamp[ep[ei].first] == wave_epoch) {
+                                        conflict = true;
+                                        break;
+                                    }
+                                }
+                                if (conflict) { break; }
+                            }
+                            if (!conflict) {
+                                for (const SpecMove &m : c.moves) {
+                                    wave_stamp[m.from] = wave_epoch;
+                                    wave_stamp[m.to] = wave_epoch;
+                                    const auto *ep = base_ext + m.e_off;
+                                    for (u32 ei = 0; ei < m.e_len; ++ei) {
+                                        wave_stamp[ep[ei].first] = wave_epoch;
+                                    }
+                                }
+                                cand_batch.push_back(idx);
+                            } else {
+                                next_serial.push_back(idx);
+                            }
+                        }
+                        const size_t cb_sz = cand_batch.size();
+                        if (cb_sz < 256) {
+                            // Restore cand_batch into next_serial and finish serially
+                            next_serial.insert(next_serial.begin(), cand_batch.begin(), cand_batch.end());
+                            serial_queue.swap(next_serial);
+                            break;
+                        }
+                        if (verified.size() < cb_sz) { verified.resize(cb_sz); }
+                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                        for (size_t vi = 0; vi < cb_sz; ++vi) {
+                            const u32 idx = cand_batch[vi];
+                            verified[vi].idx = idx;
+                            primary.verify_chain_ro(all[idx], verified[vi]);
+                        }
+                        ++wave_epoch;
+                        commit_batch.clear();
+                        for (size_t vi = 0; vi < cb_sz; ++vi) {
+                            const auto &vc = verified[vi];
+                            const auto &c = all[vc.idx];
+                            if (!vc.ok) {
+                                retry.push_back(&c);
+                                continue;
+                            }
+                            bool conflict = false;
+                            for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                                const SpecMove &m = c.moves[mi];
+                                if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
+                                    conflict = true;
+                                    break;
+                                }
+                                for (const auto &[ed, ew] : vc.mv[mi].ext) {
+                                    (void)ew;
+                                    if (wave_stamp[ed] == wave_epoch) {
+                                        conflict = true;
+                                        break;
+                                    }
+                                }
+                                if (conflict) { break; }
+                            }
+                            if (!conflict) {
+                                for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                                    const SpecMove &m = c.moves[mi];
+                                    wave_stamp[m.from] = wave_epoch;
+                                    wave_stamp[m.to] = wave_epoch;
+                                    primary.touched_blocks[m.from] = 1;
+                                    primary.touched_blocks[m.to] = 1;
+                                    for (const auto &[ed, ew] : vc.mv[mi].ext) {
+                                        (void)ew;
+                                        wave_stamp[ed] = wave_epoch;
+                                    }
+                                }
+                                commit_batch.push_back(static_cast<u32>(vi));
+                                ++committed;
+                                gain += vc.gain;
+                                ++primary.diag[0][0];
+                            } else {
+                                next_serial.push_back(vc.idx);
+                            }
+                        }
+                        const size_t cm_sz = commit_batch.size();
+                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(cm_sz >= 256)
+                        for (size_t ci = 0; ci < cm_sz; ++ci) {
+                            const auto &vc = verified[commit_batch[ci]];
+                            const auto &c = all[vc.idx];
+                            for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                                primary.apply_verified_move(c.moves[mi], vc.mv[mi]);
+                            }
+                        }
+                        serial_queue.swap(next_serial);
+                        if (cm_sz < 256) { break; }
+                    }
+                }
+
+                u64 ser_touched = 0, ser_ok = 0, ser_fail = 0;
                 for (const u32 idx : serial_queue) {
                     const auto &c = all[idx];
                     if (primary.is_touched(c)) {
+                        ++ser_touched;
                         retry.push_back(&c);
                         continue;
                     }
                     f64 g_real = 0.0;
                     if (primary.replay(c, g_real)) {
                         ++committed;
+                        ++ser_ok;
                         gain += g_real;
                     } else {
+                        ++ser_fail;
                         retry.push_back(&c);
                     }
+                }
+                const f64 tp2_end = omp_get_wtime();
+                if (config.verbose && K >= 100000) {
+                    std::cout << "[chain-p2] tot=" << total_found << " sort=" << tp2_sort - tp2_0
+                              << "s sel=" << tp2_sel - tp2_sort << "s wave=" << tp2_wave - tp2_sel
+                              << "s(wb=" << wb_sz << ") ser=" << tp2_end - tp2_wave
+                              << "s(sq=" << serial_queue.size() << " tch=" << ser_touched
+                              << " ok=" << ser_ok << " fail=" << ser_fail << ") retry_in=" << retry.size() << std::endl;
                 }
                 for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
                 }
@@ -1619,6 +2366,9 @@ namespace HeiProMap {
                     std::vector<std::pair<partition_t, partition_t> > unique_pairs;
                     unique_pairs.reserve(retry.size());
                     for (const SpecChain *c : retry) {
+                        if (primary.touched_blocks[c->a] || p_manager.bweights[c->a] <= p_manager.get_lmin(c->a)) {
+                            continue;
+                        }
                         unique_pairs.emplace_back(c->a, c->b);
                     }
                     std::sort(unique_pairs.begin(), unique_pairs.end());
@@ -1636,13 +2386,40 @@ namespace HeiProMap {
                     std::vector<std::vector<SpecChain> > retry_found(n_threads);
                     const size_t n_cands = cand_edges.size();
 
+                    if (n_cands > 0) {
+                    bv_manager_t::FlatView retry_flat_bv;
+                    const bv_manager_t::FlatView *retry_fbv_ptr = nullptr;
+                    if (n_cands >= 256) {
+                        bv_manager.build_flat_view(retry_flat_bv, n_threads);
+                        retry_fbv_ptr = &retry_flat_bv;
+                    }
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
+                    for (u32 x = 0; x < K; ++x) {
+                        const weight_t bw = p_manager.bweights[x];
+                        const weight_t lm = p_manager.get_lmax(x);
+                        block_room[x].self = (bw < lm) ? (lm - bw) : 0;
+                    }
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
+                    for (u32 e = 0; e < K; ++e) {
+                        weight_t m1 = 0, m2 = 0;
+                        partition_t id1 = NO_ID;
+                        for (const auto *it = flat_q.row_begin(e), *end = flat_q.row_end(e); it != end; ++it) {
+                            const weight_t s = block_room[it->target].self;
+                            if (s > m1) { m2 = m1; m1 = s; id1 = it->target; }
+                            else if (s > m2) { m2 = s; }
+                        }
+                        block_room[e].max1 = m1;
+                        block_room[e].max2 = m2;
+                        block_room[e].id1 = id1;
+                    }
                     #pragma omp parallel num_threads(n_threads)
                     {
                         const int tid = omp_get_thread_num();
                         SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
                                                            d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
-                                                           &t_exts[tid], tid);
+                                                           &t_exts[tid], tid, &block_room, retry_fbv_ptr,
+                                                           primary.touched_blocks.data());
                         #pragma omp for schedule(dynamic, 128)
                         for (size_t i = 0; i < n_cands; ++i) {
                             const auto &[a, b] = cand_edges[i];
@@ -1652,6 +2429,7 @@ namespace HeiProMap {
                                 retry_found[tid].push_back(std::move(sc));
                             }
                         }
+                    }
                     }
 
                     std::vector<SpecChain> retry_all;
@@ -1707,10 +2485,6 @@ namespace HeiProMap {
                             ++retried_ok;
                             gain += rc.gain;
                         } else {
-                            for (const SpecMove &m : rc.moves) {
-                                wave_stamp[m.from] = wave_epoch;
-                                wave_stamp[m.to] = wave_epoch;
-                            }
                             r_serial.push_back(idx);
                         }
                     }
@@ -1734,6 +2508,11 @@ namespace HeiProMap {
                         }
                     }
                     for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
+                    if (config.verbose && K >= 100000) {
+                        std::cout << "[chain-retry] in=" << retry.size() << " cands=" << n_cands
+                                  << " found=" << total_rf << " rw=" << rw_sz << " rs=" << r_serial.size()
+                                  << " ok=" << retried_ok << std::endl;
+                    }
                 }
                 rolled_back = retry.size() - retried_ok;
                 const f64 t3 = omp_get_wtime();
