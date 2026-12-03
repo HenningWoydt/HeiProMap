@@ -283,11 +283,302 @@ namespace HeiProMap {
                 apply(c, from, to);
             }
 
-            f64 eval_scatter_part(const partition_t from, const partition_t to, const std::vector<vertex_t> &group) {
+            f64 eval_and_commit_scatter_part(const partition_t from, const partition_t to, const std::vector<vertex_t> &group) {
                 Candidate c;
                 c.group = group;
                 measure(from, c);
-                return delta(from, to, c);
+                const f64 d = delta(from, to, c);
+                apply(c, from, to);
+                return d;
+            }
+        };
+
+        // Lightweight thread-local worker (~8 KB) for read-only parallel scatter speculation.
+        // Replaces 8 full ScatterEngine copies (8 x QuotientRows + 8 x in_group(n) + 8 x locked(n)).
+        template<typename DistanceOracleT>
+        class ScatterWorker {
+            const graph_t &g;
+            const p_manager_t &pm;
+            const bv_manager_t &bv;
+            const typename Base::Quotient &shared_q;
+            const DistanceOracleT &oracle;
+            const WaverScatterRefinementConfiguration &cfg;
+            f64 alpha_end, beta_end, alpha_link, beta_link;
+
+            struct QDelta {
+                partition_t x;
+                partition_t y;
+                int64_t dw;
+            };
+
+            std::vector<partition_t> nbr_targets;
+            std::vector<std::vector<vertex_t>> groups;
+            std::vector<weight_t> group_weights;
+            std::vector<partition_t> targets;
+            std::vector<weight_t> room;
+            std::vector<f64> affinity;
+            std::vector<f64> best_affinity;
+            std::vector<size_t> order;
+            std::vector<std::vector<vertex_t>> parts;
+            std::vector<QDelta> q_overlay;
+            Ext part_ext;
+
+            weight_t eff_weight(const partition_t u, const partition_t v) const {
+                int64_t w = static_cast<int64_t>(shared_q.weight_const(u, v));
+                const partition_t lo = u < v ? u : v;
+                const partition_t hi = u < v ? v : u;
+                for (const auto &qd : q_overlay) {
+                    if (qd.x == lo && qd.y == hi) { w += qd.dw; break; }
+                }
+                return w > 0 ? static_cast<weight_t>(w) : 0;
+            }
+
+            void add_q_delta(const partition_t u, const partition_t v, const int64_t dw) {
+                if (dw == 0) { return; }
+                const partition_t lo = u < v ? u : v;
+                const partition_t hi = u < v ? v : u;
+                for (auto &qd : q_overlay) {
+                    if (qd.x == lo && qd.y == hi) {
+                        qd.dw += dw;
+                        return;
+                    }
+                }
+                q_overlay.push_back({lo, hi, dw});
+            }
+
+            void measure_part(const partition_t a, std::vector<vertex_t> &grp,
+                              Ext &ext, weight_t &weight_to_own, weight_t &grp_weight) const {
+                grp_weight = 0;
+                weight_to_own = 0;
+                if (g.uniform_v_weights) {
+                    grp_weight = static_cast<weight_t>(grp.size());
+                } else {
+                    for (const vertex_t u : grp) { grp_weight += g.v_weight(u); }
+                }
+                const bool use_bsearch = grp.size() > 16;
+                if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
+                auto in_grp = [&](const vertex_t v) {
+                    if (use_bsearch) { return std::binary_search(grp.begin(), grp.end(), v); }
+                    for (const vertex_t gv : grp) { if (gv == v) { return true; } }
+                    return false;
+                };
+                ext.clear();
+                for (const vertex_t u : grp) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        const partition_t d = pm[v];
+                        const weight_t w = g.edge_w(j);
+                        if (d == a) {
+                            if (!in_grp(v)) { weight_to_own += w; }
+                            continue;
+                        }
+                        if (!ext.empty() && ext.back().first == d) {
+                            ext.back().second += w;
+                        } else {
+                            ext.emplace_back(d, w);
+                        }
+                    }
+                }
+                if (ext.size() > 1) {
+                    std::sort(ext.begin(), ext.end(),
+                              [](const auto &x, const auto &y) { return x.first < y.first; });
+                    size_t wr = 0;
+                    for (size_t rd = 1; rd < ext.size(); ++rd) {
+                        if (ext[rd].first == ext[wr].first) {
+                            ext[wr].second += ext[rd].second;
+                        } else {
+                            ext[++wr] = ext[rd];
+                        }
+                    }
+                    ext.resize(wr + 1);
+                }
+            }
+
+            f64 delta_with_overlay(const partition_t A, const partition_t C,
+                                   const Ext &ext, const weight_t weight_to_A) const {
+                f64 d = 0.0;
+                bool pair_A_C_removed = false;
+                for (const auto &[D, w_g] : ext) {
+                    const weight_t w_A_D = eff_weight(A, D);
+                    if (w_A_D > 0 && w_A_D == w_g) {
+                        d += alpha_end + alpha_link * static_cast<f64>(oracle.get(A, D));
+                        if (D == C) { pair_A_C_removed = true; }
+                    }
+                    if (D != C) {
+                        if (eff_weight(C, D) == 0) {
+                            d -= alpha_end + alpha_link * static_cast<f64>(oracle.get(C, D));
+                        }
+                    }
+                }
+                if (weight_to_A > 0) {
+                    if (eff_weight(C, A) == 0 || pair_A_C_removed) {
+                        d -= alpha_end + alpha_link * static_cast<f64>(oracle.get(C, A));
+                    }
+                }
+                for (const auto &[D, w_g] : ext) {
+                    const f64 w = static_cast<f64>(w_g);
+                    if (D == C) {
+                        d += beta_end * w;
+                        d += beta_link * w * static_cast<f64>(oracle.get(A, C));
+                    } else {
+                        d += beta_link * w * (static_cast<f64>(oracle.get(A, D)) - static_cast<f64>(oracle.get(C, D)));
+                    }
+                }
+                if (weight_to_A > 0) {
+                    const f64 w = static_cast<f64>(weight_to_A);
+                    d -= beta_end * w;
+                    d -= beta_link * w * static_cast<f64>(oracle.get(C, A));
+                }
+                return d;
+            }
+
+        public:
+            using ScatterPart = typename ScatterEngine<DistanceOracleT>::ScatterPart;
+            using ScatterPlan = typename ScatterEngine<DistanceOracleT>::ScatterPlan;
+
+            ScatterWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
+                          const typename Base::Quotient &t_q, const DistanceOracleT &t_oracle,
+                          const WaverScatterRefinementConfiguration &t_cfg,
+                          const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl)
+                : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), oracle(t_oracle), cfg(t_cfg),
+                  alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl) {}
+
+            // Explore all quotient edges (a, b) of block a in a single boundary scan of a.
+            void explore_block(const partition_t a, std::vector<ScatterPlan> &out_plans) {
+                const auto &row_a = shared_q.neighbors_const(a);
+                const size_t n_nbr = row_a.size();
+                if (n_nbr == 0) { return; }
+
+                nbr_targets.resize(n_nbr);
+                for (size_t i = 0; i < n_nbr; ++i) { nbr_targets[i] = row_a[i].target; }
+                if (groups.size() < n_nbr) { groups.resize(n_nbr); }
+                for (size_t i = 0; i < n_nbr; ++i) { groups[i].clear(); }
+                group_weights.assign(n_nbr, 0);
+
+                // Collect all sender groups S_{a, b} in one pass over bv(a)
+                const size_t n_bv = bv.size(a);
+                for (size_t i = 0; i < n_bv; ++i) {
+                    const vertex_t u = bv.get(a, i);
+                    const weight_t vw = g.v_weight(u);
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t d = pm[g.edges_v[j]];
+                        if (d == a) { continue; }
+                        size_t slot = n_nbr;
+                        if (n_nbr <= 16) {
+                            for (size_t s = 0; s < n_nbr; ++s) {
+                                if (nbr_targets[s] == d) { slot = s; break; }
+                            }
+                        } else {
+                            const auto it = std::lower_bound(nbr_targets.begin(), nbr_targets.end(), d);
+                            if (it != nbr_targets.end() && *it == d) {
+                                slot = static_cast<size_t>(it - nbr_targets.begin());
+                            }
+                        }
+                        if (slot < n_nbr) {
+                            auto &grp = groups[slot];
+                            if (grp.empty() || grp.back() != u) {
+                                grp.push_back(u);
+                                group_weights[slot] += vw;
+                            }
+                        }
+                    }
+                }
+
+                const weight_t a_avail = pm.bweights[a] - pm.get_lmin(a);
+                for (size_t idx = 0; idx < n_nbr; ++idx) {
+                    const weight_t gw = group_weights[idx];
+                    if (gw == 0 || gw > a_avail) { continue; }
+                    const auto &grp = groups[idx];
+                    const partition_t b = nbr_targets[idx];
+
+                    targets.clear();
+                    targets.push_back(b);
+                    for (const auto &he : shared_q.neighbors_const(b)) {
+                        if (he.target != a) { targets.push_back(he.target); }
+                    }
+                    const size_t nt = targets.size();
+                    room.resize(nt);
+                    weight_t total_room = 0;
+                    for (size_t t = 0; t < nt; ++t) {
+                        const weight_t r = pm.bweights[targets[t]] < pm.get_lmax(targets[t])
+                                               ? (pm.get_lmax(targets[t]) - pm.bweights[targets[t]])
+                                               : 0;
+                        room[t] = r;
+                        total_room += r;
+                    }
+                    if (total_room < gw) { continue; }
+
+                    const size_t nv = grp.size();
+                    affinity.assign(nv * nt, 0.0);
+                    for (size_t i = 0; i < nv; ++i) {
+                        const vertex_t u = grp[i];
+                        f64 *row = &affinity[i * nt];
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const partition_t d = pm[g.edges_v[j]];
+                            for (size_t t = 0; t < nt; ++t) {
+                                if (targets[t] == d) {
+                                    row[t] += static_cast<f64>(g.edge_w(j));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    best_affinity.assign(nv, 0.0);
+                    for (size_t i = 0; i < nv; ++i) {
+                        for (size_t t = 0; t < nt; ++t) {
+                            best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]);
+                        }
+                    }
+                    order.resize(nv);
+                    for (size_t i = 0; i < nv; ++i) { order[i] = i; }
+                    std::stable_sort(order.begin(), order.end(),
+                                     [&](const size_t x, const size_t y) { return best_affinity[x] > best_affinity[y]; });
+
+                    if (parts.size() < nt) { parts.resize(nt); }
+                    for (size_t t = 0; t < nt; ++t) { parts[t].clear(); }
+
+                    bool feasible = true;
+                    for (const size_t i : order) {
+                        const weight_t vw = g.v_weight(grp[i]);
+                        size_t best = nt;
+                        for (size_t t = 0; t < nt; ++t) {
+                            if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
+                            if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
+                        }
+                        if (best == nt) { feasible = false; break; }
+                        room[best] -= vw;
+                        parts[best].push_back(grp[i]);
+                    }
+                    if (!feasible) { continue; }
+
+                    q_overlay.clear();
+                    ScatterPlan plan;
+                    plan.a = a;
+                    plan.b = b;
+                    plan.total_weight = gw;
+                    plan.gain = 0.0;
+
+                    for (size_t t = 0; t < nt; ++t) {
+                        if (parts[t].empty()) { continue; }
+                        weight_t w_own = 0, p_w = 0;
+                        measure_part(a, parts[t], part_ext, w_own, p_w);
+                        const partition_t to = targets[t];
+                        const f64 d = delta_with_overlay(a, to, part_ext, w_own);
+                        plan.gain += d;
+                        for (const auto &[nb, w] : part_ext) {
+                            add_q_delta(a, nb, -static_cast<int64_t>(w));
+                            if (nb != to) { add_q_delta(to, nb, static_cast<int64_t>(w)); }
+                        }
+                        if (w_own > 0) {
+                            add_q_delta(a, to, static_cast<int64_t>(w_own));
+                        }
+                        plan.parts.push_back(ScatterPart{to, std::move(parts[t]), {}, w_own, p_w});
+                    }
+                    if (plan.gain > cfg.min_gain) {
+                        out_plans.push_back(std::move(plan));
+                    }
+                }
             }
         };
 
@@ -314,47 +605,36 @@ namespace HeiProMap {
             }
 
             const u32 K = p_manager.get_k();
-            std::vector<ScatterEngine<DistanceOracleT>*> engines(n_threads);
-            for (int t = 0; t < n_threads; ++t) {
-                engines[t] = new ScatterEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                                                alpha_end, beta_end, alpha_link, beta_link, pool);
-            }
+            {
+            ScatterEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
+                                                  alpha_end, beta_end, alpha_link, beta_link, pool);
 
-            // Pre-build quotient rows so parallel access is read-only
-            for (u32 p = 0; p < K; ++p) {
-                engines[0]->get_quotient().neighbors(p);
-            }
+            // Build all quotient rows once in parallel; Phase 2 updates them incrementally across rounds.
+            engine.get_quotient().build_all_parallel(n_threads);
 
-            // Phase 1 candidate structures
-            using ScatterPart = typename ScatterEngine<DistanceOracleT>::ScatterPart;
             using ScatterPlan = typename ScatterEngine<DistanceOracleT>::ScatterPlan;
 
             std::vector<std::vector<ScatterPlan>> thread_plans(n_threads);
+            std::vector<u32> block_touched_stamp(K, 0);
+            u32 current_stamp = 0;
 
             f64 first_gain = 0.0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 for (int t = 0; t < n_threads; ++t) { thread_plans[t].clear(); }
 
-                // Phase 1: Parallel speculative exploration (0 coloring barriers)
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
-                for (u32 a = 0; a < K; ++a) {
-                    if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
-                        continue;
-                    }
+                // Phase 1: Parallel speculative exploration using lightweight read-only ScatterWorkers
+                #pragma omp parallel num_threads(n_threads)
+                {
                     const int tid = omp_get_thread_num();
-                    auto *eng = engines[tid];
-
-                    std::vector<partition_t> targets;
-                    for (const auto &he: engines[0]->get_quotient().neighbors(a)) {
-                        targets.push_back(he.target);
-                    }
-
-                    for (const partition_t b: targets) {
-                        if (engines[0]->get_quotient().weight(a, b) == 0) { continue; }
-                        ScatterPlan plan;
-                        if (eng->speculate_scatter(a, b, plan)) {
-                            thread_plans[tid].push_back(std::move(plan));
+                    ScatterWorker<DistanceOracleT> worker(g, p_manager, bv_manager, engine.get_quotient(),
+                                                          d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
+                    auto &local_plans = thread_plans[tid];
+                    #pragma omp for schedule(dynamic, 64)
+                    for (u32 a = 0; a < K; ++a) {
+                        if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                            continue;
                         }
+                        worker.explore_block(a, local_plans);
                     }
                 }
 
@@ -384,8 +664,7 @@ namespace HeiProMap {
                     const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
-                    std::vector<u32> block_touched_stamp(K, 0);
-                    u32 current_stamp = 1;
+                    ++current_stamp;
 
                     for (auto &plan : all_plans) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
@@ -431,11 +710,10 @@ namespace HeiProMap {
                         }
                         if (!vertices_ok) { continue; }
 
-                        // Apply the scatter moves serially via engines[0]
+                        // Apply the scatter moves serially via single engine (1 measure per part)
                         f64 actual_gain = 0.0;
                         for (auto &part : plan.parts) {
-                            actual_gain += engines[0]->eval_scatter_part(a, part.to, part.vertices);
-                            engines[0]->commit_scatter_part(a, part.to, part.vertices);
+                            actual_gain += engine.eval_and_commit_scatter_part(a, part.to, part.vertices);
                         }
 
                         if (actual_gain > config.min_gain) {
@@ -446,7 +724,7 @@ namespace HeiProMap {
                         } else {
                             // Rollback if gain degraded
                             for (size_t i = plan.parts.size(); i-- > 0;) {
-                                engines[0]->commit_scatter_part(plan.parts[i].to, a, plan.parts[i].vertices);
+                                engine.commit_scatter_part(plan.parts[i].to, a, plan.parts[i].vertices);
                             }
                         }
                     }
@@ -460,20 +738,9 @@ namespace HeiProMap {
                 if (committed == 0) { break; }
                 if (round == 0) { first_gain = round_gain; }
                 if (config.min_round_gain > 0.0 && round_gain < config.min_round_gain * first_gain) { break; }
-
-                // Synchronize engines quotient across threads for next round
-                if (round + 1 < config.max_rounds) {
-                    for (int t = 1; t < n_threads; ++t) {
-                        engines[t]->reset_quotient();
-                    }
-                }
             }
 
-            for (int t = 0; t < n_threads; ++t) {
-                if (engines[t]) {
-                    engines[t]->release_memory();
-                    delete engines[t];
-                }
+            engine.release_memory();
             }
             malloc_trim(0);
         }
