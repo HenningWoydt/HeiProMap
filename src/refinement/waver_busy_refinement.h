@@ -219,7 +219,7 @@ namespace HeiProMap {
                         #pragma omp parallel num_threads(n_threads)
                         {
                             std::vector<std::pair<weight_t, partition_t> > cand;
-                            std::vector<vertex_t> group;
+                            std::vector<std::vector<vertex_t> > cand_groups;
                             std::vector<std::pair<partition_t, weight_t> > ext;
                             std::vector<std::pair<vertex_t, uint32_t> > ext_nb;
                             std::vector<vertex_t> ext_nb_raw;
@@ -235,20 +235,32 @@ namespace HeiProMap {
                                 for (const auto &he : quotient.neighbors_const(a)) { cand.emplace_back(he.weight, he.target); }
                                 std::sort(cand.begin(), cand.end());
                                 if (cand.size() > busy.max_tries) { cand.resize(busy.max_tries); }
+                                const size_t nc = cand.size();
+                                if (nc == 0) { continue; }
+                                if (cand_groups.size() < nc) { cand_groups.resize(nc); }
+                                for (size_t ci = 0; ci < nc; ++ci) { cand_groups[ci].clear(); }
 
-                                u64 local_tried = 0;
-                                for (const auto &[w_ae, e] : cand) {
-                                    group.clear();
-                                    const size_t bn = bv.size(a);
-                                    for (size_t i = 0; i < bn; ++i) {
-                                        const vertex_t u = bv.get(a, i);
-                                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                            if (pm[g.edges_v[j]] == e) {
-                                                group.push_back(u);
+                                // Collect sender groups for all candidate neighbors of `a` in ONE pass over bv(a)
+                                const size_t bn = bv.size(a);
+                                for (size_t i = 0; i < bn; ++i) {
+                                    const vertex_t u = bv.get(a, i);
+                                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                        const partition_t nb = pm[g.edges_v[j]];
+                                        if (nb == a) { continue; }
+                                        for (size_t ci = 0; ci < nc; ++ci) {
+                                            if (cand[ci].second == nb) {
+                                                auto &grp = cand_groups[ci];
+                                                if (grp.empty() || grp.back() != u) { grp.push_back(u); }
                                                 break;
                                             }
                                         }
                                     }
+                                }
+
+                                u64 local_tried = 0;
+                                for (size_t ci = 0; ci < nc; ++ci) {
+                                    const partition_t e = cand[ci].second;
+                                    auto &group = cand_groups[ci];
                                     if (group.empty()) { continue; }
                                     std::sort(group.begin(), group.end());
 

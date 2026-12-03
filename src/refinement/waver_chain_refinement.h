@@ -878,14 +878,50 @@ namespace HeiProMap {
                                std::make_move_iterator(found[t].end()));
                     found[t].clear();
                 }
-                std::sort(all.begin(), all.end(), [](const SpecChain &x, const SpecChain &y) { return x.gain > y.gain; });
+                // Sort lightweight (gain, index) pairs in parallel instead of moving heavy SpecChain objects
+                std::vector<std::pair<f64, u32>> order(total_found);
                 f64 remaining = 0.0;
-                for (const auto &c : all) { remaining += c.gain; }
+                #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:remaining) if(total_found >= 16384)
+                for (size_t i = 0; i < total_found; ++i) {
+                    order[i] = {all[i].gain, static_cast<u32>(i)};
+                    remaining += all[i].gain;
+                }
+                auto cmp_ord = [](const std::pair<f64, u32> &x, const std::pair<f64, u32> &y) {
+                    return x.first > y.first;
+                };
+                if (n_threads > 1 && total_found >= 16384) {
+                    const size_t chunk = (total_found + n_threads - 1) / n_threads;
+                    #pragma omp parallel for schedule(static) num_threads(n_threads)
+                    for (int t = 0; t < n_threads; ++t) {
+                        const size_t lo = static_cast<size_t>(t) * chunk;
+                        const size_t hi = std::min(total_found, lo + chunk);
+                        if (lo < hi) { std::sort(order.begin() + lo, order.begin() + hi, cmp_ord); }
+                    }
+                    std::vector<std::pair<f64, u32>> tmp(total_found);
+                    size_t width = chunk;
+                    while (width < total_found) {
+                        const size_t num_pairs = (total_found + 2 * width - 1) / (2 * width);
+                        #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(num_pairs)))
+                        for (size_t p = 0; p < num_pairs; ++p) {
+                            const size_t lo = p * 2 * width;
+                            const size_t mid = std::min(total_found, lo + width);
+                            const size_t hi = std::min(total_found, lo + 2 * width);
+                            std::merge(order.begin() + lo, order.begin() + mid,
+                                       order.begin() + mid, order.begin() + hi,
+                                       tmp.begin() + lo, cmp_ord);
+                        }
+                        order.swap(tmp);
+                        width *= 2;
+                    }
+                } else {
+                    std::sort(order.begin(), order.end(), cmp_ord);
+                }
                 const f64 cutoff = config.gain_cutoff_fraction * remaining;
 
-                for (const auto &c : all) {
+                for (const auto &[g_val, idx] : order) {
                     if (remaining < cutoff) { break; }
-                    remaining -= c.gain;
+                    remaining -= g_val;
+                    const auto &c = all[idx];
                     if (primary.is_touched(c)) {
                         retry.push_back(&c);
                         continue;

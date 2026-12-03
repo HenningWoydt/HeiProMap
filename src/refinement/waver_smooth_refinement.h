@@ -315,14 +315,23 @@ namespace HeiProMap {
                 const u64 lo = std::min(x, y), hi = std::max(x, y);
                 return lo * static_cast<u64>(k) + hi + 1;
             };
-            auto dist = [&](const partition_t p, const partition_t q) -> f64 {
-                const int64_t dx = static_cast<int64_t>(p) % W - static_cast<int64_t>(q) % W;
-                const int64_t dy = static_cast<int64_t>(p) / W - static_cast<int64_t>(q) / W;
-                return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+            const u64 inv_W = (W >= 2)
+                                  ? static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(W) - 1) /
+                                                     static_cast<__uint128_t>(W))
+                                  : 0;
+            auto grid_xy = [W, inv_W](const partition_t p, int64_t &x, int64_t &y) {
+                if (__builtin_expect(W >= 2 && p < (partition_t{1} << 32), 1)) {
+                    const u64 ry = static_cast<u64>((static_cast<__uint128_t>(p) * inv_W) >> 64);
+                    y = static_cast<int64_t>(ry);
+                    x = static_cast<int64_t>(p) - y * W;
+                } else {
+                    y = static_cast<int64_t>(p) / W;
+                    x = static_cast<int64_t>(p) - y * W;
+                }
             };
 
-            // Build flat CSR of boundary vertices per block (avoids 8 * k = 6.9M std::vector allocations per level),
-            // then populate block_boundary and FastCutTable directly with zero std::unordered_map overhead.
+            // Build flat CSR of boundary vertices per block directly from tracker.connections(u)
+            // (avoids re-scanning g.edges_v twice and random-accessing p_manager.partition).
             std::vector<std::vector<vertex_t>> block_boundary(k);
             FastCutTable cut;
             {
@@ -337,13 +346,11 @@ namespace HeiProMap {
                         auto &local_cnt = thread_cnt[tid];
                         #pragma omp for schedule(static)
                         for (vertex_t u = 0; u < g.n; ++u) {
-                            const partition_t x = p_manager.partition[u];
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                if (p_manager.partition[g.edges_v[j]] != x) {
-                                    is_bnd[u] = 1;
-                                    ++local_cnt[x];
-                                    break;
-                                }
+                            const auto cv = tracker.connections(u);
+                            const size_t csz = cv.size();
+                            if (csz > 1 || (csz == 1 && cv[0].first != p_manager.partition[u])) {
+                                is_bnd[u] = 1;
+                                ++local_cnt[p_manager.partition[u]];
                             }
                         }
                     }
@@ -373,6 +380,7 @@ namespace HeiProMap {
                 }
 
                 // Populate block_boundary and collect unique (key(x, y), count) pairs (y > x) in parallel
+                // directly from tracker.connections(u) (1 cache line per vertex instead of scanning g.edges_v).
                 std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
                 #pragma omp parallel num_threads(n_threads)
                 {
@@ -387,11 +395,10 @@ namespace HeiProMap {
                         block_boundary[x].assign(bb_verts.begin() + beg, bb_verts.begin() + end);
                         for (size_t idx = beg; idx < end; ++idx) {
                             const vertex_t u = bb_verts[idx];
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const partition_t y = p_manager.partition[g.edges_v[j]];
+                            for (const auto &[y, cnt] : tracker.connections(u)) {
                                 if (y > x) {
                                     if (acc[y] == 0) dirty.push_back(y);
-                                    ++acc[y];
+                                    acc[y] += static_cast<int64_t>(cnt);
                                 }
                             }
                         }
@@ -426,6 +433,8 @@ namespace HeiProMap {
                 partition_t block = NO_ID;
                 int64_t count = 0;
                 int64_t cut_a = 0;
+                int64_t bx = 0;
+                int64_t by = 0;
                 f64 dist_a = 0.0;
             };
 
@@ -458,11 +467,14 @@ namespace HeiProMap {
 
                 // Phase 1: Parallel speculative exploration across all k blocks
                 const auto t_p1_start = clock::now();
-                #pragma omp parallel for schedule(dynamic, 16) num_threads(n_threads)
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (u32 a = 0; a < k; ++a) {
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
                     auto &bverts = block_boundary[a];
+                    if (bverts.empty()) continue;
+                    int64_t ax, ay;
+                    grid_xy(a, ax, ay);
 
                     for (size_t idx = 0; idx < bverts.size(); ++idx) {
                         const vertex_t u = bverts[idx];
@@ -472,27 +484,17 @@ namespace HeiProMap {
                             continue;
                         }
 
+                        // Read exact (block, count) directly from tracker.connections(u) (1 cache line vs scanning g.edges_v)
                         sc.around.clear();
                         int64_t to_a = 0;
                         int64_t max_foreign = 0;
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t c = p_manager.partition[g.edges_v[j]];
+                        for (const auto &[c, cnt] : tracker.connections(u)) {
+                            const int64_t icnt = static_cast<int64_t>(cnt);
                             if (c == a) {
-                                ++to_a;
-                                continue;
-                            }
-                            bool found = false;
-                            for (auto &e: sc.around) {
-                                if (e.block == c) {
-                                    ++e.count;
-                                    if (e.count > max_foreign) max_foreign = e.count;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                sc.around.push_back({c, 1, 0, 0.0});
-                                if (1 > max_foreign) max_foreign = 1;
+                                to_a = icnt;
+                            } else {
+                                if (icnt > max_foreign) max_foreign = icnt;
+                                sc.around.push_back({c, icnt, 0, 0, 0, 0.0});
                             }
                         }
                         if (sc.around.empty()) continue;
@@ -507,7 +509,9 @@ namespace HeiProMap {
 
                         for (auto &e: sc.around) {
                             e.cut_a = cut.get(key(a, e.block));
-                            e.dist_a = dist(a, e.block);
+                            grid_xy(e.block, e.bx, e.by);
+                            const int64_t dx = ax - e.bx, dy = ay - e.by;
+                            e.dist_a = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
                         }
 
                         f64 best_delta = -config.min_gain;
@@ -531,7 +535,9 @@ namespace HeiProMap {
                                 const int64_t before_a = other.cut_a, after_a = before_a - n_c;
                                 const int64_t before_b = cut.get(key(b, c)), after_b = before_b + n_c;
                                 pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                                delta += config.hop_weight * static_cast<f64>(n_c) * (dist(b, c) - other.dist_a);
+                                const int64_t dx = cand.bx - other.bx, dy = cand.by - other.by;
+                                const f64 d_bc = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+                                delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
                             }
                             delta += 2.0 * weights.message * static_cast<f64>(pairs);
 
@@ -565,24 +571,48 @@ namespace HeiProMap {
                 }
                 total_p1_ms += since(t_p1_start);
 
-                // Phase 2: Serial merge, sort by gain descending (most negative delta first), and commit
+                // Phase 2: Parallel sort + merge by gain descending (most negative delta first), and commit
                 const auto t_sort_start = clock::now();
-                std::vector<CandidateMove> all_candidates;
+                auto cmp_smooth = [](const CandidateMove &x, const CandidateMove &y) {
+                    return x.delta < y.delta; // smaller delta = larger gain
+                };
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
-                all_candidates.reserve(total_cands);
-                for (int t = 0; t < n_threads; ++t) {
-                    all_candidates.insert(all_candidates.end(),
-                                          std::make_move_iterator(t_sc[t].candidates.begin()),
-                                          std::make_move_iterator(t_sc[t].candidates.end()));
-                    t_sc[t].candidates.clear();
-                }
 
-                if (!all_candidates.empty()) {
-                    std::sort(all_candidates.begin(), all_candidates.end(),
-                              [](const CandidateMove &x, const CandidateMove &y) {
-                                  return x.delta < y.delta; // smaller delta = larger gain
-                              });
+                std::vector<CandidateMove> all_candidates;
+                if (total_cands > 0) {
+                    if (n_threads > 1 && total_cands >= 16384) {
+                        #pragma omp parallel for schedule(static) num_threads(n_threads)
+                        for (int t = 0; t < n_threads; ++t) {
+                            std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), cmp_smooth);
+                        }
+                        std::vector<std::vector<CandidateMove>> cur(n_threads);
+                        for (int t = 0; t < n_threads; ++t) cur[t] = std::move(t_sc[t].candidates);
+                        while (cur.size() > 1) {
+                            const size_t pairs = cur.size() / 2;
+                            const size_t next_sz = (cur.size() + 1) / 2;
+                            std::vector<std::vector<CandidateMove>> nxt(next_sz);
+                            #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(pairs)))
+                            for (size_t i = 0; i < pairs; ++i) {
+                                nxt[i].resize(cur[2 * i].size() + cur[2 * i + 1].size());
+                                std::merge(cur[2 * i].begin(), cur[2 * i].end(),
+                                           cur[2 * i + 1].begin(), cur[2 * i + 1].end(),
+                                           nxt[i].begin(), cmp_smooth);
+                            }
+                            if (cur.size() % 2 == 1) { nxt[next_sz - 1] = std::move(cur.back()); }
+                            cur = std::move(nxt);
+                        }
+                        all_candidates = std::move(cur[0]);
+                    } else {
+                        all_candidates.reserve(total_cands);
+                        for (int t = 0; t < n_threads; ++t) {
+                            all_candidates.insert(all_candidates.end(),
+                                                  std::make_move_iterator(t_sc[t].candidates.begin()),
+                                                  std::make_move_iterator(t_sc[t].candidates.end()));
+                            t_sc[t].candidates.clear();
+                        }
+                        std::sort(all_candidates.begin(), all_candidates.end(), cmp_smooth);
+                    }
                     total_sort_ms += since(t_sort_start);
 
                     const auto t_p2_start = clock::now();
@@ -625,25 +655,14 @@ namespace HeiProMap {
                         if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) continue;
                         if (p_manager.bweights[best] + w > p_manager.lmax[best]) continue;
 
-                        // Recompute around counts for exact cut table maintenance
+                        // Read exact around counts directly from tracker.connections(u)
                         sc0.around.clear();
                         int64_t to_a = 0;
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t c = p_manager.partition[g.edges_v[j]];
+                        for (const auto &[c, cnt] : tracker.connections(u)) {
                             if (c == a) {
-                                ++to_a;
-                                continue;
-                            }
-                            bool found = false;
-                            for (auto &e: sc0.around) {
-                                if (e.block == c) {
-                                    ++e.count;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                sc0.around.push_back({c, 1, 0, 0.0});
+                                to_a = static_cast<int64_t>(cnt);
+                            } else {
+                                sc0.around.push_back({c, static_cast<int64_t>(cnt), 0, 0, 0, 0.0});
                             }
                         }
 
