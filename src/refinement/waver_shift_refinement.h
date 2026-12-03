@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <omp.h>
 
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
@@ -60,26 +61,68 @@ namespace HeiProMap {
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
 
             // the quotient rows: block -> (block, hop cost per unit of distance)
-            std::vector<std::vector<vertex_t> > blk_verts(k);
-            for (vertex_t u = 0; u < g.n; ++u) { blk_verts[p_manager.partition[u]].push_back(u); }
+            // Built in parallel using a temporary flat CSR (freed immediately after).
             std::vector<std::vector<Row> > rows(k);
             {
-                std::vector<f64> acc(k, 0.0);
-                std::vector<partition_t> dirty;
-                for (partition_t x = 0; x < k; ++x) {
-                    for (const vertex_t u: blk_verts[x]) {
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t y = p_manager.partition[g.edges_v[j]];
-                            if (y == x) { continue; }
-                            if (acc[y] == 0.0) { dirty.push_back(y); }
-                            acc[y] += static_cast<f64>(g.edge_w(j));
+                const int n_threads = std::max(1, omp_get_max_threads());
+                std::vector<size_t> blk_offset(k + 1, 0);
+                std::vector<vertex_t> blk_verts(g.n);
+                {
+                    std::vector<std::vector<size_t> > thread_cnt(n_threads, std::vector<size_t>(k, 0));
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_cnt = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            ++local_cnt[p_manager.partition[u]];
                         }
                     }
-                    for (const partition_t y: dirty) {
-                        rows[x].push_back({y, alpha_link + beta_link * acc[y]});
-                        acc[y] = 0.0;
+                    size_t run = 0;
+                    for (partition_t x = 0; x < k; ++x) {
+                        blk_offset[x] = run;
+                        for (int t = 0; t < n_threads; ++t) {
+                            const size_t c = thread_cnt[t][x];
+                            thread_cnt[t][x] = run;
+                            run += c;
+                        }
                     }
-                    dirty.clear();
+                    blk_offset[k] = run;
+
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_off = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            blk_verts[local_off[p_manager.partition[u]]++] = u;
+                        }
+                    }
+                }
+
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    std::vector<f64> acc(k, 0.0);
+                    std::vector<partition_t> dirty;
+                    #pragma omp for schedule(dynamic, 64)
+                    for (partition_t x = 0; x < k; ++x) {
+                        const size_t beg = blk_offset[x], end = blk_offset[x + 1];
+                        for (size_t idx = beg; idx < end; ++idx) {
+                            const vertex_t u = blk_verts[idx];
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const partition_t y = p_manager.partition[g.edges_v[j]];
+                                if (y == x) { continue; }
+                                if (acc[y] == 0.0) { dirty.push_back(y); }
+                                acc[y] += static_cast<f64>(g.edge_w(j));
+                            }
+                        }
+                        rows[x].reserve(dirty.size());
+                        for (const partition_t y: dirty) {
+                            rows[x].push_back({y, alpha_link + beta_link * acc[y]});
+                            acc[y] = 0.0;
+                        }
+                        dirty.clear();
+                    }
                 }
             }
 
@@ -228,6 +271,7 @@ namespace HeiProMap {
             // relabel: the vertices and the weights of every block follow it to its new cell
             std::vector<weight_t> new_weights(k, 0);
             for (partition_t x = 0; x < k; ++x) { new_weights[pos[x]] = p_manager.bweights[x]; }
+            #pragma omp parallel for schedule(static) if(g.n >= 65536)
             for (vertex_t u = 0; u < g.n; ++u) { p_manager.partition[u] = pos[p_manager.partition[u]]; }
             for (partition_t x = 0; x < k; ++x) { p_manager.bweights[x] = new_weights[x]; }
         }
