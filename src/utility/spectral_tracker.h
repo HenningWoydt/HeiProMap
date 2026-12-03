@@ -36,6 +36,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -231,26 +234,78 @@ namespace HeiProMap {
                                 f64 alpha_end, f64 beta_end, f64 alpha_link, f64 beta_link) {
             HEIPROMAP_PROFILE_SCOPE("spectral", "SpectralTracker", "message_cost");
             const u64 k = oracle.current_k();
-            std::vector<std::pair<u64, f64> > pairs;
-            pairs.reserve(g.m);
-            for (vertex_t u = 0; u < g.n; ++u) {
-                const partition_t bu = part[u];
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const partition_t bv = part[g.edges_v[j]];
-                    if (bu != bv) pairs.emplace_back(static_cast<u64>(bu) * k + bv, static_cast<f64>(g.edge_w(j)));
+            int n_threads = 1;
+#ifdef _OPENMP
+            if (!omp_in_parallel() && g.n >= 16384) { n_threads = omp_get_max_threads(); }
+#endif
+            if (n_threads <= 1) {
+                std::vector<std::pair<u64, f64> > pairs;
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t bu = part[u];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t bv = part[g.edges_v[j]];
+                        if (bu != bv) pairs.emplace_back(static_cast<u64>(bu) * k + bv, static_cast<f64>(g.edge_w(j)));
+                    }
+                }
+                std::sort(pairs.begin(), pairs.end());
+
+                f64 cost = 0.0;
+                for (size_t i = 0; i < pairs.size();) {
+                    const u64 key = pairs[i].first;
+                    f64 S = 0.0;
+                    for (; i < pairs.size() && pairs[i].first == key; ++i) S += pairs[i].second;
+                    const f64 h = static_cast<f64>(oracle.get(static_cast<partition_t>(key / k), static_cast<partition_t>(key % k)));
+                    cost += alpha_end + beta_end * S + alpha_link * h + beta_link * h * S;
+                }
+                return cost;
+            }
+
+            // Parallel bucketed cut-edge aggregation: avoids pairs.reserve(g.m) and parallelizes scan + sort.
+            constexpr int B = 64;
+            std::vector<std::vector<std::vector<std::pair<u64, f64>>>> local_buckets(
+                n_threads, std::vector<std::vector<std::pair<u64, f64>>>(B));
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_b = local_buckets[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t bu = part[u];
+                    const int b_id = static_cast<int>((static_cast<u64>(bu) * 0x9E3779B97F4A7C15ULL) >> 58);
+                    auto &dst = my_b[b_id];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t bv = part[g.edges_v[j]];
+                        if (bu != bv) {
+                            dst.emplace_back(static_cast<u64>(bu) * k + bv, static_cast<f64>(g.edge_w(j)));
+                        }
+                    }
                 }
             }
-            std::sort(pairs.begin(), pairs.end());
 
-            f64 cost = 0.0;
-            for (size_t i = 0; i < pairs.size();) {
-                const u64 key = pairs[i].first;
-                f64 S = 0.0;
-                for (; i < pairs.size() && pairs[i].first == key; ++i) S += pairs[i].second;
-                const f64 h = static_cast<f64>(oracle.get(static_cast<partition_t>(key / k), static_cast<partition_t>(key % k)));
-                cost += alpha_end + beta_end * S + alpha_link * h + beta_link * h * S;
+            f64 total_cost = 0.0;
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) reduction(+:total_cost)
+            for (int b = 0; b < B; ++b) {
+                size_t sz = 0;
+                for (int t = 0; t < n_threads; ++t) { sz += local_buckets[t][b].size(); }
+                if (sz == 0) { continue; }
+                std::vector<std::pair<u64, f64>> merged;
+                merged.reserve(sz);
+                for (int t = 0; t < n_threads; ++t) {
+                    merged.insert(merged.end(), local_buckets[t][b].begin(), local_buckets[t][b].end());
+                    std::vector<std::pair<u64, f64>>().swap(local_buckets[t][b]);
+                }
+                std::sort(merged.begin(), merged.end());
+                f64 local_cost = 0.0;
+                for (size_t i = 0; i < merged.size();) {
+                    const u64 key = merged[i].first;
+                    f64 S = 0.0;
+                    for (; i < merged.size() && merged[i].first == key; ++i) { S += merged[i].second; }
+                    const f64 h = static_cast<f64>(oracle.get(static_cast<partition_t>(key / k), static_cast<partition_t>(key % k)));
+                    local_cost += alpha_end + beta_end * S + alpha_link * h + beta_link * h * S;
+                }
+                total_cost += local_cost;
             }
-            return cost;
+            return total_cost;
         }
 
     private:
@@ -409,6 +464,18 @@ namespace HeiProMap {
 
         f64 dot(const Vec &a, const Vec &b) const {
             const size_t n = n_;
+            if (n < kParallelMin) {
+                f64 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                size_t i = 0;
+                for (; i + 4 <= n; i += 4) {
+                    s0 += a[i] * b[i];
+                    s1 += a[i + 1] * b[i + 1];
+                    s2 += a[i + 2] * b[i + 2];
+                    s3 += a[i + 3] * b[i + 3];
+                }
+                for (; i < n; ++i) s0 += a[i] * b[i];
+                return (s0 + s1) + (s2 + s3);
+            }
             const size_t chunks = num_chunks(n);
             std::vector<f64> partial(chunks);
             #pragma omp parallel for num_threads(threads_for(n)) schedule(static)
@@ -433,6 +500,13 @@ namespace HeiProMap {
         void subtract_mean(Vec &v) const {
             if (n_ == 0) return;
             const size_t n = n_;
+            if (n < kParallelMin) {
+                f64 sum = 0.0;
+                for (size_t i = 0; i < n; ++i) sum += v[i];
+                const f64 mean = sum / static_cast<f64>(n);
+                for (size_t i = 0; i < n; ++i) v[i] -= mean;
+                return;
+            }
             const size_t chunks = num_chunks(n);
             std::vector<f64> partial(chunks);
             #pragma omp parallel for num_threads(threads_for(n)) schedule(static)
@@ -452,6 +526,10 @@ namespace HeiProMap {
         // y += a * x
         void axpy(Vec &y, const f64 a, const Vec &x) const {
             const size_t n = n_;
+            if (n < kParallelMin) {
+                for (size_t i = 0; i < n; ++i) y[i] += a * x[i];
+                return;
+            }
             #pragma omp parallel for num_threads(threads_for(n)) schedule(static)
             for (size_t i = 0; i < n; ++i) y[i] += a * x[i];
         }
@@ -459,6 +537,10 @@ namespace HeiProMap {
         // y *= a
         void scale(Vec &y, const f64 a) const {
             const size_t n = n_;
+            if (n < kParallelMin) {
+                for (size_t i = 0; i < n; ++i) y[i] *= a;
+                return;
+            }
             #pragma omp parallel for num_threads(threads_for(n)) schedule(static)
             for (size_t i = 0; i < n; ++i) y[i] *= a;
         }
@@ -708,6 +790,75 @@ namespace HeiProMap {
             }
         }
 
+        // Solves (L + delta*I) x_k = b_k in place for 3 vectors at once, streaming the Cholesky factor f once instead of 3x.
+        static void cholesky_solve_3(const f64 * __restrict__ f, const size_t n, Vec &x0_v, Vec &x1_v, Vec &x2_v) {
+            f64 * __restrict__ x0 = x0_v.get_ptr();
+            f64 * __restrict__ x1 = x1_v.get_ptr();
+            f64 * __restrict__ x2 = x2_v.get_ptr();
+            // Forward solve: L y = b
+            for (size_t i = 0; i < n; ++i) {
+                const f64 * __restrict__ fi = f + i * n;
+                size_t k = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd(), a2 = _mm256_setzero_pd();
+                for (; k + 3 < i; k += 4) {
+                    const __m256d fv = _mm256_loadu_pd(fi + k);
+                    a0 = _mm256_fmadd_pd(fv, _mm256_loadu_pd(x0 + k), a0);
+                    a1 = _mm256_fmadd_pd(fv, _mm256_loadu_pd(x1 + k), a1);
+                    a2 = _mm256_fmadd_pd(fv, _mm256_loadu_pd(x2 + k), a2);
+                }
+                f64 b0[4], b1[4], b2[4];
+                _mm256_storeu_pd(b0, a0);
+                _mm256_storeu_pd(b1, a1);
+                _mm256_storeu_pd(b2, a2);
+                f64 s0 = x0[i] - ((b0[0] + b0[1]) + (b0[2] + b0[3]));
+                f64 s1 = x1[i] - ((b1[0] + b1[1]) + (b1[2] + b1[3]));
+                f64 s2 = x2[i] - ((b2[0] + b2[1]) + (b2[2] + b2[3]));
+#else
+                f64 s0 = x0[i], s1 = x1[i], s2 = x2[i];
+#endif
+                for (; k < i; ++k) {
+                    const f64 fik = fi[k];
+                    s0 -= fik * x0[k];
+                    s1 -= fik * x1[k];
+                    s2 -= fik * x2[k];
+                }
+                const f64 inv_fii = 1.0 / fi[i];
+                x0[i] = s0 * inv_fii;
+                x1[i] = s1 * inv_fii;
+                x2[i] = s2 * inv_fii;
+            }
+            // Backward solve: L^T x = y
+            for (size_t i = n; i-- > 0;) {
+                const f64 inv_fii = 1.0 / f[i * n + i];
+                const f64 v0 = x0[i] * inv_fii;
+                const f64 v1 = x1[i] * inv_fii;
+                const f64 v2 = x2[i] * inv_fii;
+                x0[i] = v0;
+                x1[i] = v1;
+                x2[i] = v2;
+                const f64 * __restrict__ fi = f + i * n;
+                size_t k = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                const __m256d vv0 = _mm256_set1_pd(v0);
+                const __m256d vv1 = _mm256_set1_pd(v1);
+                const __m256d vv2 = _mm256_set1_pd(v2);
+                for (; k + 3 < i; k += 4) {
+                    const __m256d fv = _mm256_loadu_pd(fi + k);
+                    _mm256_storeu_pd(x0 + k, _mm256_fnmadd_pd(fv, vv0, _mm256_loadu_pd(x0 + k)));
+                    _mm256_storeu_pd(x1 + k, _mm256_fnmadd_pd(fv, vv1, _mm256_loadu_pd(x1 + k)));
+                    _mm256_storeu_pd(x2 + k, _mm256_fnmadd_pd(fv, vv2, _mm256_loadu_pd(x2 + k)));
+                }
+#endif
+                for (; k < i; ++k) {
+                    const f64 fik = fi[k];
+                    x0[k] -= fik * v0;
+                    x1[k] -= fik * v1;
+                    x2[k] -= fik * v2;
+                }
+            }
+        }
+
         // Buffer for Cholesky factorization to avoid repeated heap allocation across local splits
         std::vector<f64> cholesky_buffer_;
 
@@ -805,13 +956,54 @@ namespace HeiProMap {
             }
 
             for (int r = 0; r < kCoarseRounds; ++r) {
-                for (auto &xk: X) {
-                    cholesky_solve(f, n, xk);
-                    subtract_mean(xk);
-                }
+                cholesky_solve_3(f, n, X[0], X[1], X[2]);
+                for (auto &xk: X) { subtract_mean(xk); }
                 orthonormalise(static_cast<u64>(r));
             }
-            rayleigh_ritz(CompactCsr(g, smoothing_.threads), deg);
+            // Direct Rayleigh-Ritz on CSRGraph without allocating CompactCsr (for small dense_solve graphs)
+            {
+                HEIPROMAP_PROFILE_SCOPE("spectral", "SpectralTracker", "rayleigh_ritz");
+                const size_t s = X.size();
+                std::vector<Vec> LX = make_vecs(s, n);
+                const f64 *x0 = X[0].get_ptr(), *x1 = X[1].get_ptr(), *x2 = X[2].get_ptr();
+                f64 *y0 = LX[0].get_ptr(), *y1 = LX[1].get_ptr(), *y2 = LX[2].get_ptr();
+                for (size_t u = 0; u < n; ++u) {
+                    const f64 du = deg[u];
+                    f64 s0 = du * x0[u], s1 = du * x1[u], s2 = du * x2[u];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const f64 wj = static_cast<f64>(g.edge_w(j));
+                        const vertex_t v = g.edges_v[j];
+                        s0 -= wj * x0[v];
+                        s1 -= wj * x1[v];
+                        s2 -= wj * x2[v];
+                    }
+                    y0[u] = s0;
+                    y1[u] = s1;
+                    y2[u] = s2;
+                }
+                std::vector<f64> B(s * s);
+                for (size_t i = 0; i < s; ++i)
+                    for (size_t j = i; j < s; ++j) B[i * s + j] = B[j * s + i] = dot(X[i], LX[j]);
+                std::vector<f64> V;
+                small_sym_eig(s, B, V);
+                std::vector<size_t> ord(s);
+                std::iota(ord.begin(), ord.end(), static_cast<size_t>(0));
+                for (size_t i = 1; i < s; ++i) {
+                    for (size_t j = i; j > 0; --j) {
+                        const size_t a = ord[j], b = ord[j - 1];
+                        const f64 ea = B[a * s + a], eb = B[b * s + b];
+                        if (!(ea < eb || (ea == eb && a < b))) break;
+                        std::swap(ord[j], ord[j - 1]);
+                    }
+                }
+                for (size_t r = 0; r < n; ++r) {
+                    const f64 rx0 = x0[r], rx1 = x1[r], rx2 = x2[r];
+                    for (size_t k = 0; k < s; ++k) {
+                        LX[k][r] = rx0 * V[0 * s + ord[k]] + rx1 * V[1 * s + ord[k]] + rx2 * V[2 * s + ord[k]];
+                    }
+                }
+                X.swap(LX);
+            }
             orthonormalise(0x5EEDu);
         }
     };
