@@ -94,6 +94,13 @@ namespace HeiProMap {
             int tid = -1;
         };
 
+        struct BlockRoom {
+            weight_t self = 0;
+            weight_t max1 = 0;
+            weight_t max2 = 0;
+            partition_t id1 = NO_ID;
+        };
+
         struct DeltaMove {
             vertex_t u;
             weight_t w;
@@ -281,38 +288,112 @@ namespace HeiProMap {
                 return false;
             }
 
+            // Fast two-pointer exact delta using quotient.neighbors_const + reciprocal grid_xy
+            partition_t ce_grid_W = 1;
+            u64 ce_inv_W = 0;
+            inline void ce_grid_xy(const partition_t id, partition_t &x, partition_t &y) const {
+                if (__builtin_expect(ce_grid_W >= 2 && id < (partition_t{1} << 32), 1)) {
+                    y = static_cast<partition_t>((static_cast<__uint128_t>(id) * ce_inv_W) >> 64);
+                    x = id - y * ce_grid_W;
+                } else {
+                    y = id / ce_grid_W;
+                    x = id - y * ce_grid_W;
+                }
+            }
+
+            f64 fast_delta(const partition_t A, const partition_t C, Candidate &cand) const {
+                if (cand.ext.size() > 1) {
+                    std::sort(cand.ext.begin(), cand.ext.end(),
+                              [](const auto &x, const auto &y) { return x.first < y.first; });
+                }
+                partition_t ax, ay, cx, cy;
+                ce_grid_xy(A, ax, ay);
+                ce_grid_xy(C, cx, cy);
+                auto gdist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
+                    return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
+                };
+                const auto &row_A = quotient.neighbors_const(A);
+                const auto &row_C = quotient.neighbors_const(C);
+                const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
+                size_t ra_i = 0, rc_i = 0;
+                f64 d = 0.0;
+                bool pair_A_C_removed = false;
+                bool c_in_ext = false;
+                for (const auto &[D, w] : cand.ext) {
+                    partition_t dx, dy;
+                    ce_grid_xy(D, dx, dy);
+                    const f64 h_ad = gdist(ax, ay, dx, dy);
+                    while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
+                    const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
+                    if (w_A_D > 0 && w_A_D == w) {
+                        d += alpha_end + this->alpha_link * h_ad;
+                        if (D == C) { pair_A_C_removed = true; }
+                    }
+                    if (D == C) {
+                        c_in_ext = true;
+                        d += (beta_end + this->beta_link * h_ad) * static_cast<f64>(w);
+                    } else {
+                        while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
+                        const f64 h_cd = gdist(cx, cy, dx, dy);
+                        if (rc_i >= rc_sz || row_C[rc_i].target != D) {
+                            d -= alpha_end + this->alpha_link * h_cd;
+                        }
+                        d += this->beta_link * static_cast<f64>(w) * (h_ad - h_cd);
+                    }
+                }
+                if (cand.weight_to_own > 0) {
+                    const f64 h_ca = gdist(cx, cy, ax, ay);
+                    const f64 w = static_cast<f64>(cand.weight_to_own);
+                    const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                    if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }
+                    d -= (beta_end + this->beta_link * h_ca) * w;
+                }
+                return d;
+            }
+
+            void init_fast_grid() {
+                ce_grid_W = this->oracle.current_W();
+                if (ce_grid_W >= 2) {
+                    ce_inv_W = static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(ce_grid_W) - 1) /
+                                                static_cast<__uint128_t>(ce_grid_W));
+                }
+            }
+
             bool replay(const SpecChain &sc, f64 &total, std::vector<DeltaMove> *out_moves = nullptr) {
                 if (is_touched(sc)) {
                     ++diag[1][1];
                     return false;
                 }
-                replay_chain.clear();
                 total = 0.0;
                 bool ok = true;
                 int reason = 0;
                 int tb = 0;
+                size_t applied_cnt = 0;
                 for (const SpecMove &m: sc.moves) {
                     for (const vertex_t u: m.group) { if (pm.partition[u] != m.from) { ok = false; reason = 1; break; } }
                     if (!ok) { break; }
-                    replay_cand.group = m.group;
+                    replay_cand.group.assign(m.group.begin(), m.group.end());
                     measure(m.from, replay_cand);
                     if (pm.bweights[m.from] - replay_cand.weight < pm.get_lmin(m.from)) { ok = false; reason = 2; break; }
-                    total += this->delta(m.from, m.to, replay_cand);
+                    total += fast_delta(m.from, m.to, replay_cand);
                     apply(replay_cand, m.from, m.to);
-                    for (const vertex_t u: m.group) { locked[u] = 1; }
-                    replay_chain.push_back(Move{m.group, m.from, m.to});
+                    ++applied_cnt;
                 }
                 if (ok) {
-                    for (const Move &m: replay_chain) {
-                        if (pm.bweights[m.to] > pm.get_lmax(m.to) || pm.bweights[m.from] > pm.get_lmax(m.from)) { ok = false; reason = 3; break; }
+                    for (size_t i = 0; i < applied_cnt; ++i) {
+                        const SpecMove &m = sc.moves[i];
+                        if (pm.bweights[m.to] > pm.get_lmax(m.to) || pm.bweights[m.from] > pm.get_lmax(m.from)) {
+                            ok = false; reason = 3; break;
+                        }
                     }
                 }
-                const int r = finish(replay_chain, ok, total, cfg.min_gain);
-                if (ok && r <= 0) { reason = 4; }
+                const bool keep = ok && total > cfg.min_gain;
+                if (ok && !keep) { reason = 4; }
                 ++diag[reason][tb];
-                if (r > 0) {
+                if (keep) {
                     ++epoch;
-                    for (const Move &m: replay_chain) {
+                    for (size_t i = 0; i < applied_cnt; ++i) {
+                        const SpecMove &m = sc.moves[i];
                         touched_blocks[m.from] = touched_blocks[m.to] = 1;
                         if (out_moves) {
                             for (const vertex_t u: m.group) {
@@ -320,8 +401,16 @@ namespace HeiProMap {
                             }
                         }
                     }
+                    return true;
                 }
-                return r > 0;
+                // Undo applied moves in reverse order without copying Move vectors
+                for (size_t i = applied_cnt; i-- > 0;) {
+                    const SpecMove &m = sc.moves[i];
+                    replay_cand.group.assign(m.group.begin(), m.group.end());
+                    measure(m.to, replay_cand);
+                    apply(replay_cand, m.to, m.from);
+                }
+                return false;
             }
         };
 
@@ -338,6 +427,7 @@ namespace HeiProMap {
             const p_manager_t &base_pm;
             const bv_manager_t &bv;
             const FlatView &base_q;
+            const std::vector<BlockRoom> *base_room;
             const DistanceOracleT &oracle;
             const WaverChainRefinementConfiguration &cfg;
             const f64 alpha_end, beta_end, alpha_link, beta_link;
@@ -790,16 +880,34 @@ namespace HeiProMap {
                 // skip scanning bv(from) and measuring all groups completely.
                 if (last) {
                     bool any_room = false;
-                    for (const auto &he : q_neighbors(from)) {
-                        const partition_t e = he.target;
-                        if (base_pm.get_lmax(e) - bweight(e) >= over) { any_room = true; break; }
-                        for (const auto &hn : q_neighbors(e)) {
-                            if (hn.target != from && base_pm.get_lmax(hn.target) - bweight(hn.target) >= over) {
+                    if (base_room) {
+                        // First check the ~2 blocks in delta_bw that lost weight (gained extra room)
+                        for (const auto &[blk, dbw] : delta_bw) {
+                            if (blk != from && dbw < 0 && base_pm.get_lmax(blk) - (base_pm.bweights[blk] + dbw) >= over) {
                                 any_room = true;
                                 break;
                             }
                         }
-                        if (any_room) { break; }
+                        if (!any_room) {
+                            for (const auto &he : q_neighbors(from)) {
+                                const partition_t e = he.target;
+                                const BlockRoom &br = (*base_room)[e];
+                                const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
+                                if (br.self >= over || r_nbr >= over) { any_room = true; break; }
+                            }
+                        }
+                    } else {
+                        for (const auto &he : q_neighbors(from)) {
+                            const partition_t e = he.target;
+                            if (base_pm.get_lmax(e) - bweight(e) >= over) { any_room = true; break; }
+                            for (const auto &hn : q_neighbors(e)) {
+                                if (hn.target != from && base_pm.get_lmax(hn.target) - bweight(hn.target) >= over) {
+                                    any_room = true;
+                                    break;
+                                }
+                            }
+                            if (any_room) { break; }
+                        }
                     }
                     if (!any_room) { return false; }
                 }
@@ -931,8 +1039,9 @@ namespace HeiProMap {
                        const WaverChainRefinementConfiguration &t_cfg,
                        const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl,
                        std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
-                       const int t_tid = -1)
-                : g(t_g), base_pm(t_pm), bv(t_bv), base_q(t_q), oracle(t_oracle), cfg(t_cfg),
+                       const int t_tid = -1,
+                       const std::vector<BlockRoom> *t_room = nullptr)
+                : g(t_g), base_pm(t_pm), bv(t_bv), base_q(t_q), base_room(t_room), oracle(t_oracle), cfg(t_cfg),
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl),
                   can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0),
                   ext_arena(t_ext_arena), worker_tid(t_tid) {
@@ -964,6 +1073,14 @@ namespace HeiProMap {
                 bnd_ext_data.clear();
 
                 for (size_t vi = 0; vi < nb; ++vi) {
+                    if (vi + 4 < nb) {
+                        const vertex_t pu = bnd_verts[vi + 4];
+                        __builtin_prefetch(&g.neighborhoods[pu]);
+                    }
+                    if (vi + 2 < nb) {
+                        const vertex_t pu = bnd_verts[vi + 2];
+                        __builtin_prefetch(&g.edges_v[g.neighborhoods[pu]]);
+                    }
                     const vertex_t u = bnd_verts[vi];
                     const u32 vi32 = static_cast<u32>(vi);
                     const weight_t uw = g.v_weight(u);
@@ -1193,10 +1310,12 @@ namespace HeiProMap {
             {
             ChainEngine<DistanceOracleT> primary(g, p_manager, bv_manager, d_oracle, config,
                                                  alpha_end, beta_end, alpha_link, beta_link, pool);
+            primary.init_fast_grid();
 
             f64 first_gain = 0.0;
             std::vector<std::vector<SpecChain> > found(n_threads);
             std::vector<std::vector<std::pair<partition_t, weight_t> > > t_exts(n_threads);
+            std::vector<BlockRoom> block_room(K);
             std::vector<u32> wave_stamp(K, 0);
             u32 wave_epoch = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
@@ -1206,6 +1325,25 @@ namespace HeiProMap {
                     HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "build_q");
                     primary.get_quotient().build_all_parallel(n_threads);
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
+                    for (u32 x = 0; x < K; ++x) {
+                        const weight_t bw = p_manager.bweights[x];
+                        const weight_t lm = p_manager.get_lmax(x);
+                        block_room[x].self = (bw < lm) ? (lm - bw) : 0;
+                    }
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
+                    for (u32 e = 0; e < K; ++e) {
+                        weight_t m1 = 0, m2 = 0;
+                        partition_t id1 = NO_ID;
+                        for (const auto *it = flat_q.row_begin(e), *end = flat_q.row_end(e); it != end; ++it) {
+                            const weight_t s = block_room[it->target].self;
+                            if (s > m1) { m2 = m1; m1 = s; id1 = it->target; }
+                            else if (s > m2) { m2 = s; }
+                        }
+                        block_room[e].max1 = m1;
+                        block_room[e].max2 = m2;
+                        block_room[e].id1 = id1;
+                    }
                 }
                 primary.reset_touched();
                 for (int t = 0; t < n_threads; ++t) {
@@ -1221,7 +1359,7 @@ namespace HeiProMap {
                     const int tid = omp_get_thread_num();
                     SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
                                                        d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
-                                                       &t_exts[tid], tid);
+                                                       &t_exts[tid], tid, &block_room);
                     auto &local_found = found[tid];
                     #pragma omp for schedule(dynamic, 128)
                     for (u32 a = 0; a < K; ++a) {

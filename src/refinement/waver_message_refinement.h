@@ -550,15 +550,18 @@ namespace HeiProMap {
                 return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
             };
 
+            struct BlockRoom {
+                weight_t self = 0;
+                weight_t max1 = 0;
+                weight_t max2 = 0;
+                partition_t id1 = NO_ID;
+            };
             std::vector<u64> last_touched(k, 0);
             std::vector<char> touched_prev(k, 0);
             std::vector<char> near_touched(k, 0);
             std::vector<u64> block_mod_stamp(k, 0);
             u64 wave_stamp_epoch = 0;
-            std::vector<weight_t> block_slack(k, 0);
-            std::vector<weight_t> max1_nbr_slack(k, 0);
-            std::vector<weight_t> max2_nbr_slack(k, 0);
-            std::vector<partition_t> max1_nbr_id(k, NO_ID);
+            std::vector<BlockRoom> block_room(k);
             typename QuotientRows::FlatView flat_q;
             std::vector<u32> wave_batch;
             std::vector<u32> conflict_queue;
@@ -601,14 +604,14 @@ namespace HeiProMap {
                 for (partition_t X = 0; X < k; ++X) {
                     const weight_t bw = p_manager.bweights[X];
                     const weight_t lm = p_manager.get_lmax(X);
-                    block_slack[X] = (bw < lm) ? (lm - bw) : 0;
+                    block_room[X].self = (bw < lm) ? (lm - bw) : 0;
                 }
                 #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
                 for (partition_t B = 0; B < k; ++B) {
                     weight_t m1 = 0, m2 = 0;
                     partition_t id1 = NO_ID;
                     for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
-                        const weight_t s = block_slack[it->target];
+                        const weight_t s = block_room[it->target].self;
                         if (s > m1) {
                             m2 = m1;
                             m1 = s;
@@ -617,11 +620,11 @@ namespace HeiProMap {
                             m2 = s;
                         }
                     }
-                    max1_nbr_slack[B] = m1;
-                    max2_nbr_slack[B] = m2;
-                    max1_nbr_id[B] = id1;
+                    block_room[B].max1 = m1;
+                    block_room[B].max2 = m2;
+                    block_room[B].id1 = id1;
                 }
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) reduction(+:n_pairs, n_no_move, n_scans, n_no_room, n_evaluated, n_cands)
+                #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads) reduction(+:n_pairs, n_no_move, n_scans, n_no_room, n_evaluated, n_cands)
                 for (partition_t A = 0; A < k; ++A) {
                     const weight_t bw_A = p_manager.bweights[A];
                     const weight_t lmin_A = p_manager.get_lmin(A);
@@ -634,9 +637,9 @@ namespace HeiProMap {
                     if (r_sz == 0) { continue; }
 
                     auto max_room_for = [&](const partition_t B) -> weight_t {
-                        const weight_t r0 = block_slack[B];
-                        const weight_t r1 = (max1_nbr_id[B] != A) ? max1_nbr_slack[B] : max2_nbr_slack[B];
-                        return r1 > r0 ? r1 : r0;
+                        const BlockRoom &br = block_room[B];
+                        const weight_t r1 = (br.id1 != A) ? br.max1 : br.max2;
+                        return r1 > br.self ? r1 : br.self;
                     };
                     auto may_move = [&](const partition_t B) -> bool {
                         return max_room_for(B) >= min_vw;
@@ -678,6 +681,7 @@ namespace HeiProMap {
                     sc.bnd_ext_data.clear();
 
                     for (size_t vi = 0; vi < nb; ++vi) {
+                        prefetch_ahead(g, p_manager, vi, nb, [&](const size_t at) { return sc.bnd_verts[at]; });
                         const vertex_t u = sc.bnd_verts[vi];
                         const u32 vi32 = static_cast<u32>(vi);
                         const u32 ext_beg = static_cast<u32>(sc.bnd_ext_data.size());
@@ -722,17 +726,9 @@ namespace HeiProMap {
                     }
                     sc.bnd_ext_off[nb] = static_cast<u32>(sc.bnd_ext_data.size());
 
-                    // Precompute coordinates and distances for row_A ONCE per block A
-                    partition_t ax, ay;
-                    grid_xy(A, ax, ay);
-                    sc.row_x.resize(r_sz);
-                    sc.row_y.resize(r_sz);
-                    sc.row_h.resize(r_sz);
-                    for (size_t s = 0; s < r_sz; ++s) {
-                        grid_xy(row_A[s].target, sc.row_x[s], sc.row_y[s]);
-                        sc.row_h[s] = grid_dist(ax, ay, sc.row_x[s], sc.row_y[s]);
-                    }
-                    sc.slot_w.assign(r_sz, 0);
+                    // Lazily precompute coordinates and distances for row_A on first fitting group of block A
+                    partition_t ax = 0, ay = 0;
+                    bool row_coords_ready = false;
 
                     // Track only the single best move out of block A across all active targets B
                     partition_t best_A_C = NO_ID;
@@ -760,6 +756,18 @@ namespace HeiProMap {
                             continue;
                         }
                         ++n_evaluated;
+                        if (!row_coords_ready) {
+                            grid_xy(A, ax, ay);
+                            sc.row_x.resize(r_sz);
+                            sc.row_y.resize(r_sz);
+                            sc.row_h.resize(r_sz);
+                            for (size_t s = 0; s < r_sz; ++s) {
+                                grid_xy(row_A[s].target, sc.row_x[s], sc.row_y[s]);
+                                sc.row_h[s] = grid_dist(ax, ay, sc.row_x[s], sc.row_y[s]);
+                            }
+                            sc.slot_w.assign(r_sz, 0);
+                            row_coords_ready = true;
+                        }
 
                         // Accumulate slot_w[0..r_sz-1] purely in L1 cache, and compute exact weight_to_A
                         weight_t weight_to_A = 0;
@@ -842,7 +850,7 @@ namespace HeiProMap {
                         f64 best_delta = best_A_delta;
 
                         auto try_candidate = [&](const partition_t C) {
-                            if (C == A || block_slack[C] < group_weight) { return; }
+                            if (C == A || block_room[C].self < group_weight) { return; }
                             ++n_cands;
 
                             partition_t cx, cy;
@@ -890,12 +898,13 @@ namespace HeiProMap {
 
                         // Use precomputed max1/max2_nbr_slack to skip scanning flat_q.row(B) when <= 1 neighbor fits!
                         try_candidate(B);
-                        if (max1_nbr_slack[B] >= group_weight) {
-                            if (max2_nbr_slack[B] < group_weight) {
-                                try_candidate(max1_nbr_id[B]);
+                        const BlockRoom &br_B = block_room[B];
+                        if (br_B.max1 >= group_weight) {
+                            if (br_B.max2 < group_weight) {
+                                try_candidate(br_B.id1);
                             } else {
                                 for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
-                                    if (it->target != A && block_slack[it->target] >= group_weight) {
+                                    if (it->target != A && block_room[it->target].self >= group_weight) {
                                         flat_q.prefetch(it->target);
                                     }
                                 }
