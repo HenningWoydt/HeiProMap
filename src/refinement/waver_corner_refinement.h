@@ -117,6 +117,10 @@ namespace HeiProMap {
                     const f64 x2 = x * x;
                     return x2 * x2 * x2;
                 }
+                if (cfg.power == 4.0) {
+                    const f64 x2 = x * x;
+                    return x2 * x2;
+                }
                 return std::pow(x, cfg.power);
             };
             const auto compute_load_fn = [&](const u32 p) -> f64 {
@@ -125,76 +129,6 @@ namespace HeiProMap {
             const auto omega_fn = [&](const u32 p) -> f64 {
                 return cfg.weights ? (*cfg.weights)[p] : 1.0;
             };
-
-            // Thread-local accumulation for initial graph statistics
-            std::vector<std::unordered_map<u64, s64>> thread_pair_weight(n_threads);
-            std::vector<std::vector<weight_t>> thread_bw(n_threads, std::vector<weight_t>(K, 0));
-            std::vector<std::vector<f64>> thread_internal(n_threads, std::vector<f64>(K, 0.0));
-            std::vector<std::vector<f64>> thread_cutw(n_threads, std::vector<f64>(K, 0.0));
-
-            #pragma omp parallel num_threads(n_threads)
-            {
-                const int tid = omp_get_thread_num();
-                auto &lpw = thread_pair_weight[tid];
-                auto &lbw = thread_bw[tid];
-                auto &lint = thread_internal[tid];
-                auto &lcut = thread_cutw[tid];
-
-                #pragma omp for schedule(static)
-                for (vertex_t u = 0; u < g.n; ++u) {
-                    const partition_t a = part[u];
-                    lbw[a] += g.v_weight(u);
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const vertex_t v = g.edges_v[j];
-                        const partition_t b = part[v];
-                        const f64 w = static_cast<f64>(g.edge_w(j));
-                        if (b == a) {
-                            lint[a] += 0.5 * w;
-                        } else {
-                            lcut[a] += w;
-                            if (a < b) {
-                                lpw[static_cast<u64>(a) * K + b] += static_cast<s64>(g.edge_w(j));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Merge thread accumulations
-            #pragma omp parallel for schedule(static) num_threads(n_threads)
-            for (u32 p = 0; p < K; ++p) {
-                for (int t = 0; t < n_threads; ++t) {
-                    bw[p] += thread_bw[t][p];
-                    internal[p] += thread_internal[t][p];
-                    cutw[p] += thread_cutw[t][p];
-                }
-            }
-            std::unordered_map<u64, s64> pair_weight;
-            for (int t = 0; t < n_threads; ++t) {
-                for (const auto &[k, w]: thread_pair_weight[t]) {
-                    pair_weight[k] += w;
-                }
-                thread_pair_weight[t].clear();
-            }
-
-            for (const auto &[k, w]: pair_weight) {
-                const u32 a = static_cast<u32>(k / K), b = static_cast<u32>(k % K);
-                const f64 m = smooth_fn(w);
-                msgsum[a] += m;
-                msgsum[b] += m;
-                adj[a].push_back(b);
-                adj[b].push_back(a);
-                adjw[a].push_back(w);
-                adjw[b].push_back(w);
-            }
-            pair_weight.clear();
-
-            f64 current_objective = 0.0;
-            #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:current_objective)
-            for (u32 p = 0; p < K; ++p) {
-                load[p] = compute_load_fn(p);
-                current_objective += omega_fn(p) * powl_fn(load[p]);
-            }
 
             // Phase 1 candidate structures
             struct CandidateMove {
@@ -211,6 +145,46 @@ namespace HeiProMap {
             AlignedArray<vertex_t> member_verts;
             member_verts.initialize(g.n);
 
+            auto build_member_csr = [&]() {
+                std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &lc = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        lc[part[u]]++;
+                    }
+                }
+                size_t prefix = 0;
+                for (u32 p = 0; p < K; ++p) {
+                    member_offsets[p] = prefix;
+                    u32 tot = 0;
+                    for (int t = 0; t < n_threads; ++t) {
+                        const u32 c = thread_counts[t][p];
+                        thread_counts[t][p] = static_cast<u32>(prefix + tot);
+                        tot += c;
+                    }
+                    prefix += tot;
+                }
+                member_offsets[K] = prefix;
+
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &offsets = thread_counts[tid];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) {
+                        const partition_t p = part[u];
+                        member_verts[offsets[p]++] = u;
+                    }
+                }
+            };
+
+            // Build CSR of vertices per block first, then compute all block stats + adj/adjw in parallel
+            // (eliminates 9 std::unordered_map<u64, s64>s and serial merging).
+            build_member_csr();
+
             struct ThreadScratch {
                 std::vector<partition_t> blocks;
                 std::vector<s64> counts;
@@ -226,6 +200,48 @@ namespace HeiProMap {
                 t_scratch[t].wa.assign(K, 0);
                 t_scratch[t].wc.assign(K, 0);
                 t_scratch[t].dmsg.assign(K, 0.0);
+            }
+
+            f64 current_objective = 0.0;
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) reduction(+:current_objective)
+            for (u32 a = 0; a < K; ++a) {
+                const int tid = omp_get_thread_num();
+                auto &sc = t_scratch[tid];
+                sc.blocks.clear();
+                weight_t loc_bw = 0;
+                f64 loc_int = 0.0, loc_cut = 0.0;
+                const size_t beg = member_offsets[a], end = member_offsets[a + 1];
+                for (size_t mi = beg; mi < end; ++mi) {
+                    const vertex_t u = member_verts[mi];
+                    loc_bw += g.v_weight(u);
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t b = part[g.edges_v[j]];
+                        const s64 ew = static_cast<s64>(g.edge_w(j));
+                        if (b == a) {
+                            loc_int += 0.5 * static_cast<f64>(ew);
+                        } else {
+                            loc_cut += static_cast<f64>(ew);
+                            if (sc.counts[b] == 0) { sc.blocks.push_back(b); }
+                            sc.counts[b] += ew;
+                        }
+                    }
+                }
+                bw[a] = loc_bw;
+                internal[a] = loc_int;
+                cutw[a] = loc_cut;
+                adj[a].reserve(sc.blocks.size());
+                adjw[a].reserve(sc.blocks.size());
+                f64 loc_msg = 0.0;
+                for (const partition_t b : sc.blocks) {
+                    const s64 w = sc.counts[b];
+                    sc.counts[b] = 0;
+                    adj[a].push_back(static_cast<u32>(b));
+                    adjw[a].push_back(w);
+                    loc_msg += smooth_fn(w);
+                }
+                msgsum[a] = loc_msg;
+                load[a] = compute_load_fn(a);
+                current_objective += omega_fn(a) * powl_fn(load[a]);
             }
 
             const auto change_pair = [&](const u32 a, const u32 b, const s64 delta, std::vector<u32> &touched) {
@@ -347,64 +363,7 @@ namespace HeiProMap {
             u64 total_moves = 0;
             for (u64 round = 0; round < cfg.max_rounds; ++round) {
                 const f64 before_round = current_objective;
-                std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &lc = thread_counts[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        lc[part[u]]++;
-                    }
-                }
-                size_t prefix = 0;
-                for (u32 p = 0; p < K; ++p) {
-                    member_offsets[p] = prefix;
-                    u32 tot = 0;
-                    for (int t = 0; t < n_threads; ++t) {
-                        const u32 c = thread_counts[t][p];
-                        thread_counts[t][p] = prefix + tot;
-                        tot += c;
-                    }
-                    prefix += tot;
-                }
-                member_offsets[K] = prefix;
-
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &offsets = thread_counts[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        const partition_t p = part[u];
-                        member_verts[offsets[p]++] = u;
-                    }
-                }
-
-                f64 swap_cutoff = 1e300;
-                if (cfg.swap_top < 1.0) {
-                    std::vector<f64> sample;
-                    ThreadScratch &sc0 = t_scratch[0];
-                    std::vector<partition_t> blocks_seen;
-                    for (vertex_t u = 0; u < g.n; u += 8) {
-                        const partition_t a = part[u];
-                        const weight_t uw = g.v_weight(u);
-                        blocks_seen.clear();
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t c = part[g.edges_v[j]];
-                            if (c == a || std::find(blocks_seen.begin(), blocks_seen.end(), c) != blocks_seen.end()) continue;
-                            blocks_seen.push_back(c);
-                            if (bw[c] + uw <= lmax && bw[a] - uw > 0) continue;
-                            const f64 d = eval_move_fn(u, a, c, sc0);
-                            sample.push_back(d / before_round);
-                        }
-                    }
-                    if (sample.size() >= 100) {
-                        const size_t k = std::min(sample.size() - 1, static_cast<size_t>(cfg.swap_top * static_cast<f64>(sample.size())));
-                        std::nth_element(sample.begin(), sample.begin() + static_cast<std::ptrdiff_t>(k), sample.end());
-                        swap_cutoff = sample[k];
-                    }
-                }
+                if (round > 0) { build_member_csr(); }
 
                 const u32 limit = std::max<u32>(1, static_cast<u32>(std::ceil(cfg.top_fraction * static_cast<f64>(K))));
                 std::vector<bool> pe_active(K, true);
