@@ -194,7 +194,7 @@ namespace HeiProMap {
                 return it != row.end() && it->target == y ? it->weight : 0;
             }
 
-            void build_all_parallel(const int n_threads) {
+            void build_all_parallel(const int n_threads, const bv_manager_t::FlatView *flat_bv = nullptr) {
                 const partition_t k = rows.size();
                 if (n_threads <= 1 || k < 256) {
                     for (partition_t x = 0; x < k; ++x) {
@@ -212,12 +212,20 @@ namespace HeiProMap {
                     for (partition_t x = 0; x < k; ++x) {
                         if (valid[x]) { continue; }
                         local_tmp.clear();
-                        local_bnd.clear();
-                        for (const vertex_t u : bv->boundary(x)) { local_bnd.push_back(u); }
-                        const size_t nb = local_bnd.size();
+                        const vertex_t *bptr = nullptr;
+                        size_t nb = 0;
+                        if (flat_bv) {
+                            bptr = flat_bv->begin(x);
+                            nb = flat_bv->size(x);
+                        } else {
+                            local_bnd.clear();
+                            for (const vertex_t u : bv->boundary(x)) { local_bnd.push_back(u); }
+                            bptr = local_bnd.data();
+                            nb = local_bnd.size();
+                        }
                         for (size_t bi = 0; bi < nb; ++bi) {
-                            prefetch_ahead(*g, *pm, bi, nb, [&](const size_t at) { return local_bnd[at]; });
-                            const vertex_t u = local_bnd[bi];
+                            prefetch_ahead(*g, *pm, bi, nb, [&](const size_t at) { return bptr[at]; });
+                            const vertex_t u = bptr[bi];
                             for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                                 const partition_t d = (*pm)[g->edges_v[j]];
                                 if (d == x) { continue; }
@@ -513,9 +521,11 @@ namespace HeiProMap {
             {
             QuotientRows quotient;
             quotient.initialize(g, p_manager, bv_manager, k);
+            bv_manager_t::FlatView flat_bv;
+            bv_manager.build_flat_view(flat_bv, n_threads);
 
-            // Pre-build all quotient rows in parallel so Phase 1 is purely read-only
-            quotient.build_all_parallel(n_threads);
+            // Pre-build all quotient rows in parallel using flat_bv (chases linked list only ONCE for iter 0!)
+            quotient.build_all_parallel(n_threads, &flat_bv);
 
             struct ThreadScratch {
                 std::vector<std::vector<u32>> groups;
@@ -618,6 +628,7 @@ namespace HeiProMap {
                 // Phase 1: Parallel exploration and candidate collection across all k blocks
                 {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase1");
+                if (iter > 0) { bv_manager.build_flat_view(flat_bv, n_threads); }
                 quotient.build_flat_view(flat_q, n_threads);
                 #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
                 for (partition_t X = 0; X < k; ++X) {
@@ -684,24 +695,22 @@ namespace HeiProMap {
                     if (sc.groups.size() < r_sz) { sc.groups.resize(r_sz); }
                     for (size_t a_i = 0; a_i < n_act; ++a_i) { sc.groups[sc.active_targets[a_i].second].clear(); }
 
-                    // Single DRAM pass over bv_manager.boundary(A): build all active groups AND L1-cached
-                    // slot-indexed external summaries + total own-block weight (zero intra-block bnd_verts scans!).
+                    // Single DRAM pass over flat_bv(A): zero linked-list pointer chasing!
                     ++n_scans;
-                    sc.bnd_verts.clear();
-                    for (const vertex_t u : bv_manager.boundary(A)) { sc.bnd_verts.push_back(u); }
-                    const size_t nb = sc.bnd_verts.size();
+                    const vertex_t *bnd_ptr = flat_bv.begin(A);
+                    const size_t nb = flat_bv.size(A);
                     if (nb == 0) { continue; }
                     if (!g.uniform_v_weights) {
                         sc.bnd_vweight.resize(nb);
-                        for (size_t vi = 0; vi < nb; ++vi) { sc.bnd_vweight[vi] = g.v_weight(sc.bnd_verts[vi]); }
+                        for (size_t vi = 0; vi < nb; ++vi) { sc.bnd_vweight[vi] = g.v_weight(bnd_ptr[vi]); }
                     }
                     sc.bnd_own_total.resize(nb);
                     sc.bnd_ext_off.resize(nb + 1);
                     sc.bnd_ext_data.clear();
 
                     for (size_t vi = 0; vi < nb; ++vi) {
-                        prefetch_ahead(g, p_manager, vi, nb, [&](const size_t at) { return sc.bnd_verts[at]; });
-                        const vertex_t u = sc.bnd_verts[vi];
+                        prefetch_ahead(g, p_manager, vi, nb, [&](const size_t at) { return bnd_ptr[at]; });
+                        const vertex_t u = bnd_ptr[vi];
                         const u32 vi32 = static_cast<u32>(vi);
                         const u32 ext_beg = static_cast<u32>(sc.bnd_ext_data.size());
                         sc.bnd_ext_off[vi] = ext_beg;
@@ -806,8 +815,8 @@ namespace HeiProMap {
                             }
                         }
                         if (gsz == 2) {
-                            const vertex_t u0 = sc.bnd_verts[group[0]];
-                            const vertex_t u1 = sc.bnd_verts[group[1]];
+                            const vertex_t u0 = bnd_ptr[group[0]];
+                            const vertex_t u1 = bnd_ptr[group[1]];
                             for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
                                 if (g.edges_v[j] == u1) {
                                     weight_to_A -= 2 * g.edge_w(j);
@@ -817,7 +826,7 @@ namespace HeiProMap {
                         } else if (gsz >= 3) {
                             sc.bnd_sorted.resize(gsz);
                             for (size_t gi = 0; gi < gsz; ++gi) {
-                                sc.bnd_sorted[gi] = {sc.bnd_verts[group[gi]], 0};
+                                sc.bnd_sorted[gi] = {bnd_ptr[group[gi]], 0};
                             }
                             const bool use_bs = (gsz > 16);
                             if (use_bs) {
@@ -964,7 +973,7 @@ namespace HeiProMap {
                         cand.e_off = static_cast<u32>(sc.cand_exts.size());
                         cand.e_len = static_cast<u32>(sc.best_A_exts.size());
                         cand.tid = tid;
-                        for (const u32 vi : win_grp) { sc.cand_verts.push_back(sc.bnd_verts[vi]); }
+                        for (const u32 vi : win_grp) { sc.cand_verts.push_back(bnd_ptr[vi]); }
                         sc.cand_exts.insert(sc.cand_exts.end(), sc.best_A_exts.begin(), sc.best_A_exts.end());
                         sc.local_moves.push_back(cand);
                     }

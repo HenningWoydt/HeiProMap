@@ -440,6 +440,7 @@ namespace HeiProMap {
             const graph_t &g;
             const p_manager_t &base_pm;
             const bv_manager_t &bv;
+            const bv_manager_t::FlatView *flat_bv;
             const FlatView &base_q;
             const std::vector<BlockRoom> *base_room;
             const DistanceOracleT &oracle;
@@ -651,23 +652,39 @@ namespace HeiProMap {
                 weights.assign(nn, 0);
                 if (nn == 0) { return; }
 
-                ej_bnd_verts.clear();
                 const bool check_lock = has_moved_from(x);
-                for (const vertex_t u : bv.boundary(x)) {
-                    if (check_lock && is_locked(u)) { continue; }
-                    ej_bnd_verts.push_back(u);
+                const vertex_t *bptr = nullptr;
+                size_t nb = 0;
+                if (flat_bv && !check_lock) {
+                    bptr = flat_bv->begin(x);
+                    nb = flat_bv->size(x);
+                } else {
+                    ej_bnd_verts.clear();
+                    if (flat_bv) {
+                        const vertex_t *fp = flat_bv->begin(x);
+                        const size_t fn = flat_bv->size(x);
+                        for (size_t i = 0; i < fn; ++i) {
+                            if (!is_locked(fp[i])) { ej_bnd_verts.push_back(fp[i]); }
+                        }
+                    } else {
+                        for (const vertex_t u : bv.boundary(x)) {
+                            if (check_lock && is_locked(u)) { continue; }
+                            ej_bnd_verts.push_back(u);
+                        }
+                    }
+                    bptr = ej_bnd_verts.data();
+                    nb = ej_bnd_verts.size();
                 }
-                const size_t nb = ej_bnd_verts.size();
                 for (size_t bi = 0; bi < nb; ++bi) {
-                    if (bi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[ej_bnd_verts[bi + 6]]); }
-                    if (bi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[ej_bnd_verts[bi + 3]]]); }
+                    if (bi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[bptr[bi + 6]]); }
+                    if (bi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[bptr[bi + 3]]]); }
                     if (bi + 1 < nb) {
-                        const vertex_t pu = ej_bnd_verts[bi + 1];
+                        const vertex_t pu = bptr[bi + 1];
                         for (size_t pj = g.neighborhoods[pu]; pj < g.neighborhoods[pu + 1]; ++pj) {
                             __builtin_prefetch(&base_pm[g.edges_v[pj]]);
                         }
                     }
-                    const vertex_t u = ej_bnd_verts[bi];
+                    const vertex_t u = bptr[bi];
                     const weight_t uw = g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const partition_t d = part_of(g.edges_v[j]);
@@ -1119,8 +1136,9 @@ namespace HeiProMap {
                        const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl,
                        std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
                        const int t_tid = -1,
-                       const std::vector<BlockRoom> *t_room = nullptr)
-                : g(t_g), base_pm(t_pm), bv(t_bv), base_q(t_q), base_room(t_room), oracle(t_oracle), cfg(t_cfg),
+                       const std::vector<BlockRoom> *t_room = nullptr,
+                       const bv_manager_t::FlatView *t_flat_bv = nullptr)
+                : g(t_g), base_pm(t_pm), bv(t_bv), flat_bv(t_flat_bv), base_q(t_q), base_room(t_room), oracle(t_oracle), cfg(t_cfg),
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl),
                   can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0),
                   ext_arena(t_ext_arena), worker_tid(t_tid) {
@@ -1143,24 +1161,32 @@ namespace HeiProMap {
                 for (size_t i = 0; i < nn; ++i) { outer_idx_groups[i].clear(); }
                 outer_weights.assign(nn, 0);
 
-                bnd_verts.clear();
-                for (const vertex_t u : bv.boundary(a)) { bnd_verts.push_back(u); }
-                const size_t nb = bnd_verts.size();
+                const vertex_t *bptr = nullptr;
+                size_t nb = 0;
+                if (flat_bv) {
+                    bptr = flat_bv->begin(a);
+                    nb = flat_bv->size(a);
+                } else {
+                    bnd_verts.clear();
+                    for (const vertex_t u : bv.boundary(a)) { bnd_verts.push_back(u); }
+                    bptr = bnd_verts.data();
+                    nb = bnd_verts.size();
+                }
                 if (nb == 0) { return; }
                 bnd_own_total.resize(nb);
                 bnd_ext_off.resize(nb + 1);
                 bnd_ext_data.clear();
 
                 for (size_t vi = 0; vi < nb; ++vi) {
-                    if (vi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[bnd_verts[vi + 6]]); }
-                    if (vi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[bnd_verts[vi + 3]]]); }
+                    if (vi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[bptr[vi + 6]]); }
+                    if (vi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[bptr[vi + 3]]]); }
                     if (vi + 1 < nb) {
-                        const vertex_t pu = bnd_verts[vi + 1];
+                        const vertex_t pu = bptr[vi + 1];
                         for (size_t pj = g.neighborhoods[pu]; pj < g.neighborhoods[pu + 1]; ++pj) {
                             __builtin_prefetch(&base_pm[g.edges_v[pj]]);
                         }
                     }
-                    const vertex_t u = bnd_verts[vi];
+                    const vertex_t u = bptr[vi];
                     const u32 vi32 = static_cast<u32>(vi);
                     const weight_t uw = g.v_weight(u);
                     const u32 ext_beg = static_cast<u32>(bnd_ext_data.size());
@@ -1246,8 +1272,8 @@ namespace HeiProMap {
                         }
                     }
                     if (gsz == 2) {
-                        const vertex_t u0 = bnd_verts[idx_grp[0]];
-                        const vertex_t u1 = bnd_verts[idx_grp[1]];
+                        const vertex_t u0 = bptr[idx_grp[0]];
+                        const vertex_t u1 = bptr[idx_grp[1]];
                         for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
                             if (g.edges_v[j] == u1) {
                                 spec_first.weight_to_own -= 2 * g.edge_w(j);
@@ -1256,7 +1282,7 @@ namespace HeiProMap {
                         }
                     } else if (gsz >= 3) {
                         bnd_sorted.resize(gsz);
-                        for (size_t gi = 0; gi < gsz; ++gi) { bnd_sorted[gi] = {bnd_verts[idx_grp[gi]], 0}; }
+                        for (size_t gi = 0; gi < gsz; ++gi) { bnd_sorted[gi] = {bptr[idx_grp[gi]], 0}; }
                         const bool use_bs = (gsz > 16);
                         if (use_bs) {
                             std::sort(bnd_sorted.begin(), bnd_sorted.end(),
@@ -1320,7 +1346,7 @@ namespace HeiProMap {
                         top_cand[slot].ext.swap(spec_first.ext);
                         top_cand[slot].group.clear();
                         top_cand[slot].group.reserve(idx_grp.size());
-                        for (const u32 vi : idx_grp) { top_cand[slot].group.push_back(bnd_verts[vi]); }
+                        for (const u32 vi : idx_grp) { top_cand[slot].group.push_back(bptr[vi]); }
                     }
                 }
 
@@ -1397,8 +1423,11 @@ namespace HeiProMap {
                 const f64 t0 = omp_get_wtime();
                 typename Base::Quotient::FlatView flat_q;
                 {
+                bv_manager_t::FlatView flat_bv;
+                {
                     HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "build_q");
-                    primary.get_quotient().build_all_parallel(n_threads);
+                    bv_manager.build_flat_view(flat_bv, n_threads);
+                    primary.get_quotient().build_all_parallel(n_threads, &flat_bv);
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
                     #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
                     for (u32 x = 0; x < K; ++x) {
@@ -1425,7 +1454,6 @@ namespace HeiProMap {
                     found[t].clear();
                     t_exts[t].clear();
                 }
-                const f64 t1 = omp_get_wtime();
 
                 {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase1");
@@ -1434,17 +1462,19 @@ namespace HeiProMap {
                     const int tid = omp_get_thread_num();
                     SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
                                                        d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
-                                                       &t_exts[tid], tid, &block_room);
+                                                       &t_exts[tid], tid, &block_room, &flat_bv);
                     auto &local_found = found[tid];
                     #pragma omp for schedule(dynamic, 128)
                     for (u32 a = 0; a < K; ++a) {
-                        if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                        if (flat_bv.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
                             continue;
                         }
                         worker.explore_block(a, local_found);
                     }
                 }
                 }
+                } // free flat_bv immediately after phase1
+                const f64 t1 = t0;
                 const f64 t2 = omp_get_wtime();
                 u64 committed = 0, rolled_back = 0;
                 f64 gain = 0.0;

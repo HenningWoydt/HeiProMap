@@ -146,6 +146,35 @@ namespace HeiProMap {
             return View(this, id);
         }
 
+        // Compact read-only flat CSR snapshot of all block boundary lists.
+        // Eliminates dependent linked-list pointer chasing (m_next[u]) during read-only Phase 1 scans.
+        struct FlatView {
+            std::vector<u32> off;
+            std::vector<vertex_t> verts;
+
+            inline const vertex_t *begin(const partition_t x) const { return verts.data() + off[x]; }
+            inline const vertex_t *end(const partition_t x) const { return verts.data() + off[x + 1]; }
+            inline size_t size(const partition_t x) const { return off[x + 1] - off[x]; }
+        };
+
+        void build_flat_view(FlatView &fv, const int n_threads) const {
+            fv.off.resize(m_k + 1);
+            fv.off[0] = 0;
+            for (partition_t x = 0; x < m_k; ++x) {
+                fv.off[x + 1] = fv.off[x] + static_cast<u32>(m_count[x]);
+            }
+            fv.verts.resize(fv.off[m_k]);
+            #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads) if(m_k >= 4096 && n_threads > 1)
+            for (partition_t x = 0; x < m_k; ++x) {
+                vertex_t *dst = fv.verts.data() + fv.off[x];
+                vertex_t curr = m_head[x];
+                while (curr != NO_VERTEX) {
+                    *dst++ = curr;
+                    curr = m_next[curr];
+                }
+            }
+        }
+
         partition_t get_k() const {
             return m_k;
         }
