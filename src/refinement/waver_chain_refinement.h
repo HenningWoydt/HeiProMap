@@ -305,12 +305,13 @@ namespace HeiProMap {
         template<typename DistanceOracleT>
         class SpecWorker {
             using QuotientRows = Base::Quotient;
+            using FlatView = typename QuotientRows::FlatView;
             using Entry = QuotientRows::Entry;
 
             const graph_t &g;
             const p_manager_t &base_pm;
             const bv_manager_t &bv;
-            const QuotientRows &base_q;
+            const FlatView &base_q;
             const DistanceOracleT &oracle;
             const WaverChainRefinementConfiguration &cfg;
             const f64 alpha_end, beta_end, alpha_link, beta_link;
@@ -405,19 +406,30 @@ namespace HeiProMap {
                 delta_bw.emplace_back(x, d);
             }
 
-            inline const std::vector<Entry> &q_neighbors(const partition_t x) const {
+            struct RowSpan {
+                const Entry *ptr;
+                size_t len;
+                inline const Entry *begin() const { return ptr; }
+                inline const Entry *end() const { return ptr + len; }
+                inline size_t size() const { return len; }
+                inline const Entry &operator[](const size_t i) const { return ptr[i]; }
+            };
+
+            inline RowSpan q_neighbors(const partition_t x) const {
                 if (__builtin_expect(n_mod_rows > 0, 0)) {
                     for (size_t i = 0; i < n_mod_rows; ++i) {
-                        if (mod_rows[i].first == x) { return mod_rows[i].second; }
+                        if (mod_rows[i].first == x) {
+                            return RowSpan{mod_rows[i].second.data(), mod_rows[i].second.size()};
+                        }
                     }
                 }
-                return base_q.neighbors_const(x);
+                return RowSpan{base_q.row_begin(x), base_q.row_size(x)};
             }
 
             inline weight_t q_weight(const partition_t x, const partition_t y) const {
-                const auto &row = q_neighbors(x);
-                const auto it = std::lower_bound(row.begin(), row.end(), y,
-                                                 [](const Entry &e, const partition_t t) { return e.target < t; });
+                const RowSpan row = q_neighbors(x);
+                const Entry *it = std::lower_bound(row.begin(), row.end(), y,
+                                                   [](const Entry &e, const partition_t t) { return e.target < t; });
                 return it != row.end() && it->target == y ? it->weight : 0;
             }
 
@@ -430,8 +442,7 @@ namespace HeiProMap {
                 }
                 auto &slot = mod_rows[n_mod_rows++];
                 slot.first = x;
-                const auto &src = base_q.neighbors_const(x);
-                slot.second.assign(src.begin(), src.end());
+                slot.second.assign(base_q.row_begin(x), base_q.row_end(x));
                 return slot.second;
             }
 
@@ -690,23 +701,42 @@ namespace HeiProMap {
 
             bool eject(const partition_t from, const bool last, std::vector<Move> &chain,
                        f64 &total, partition_t &cur, const bool partial) {
-                const weight_t over = bweight(from) - base_pm.get_lmax(from);
+                const weight_t bw_from = bweight(from);
+                const weight_t over = bw_from - base_pm.get_lmax(from);
                 if (over <= 0) { return true; }
+                const weight_t lmin_from = base_pm.get_lmin(from);
+                if (bw_from - over < lmin_from) { return false; }
+                // Fast pre-check on final depth: if no 1-hop or 2-hop quotient neighbor of `from` has >= `over` room,
+                // skip scanning bv(from) and measuring all groups completely.
+                if (last) {
+                    bool any_room = false;
+                    for (const auto &he : q_neighbors(from)) {
+                        const partition_t e = he.target;
+                        if (base_pm.get_lmax(e) - bweight(e) >= over) { any_room = true; break; }
+                        for (const auto &hn : q_neighbors(e)) {
+                            if (hn.target != from && base_pm.get_lmax(hn.target) - bweight(hn.target) >= over) {
+                                any_room = true;
+                                break;
+                            }
+                        }
+                        if (any_room) { break; }
+                    }
+                    if (!any_room) { return false; }
+                }
                 collect_all_groups(from, ej_nbrs, ej_groups, ej_weights);
 
                 partition_t best_to = NO_ID;
                 bool best_fits = false;
                 f64 best_delta = -1e300;
-                const weight_t bw_from = bweight(from);
-                const weight_t lmin_from = base_pm.get_lmin(from);
 
                 for (size_t idx = 0; idx < ej_nbrs.size(); ++idx) {
                     const partition_t e = ej_nbrs[idx];
                     const weight_t group_weight = ej_weights[idx];
                     if (group_weight == 0) { continue; }
+                    const bool need_fit = last || best_fits;
                     if (!partial) {
                         if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
-                        if (last) {
+                        if (need_fit) {
                             bool room = bweight(e) + group_weight <= base_pm.get_lmax(e);
                             for (const auto &hn : q_neighbors(e)) {
                                 if (room) { break; }
@@ -720,7 +750,7 @@ namespace HeiProMap {
                     measure(from, ej_cand);
                     if (ej_cand.weight < over || bw_from - ej_cand.weight < lmin_from) { continue; }
                     targets_of(from, e, ej_targets);
-                    if (last) {
+                    if (need_fit) {
                         size_t kept = 0;
                         for (const partition_t to : ej_targets) {
                             if (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
@@ -731,7 +761,7 @@ namespace HeiProMap {
                     deltas(from, ej_targets, ej_cand, ej_deltas);
                     for (size_t t = 0; t < ej_targets.size(); ++t) {
                         const partition_t to = ej_targets[t];
-                        const bool fits = bweight(to) + ej_cand.weight <= base_pm.get_lmax(to);
+                        const bool fits = need_fit ? true : (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to));
                         const f64 d = ej_deltas[t];
                         const bool better = best_to == NO_ID || (fits && !best_fits) || (fits == best_fits && d > best_delta);
                         if (better) {
@@ -743,7 +773,14 @@ namespace HeiProMap {
                     }
                 }
                 if (best_to == NO_ID) { return false; }
-                spec_apply(ej_best, from, best_to);
+                // On the final depth (`last == true`), `best_to` is guaranteed to fit and the loop terminates
+                // immediately, so skip mutating mod_rows in spec_apply.
+                if (!last) {
+                    spec_apply(ej_best, from, best_to);
+                } else {
+                    add_bweight(from, -ej_best.weight);
+                    add_bweight(best_to, +ej_best.weight);
+                }
                 total += best_delta;
                 chain.push_back(Move{ej_best.group, from, best_to});
                 cur = best_to;
@@ -782,7 +819,7 @@ namespace HeiProMap {
 
         public:
             SpecWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
-                       const QuotientRows &t_q, const DistanceOracleT &t_oracle,
+                       const FlatView &t_q, const DistanceOracleT &t_oracle,
                        const WaverChainRefinementConfiguration &t_cfg,
                        const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl)
                 : g(t_g), base_pm(t_pm), bv(t_bv), base_q(t_q), oracle(t_oracle), cfg(t_cfg),
@@ -856,9 +893,11 @@ namespace HeiProMap {
             std::vector<std::vector<SpecChain> > found(n_threads);
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
+                typename Base::Quotient::FlatView flat_q;
                 {
                     HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "build_q");
                     primary.get_quotient().build_all_parallel(n_threads);
+                    primary.get_quotient().build_flat_view(flat_q, n_threads);
                 }
                 primary.reset_touched();
                 for (int t = 0; t < n_threads; ++t) { found[t].clear(); }
@@ -869,7 +908,7 @@ namespace HeiProMap {
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
-                    SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, primary.get_quotient(),
+                    SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
                                                        d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
                     auto &local_found = found[tid];
                     #pragma omp for schedule(dynamic, 128)
@@ -979,15 +1018,16 @@ namespace HeiProMap {
                     std::vector<std::vector<SpecChain> > retry_found(n_threads);
                     const size_t n_cands = cand_edges.size();
 
+                    primary.get_quotient().build_flat_view(flat_q, n_threads);
                     #pragma omp parallel num_threads(n_threads)
                     {
                         const int tid = omp_get_thread_num();
-                        SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, primary.get_quotient(),
+                        SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
                                                            d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
                         #pragma omp for schedule(dynamic, 128)
                         for (size_t i = 0; i < n_cands; ++i) {
                             const auto &[a, b] = cand_edges[i];
-                            if (primary.get_quotient().weight_const(a, b) == 0) continue;
+                            if (flat_q.weight(a, b) == 0) continue;
                             SpecChain sc;
                             if (worker.speculate_chain(a, b, sc)) {
                                 retry_found[tid].push_back(std::move(sc));

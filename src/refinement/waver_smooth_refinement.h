@@ -309,7 +309,10 @@ namespace HeiProMap {
 
             // Single shared tracker (read-only during parallel phase 1, mutated sequentially in phase 2)
             WaverRegionLoad tracker;
-            tracker.initialize(g, p_manager, k, weights, pool, capacity);
+            {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_tracker");
+                tracker.initialize(g, p_manager, k, weights, pool, capacity);
+            }
 
             auto key = [k](const partition_t x, const partition_t y) -> u64 {
                 const u64 lo = std::min(x, y), hi = std::max(x, y);
@@ -330,13 +333,13 @@ namespace HeiProMap {
                 }
             };
 
-            // Build flat CSR of boundary vertices per block directly from tracker.connections(u)
-            // (avoids re-scanning g.edges_v twice and random-accessing p_manager.partition).
-            std::vector<std::vector<vertex_t>> block_boundary(k);
+            // Keep flat CSR of boundary vertices directly (eliminates 862k block_boundary std::vector allocations!)
+            // plus a small flat extra_bnd list for newly created boundary vertices between rounds.
+            std::vector<size_t> bb_offset(k + 1, 0);
+            std::vector<vertex_t> bb_verts;
             FastCutTable cut;
             {
-                std::vector<size_t> bb_offset(k + 1, 0);
-                std::vector<vertex_t> bb_verts;
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
                 {
                     std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
                     std::vector<char> is_bnd(g.n, 0);
@@ -379,8 +382,7 @@ namespace HeiProMap {
                     }
                 }
 
-                // Populate block_boundary and collect unique (key(x, y), count) pairs (y > x) in parallel
-                // directly from tracker.connections(u) (1 cache line per vertex instead of scanning g.edges_v).
+                // Collect unique (key(x, y), count) pairs (y > x) in parallel directly from tracker.connections(u)
                 std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
                 #pragma omp parallel num_threads(n_threads)
                 {
@@ -392,7 +394,6 @@ namespace HeiProMap {
                     for (partition_t x = 0; x < k; ++x) {
                         const size_t beg = bb_offset[x], end = bb_offset[x + 1];
                         if (beg == end) continue;
-                        block_boundary[x].assign(bb_verts.begin() + beg, bb_verts.begin() + end);
                         for (size_t idx = beg; idx < end; ++idx) {
                             const vertex_t u = bb_verts[idx];
                             for (const auto &[y, cnt] : tracker.connections(u)) {
@@ -455,6 +456,8 @@ namespace HeiProMap {
             // Dedicated touched flags for fast conflict filtering
             std::vector<u32> block_touched_stamp(k, 0);
             u32 current_block_stamp = 0;
+            std::vector<std::pair<partition_t, vertex_t>> extra_bnd;
+            std::vector<size_t> extra_off;
 
             u64 total_moves = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
@@ -465,19 +468,37 @@ namespace HeiProMap {
                     t_sc[t].candidates.clear();
                 }
 
+                // If extra boundary vertices were added in the previous round, index them by block
+                if (round > 0 && !extra_bnd.empty()) {
+                    std::sort(extra_bnd.begin(), extra_bnd.end());
+                    extra_bnd.erase(std::unique(extra_bnd.begin(), extra_bnd.end()), extra_bnd.end());
+                    extra_off.assign(k + 1, 0);
+                    for (const auto &[blk, v] : extra_bnd) { ++extra_off[blk + 1]; }
+                    for (partition_t p = 0; p < k; ++p) { extra_off[p + 1] += extra_off[p]; }
+                } else {
+                    extra_off.clear();
+                }
+                const bool has_extra = !extra_off.empty();
+
                 // Phase 1: Parallel speculative exploration across all k blocks
                 const auto t_p1_start = clock::now();
+                {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase1");
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (u32 a = 0; a < k; ++a) {
+                    const size_t beg = bb_offset[a], end = bb_offset[a + 1];
+                    const size_t e_beg = has_extra ? extra_off[a] : 0;
+                    const size_t e_end = has_extra ? extra_off[a + 1] : 0;
+                    if (beg == end && e_beg == e_end) continue;
+
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
-                    auto &bverts = block_boundary[a];
-                    if (bverts.empty()) continue;
                     int64_t ax, ay;
                     grid_xy(a, ax, ay);
 
-                    for (size_t idx = 0; idx < bverts.size(); ++idx) {
-                        const vertex_t u = bverts[idx];
+                    const size_t total_v = (end - beg) + (e_end - e_beg);
+                    for (size_t idx = 0; idx < total_v; ++idx) {
+                        const vertex_t u = (idx < (end - beg)) ? bb_verts[beg + idx] : extra_bnd[e_beg + (idx - (end - beg))].second;
                         if (p_manager.partition[u] != a) continue;
                         const weight_t w = g.v_weight(u);
                         if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) {
@@ -569,9 +590,11 @@ namespace HeiProMap {
                         }
                     }
                 }
+                }
                 total_p1_ms += since(t_p1_start);
 
                 // Phase 2: Parallel sort + merge by gain descending (most negative delta first), and commit
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase2");
                 const auto t_sort_start = clock::now();
                 auto cmp_smooth = [](const CandidateMove &x, const CandidateMove &y) {
                     return x.delta < y.delta; // smaller delta = larger gain
@@ -686,11 +709,11 @@ namespace HeiProMap {
                         committed_moves.push_back({u, a, best});
                         ++round_moves;
 
-                        block_boundary[best].push_back(u);
+                        extra_bnd.emplace_back(best, u);
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const vertex_t v = g.edges_v[j];
                             const partition_t pv = p_manager.partition[v];
-                            if (pv == a) block_boundary[a].push_back(v);
+                            if (pv == a) extra_bnd.emplace_back(a, v);
                         }
                     }
                     total_p2_ms += since(t_p2_start);

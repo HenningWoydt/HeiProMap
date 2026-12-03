@@ -136,6 +136,48 @@ namespace HeiProMap {
                 acc.assign(k, 0);
             }
 
+            // Compact read-only flat CSR snapshot for cache-friendly Phase 1 exploration
+            // (eliminates 2-level pointer chasing across 862k heap std::vectors).
+            struct FlatView {
+                std::vector<u32> off;
+                std::vector<Entry> data;
+
+                inline const Entry *row_begin(const partition_t x) const { return data.data() + off[x]; }
+                inline const Entry *row_end(const partition_t x) const { return data.data() + off[x + 1]; }
+                inline size_t row_size(const partition_t x) const { return off[x + 1] - off[x]; }
+
+                inline weight_t weight(const partition_t x, const partition_t y) const {
+                    const Entry *beg = data.data() + off[x];
+                    const Entry *end = data.data() + off[x + 1];
+                    const Entry *it = std::lower_bound(beg, end, y,
+                                                       [](const Entry &e, const partition_t t) { return e.target < t; });
+                    return (it != end && it->target == y) ? it->weight : 0;
+                }
+
+                inline void prefetch(const partition_t x) const {
+                    const Entry *p = data.data() + off[x];
+                    __builtin_prefetch(p);
+                    __builtin_prefetch(p + 4);
+                }
+            };
+
+            void build_flat_view(FlatView &fv, const int n_threads) const {
+                const size_t k = rows.size();
+                fv.off.resize(k + 1);
+                fv.off[0] = 0;
+                for (size_t x = 0; x < k; ++x) {
+                    fv.off[x + 1] = fv.off[x] + static_cast<u32>(rows[x].size());
+                }
+                fv.data.resize(fv.off[k]);
+                #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096 && n_threads > 1)
+                for (size_t x = 0; x < k; ++x) {
+                    const auto &r = rows[x];
+                    if (!r.empty()) {
+                        std::memcpy(fv.data.data() + fv.off[x], r.data(), r.size() * sizeof(Entry));
+                    }
+                }
+            }
+
             const std::vector<Entry> &neighbors(const partition_t x) {
                 if (!valid[x]) { build(x); }
                 return rows[x];
@@ -494,6 +536,7 @@ namespace HeiProMap {
             std::vector<char> touched_prev(k, 0);
             std::vector<char> near_touched(k, 0);
             std::vector<u64> block_mod_stamp(k, 0);
+            typename QuotientRows::FlatView flat_q;
 
             using clock = std::chrono::steady_clock;
             const auto since = [](const clock::time_point t) {
@@ -525,15 +568,19 @@ namespace HeiProMap {
                 }
 
                 // Phase 1: Parallel exploration and candidate collection across all k blocks
+                {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase1");
+                quotient.build_flat_view(flat_q, n_threads);
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) reduction(+:n_pairs, n_no_move, n_scans, n_no_room, n_evaluated, n_cands)
                 for (partition_t A = 0; A < k; ++A) {
+                    if (p_manager.bweights[A] - min_vw < p_manager.get_lmin(A)) { continue; }
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
 
                     sc.targets.clear();
-                    for (const auto &he: quotient.neighbors_const(A)) {
-                        if (iter == 0 || touched_prev[A] || near_touched[he.target]) {
-                            sc.targets.push_back(he.target);
+                    for (const auto *it = flat_q.row_begin(A), *end = flat_q.row_end(A); it != end; ++it) {
+                        if (iter == 0 || touched_prev[A] || near_touched[it->target]) {
+                            sc.targets.push_back(it->target);
                         }
                     }
                     if (sc.targets.empty()) { continue; }
@@ -542,10 +589,9 @@ namespace HeiProMap {
                     if (sc.groups.size() < sc.targets.size()) { sc.groups.resize(sc.targets.size()); }
 
                     auto may_move = [&](const partition_t B) {
-                        if (p_manager.bweights[A] - min_vw < p_manager.get_lmin(A)) { return false; }
                         if (p_manager.bweights[B] + min_vw <= p_manager.get_lmax(B)) { return true; }
-                        for (const auto &he: quotient.neighbors_const(B)) {
-                            if (he.target != A && p_manager.bweights[he.target] + min_vw <= p_manager.get_lmax(he.target)) {
+                        for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
+                            if (it->target != A && p_manager.bweights[it->target] + min_vw <= p_manager.get_lmax(it->target)) {
                                 return true;
                             }
                         }
@@ -614,8 +660,8 @@ namespace HeiProMap {
                         bool any_candidate = p_manager.bweights[A] - group_weight >= p_manager.get_lmin(A)
                                              && p_manager.bweights[B] + group_weight <= p_manager.get_lmax(B);
                         if (!any_candidate && p_manager.bweights[A] - group_weight >= p_manager.get_lmin(A)) {
-                            for (const auto &he: quotient.neighbors_const(B)) {
-                                if (he.target != A && p_manager.bweights[he.target] + group_weight <= p_manager.get_lmax(he.target)) {
+                            for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
+                                if (it->target != A && p_manager.bweights[it->target] + group_weight <= p_manager.get_lmax(it->target)) {
                                     any_candidate = true;
                                     break;
                                 }
@@ -682,9 +728,9 @@ namespace HeiProMap {
                         partition_t ax, ay;
                         grid_xy(A, ax, ay);
                         {
-                            const auto &row_A = quotient.neighbors_const(A);
+                            const auto *row_A = flat_q.row_begin(A);
+                            const size_t r_sz = flat_q.row_size(A);
                             size_t r_idx = 0;
-                            const size_t r_sz = row_A.size();
                             for (size_t i = 0; i < n_ext; ++i) {
                                 const auto &[D, w] = sc.ext_neighbors[i];
                                 grid_xy(D, sc.ext_x[i], sc.ext_y[i]);
@@ -711,9 +757,9 @@ namespace HeiProMap {
                             f64 d = removal_gain + hop_base;
                             bool pair_A_C_removed = false;
                             bool c_in_ext = false;
-                            const auto &row_C = quotient.neighbors_const(C);
+                            const auto *row_C = flat_q.row_begin(C);
+                            const size_t rc_sz = flat_q.row_size(C);
                             size_t rc_idx = 0;
-                            const size_t rc_sz = row_C.size();
                             for (size_t i = 0; i < n_ext; ++i) {
                                 const auto &[D, w] = sc.ext_neighbors[i];
                                 if (D == C) {
@@ -731,7 +777,7 @@ namespace HeiProMap {
                             if (weight_to_A > 0) {
                                 const f64 h = grid_dist(cx, cy, ax, ay);
                                 const f64 w = static_cast<f64>(weight_to_A);
-                                const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                                const bool has_C_A = c_in_ext ? true : (flat_q.weight(C, A) > 0);
                                 if (!has_C_A || pair_A_C_removed) { d -= alpha_end + alpha_link * h; }
                                 d -= beta_end * w + beta_link * w * h;
                             }
@@ -741,11 +787,13 @@ namespace HeiProMap {
                             }
                         };
 
-                        quotient.prefetch(B);
-                        for (const auto &he: quotient.neighbors_const(B)) { quotient.prefetch(he.target); }
+                        flat_q.prefetch(B);
+                        for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
+                            flat_q.prefetch(it->target);
+                        }
                         try_candidate(B);
-                        for (const auto &he: quotient.neighbors_const(B)) {
-                            try_candidate(he.target);
+                        for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
+                            try_candidate(it->target);
                         }
 
                         if (best_C != NO_ID) {
@@ -766,8 +814,10 @@ namespace HeiProMap {
                         }
                     }
                 }
+                }
 
                 // Phase 2: Parallel per-thread sort + merge, then serial recheck and execution
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase2");
                 const auto t_p2_start = clock::now();
                 auto cmp_msg_cand = [](const CandidateGroupMove &a, const CandidateGroupMove &b) {
                     return a.gain > b.gain;
