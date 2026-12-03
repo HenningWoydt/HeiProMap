@@ -320,6 +320,19 @@ namespace HeiProMap {
             std::vector<std::pair<partition_t, weight_t> > delta_bw;
             std::vector<std::pair<partition_t, std::vector<Entry> > > mod_rows;
             size_t n_mod_rows = 0;
+            // Source blocks that had vertices moved out of them in the current speculative chain
+            // (almost always 1 block at depth 1 -> skips linear scan of moved_v on 95%+ of part_of/is_locked calls)
+            partition_t moved_from[8];
+            size_t n_moved_from = 0;
+
+            inline bool has_moved_from(const partition_t b) const {
+                if (__builtin_expect(n_moved_from == 0, 1)) { return false; }
+                if (b == moved_from[0]) { return true; }
+                for (size_t i = 1; i < n_moved_from; ++i) {
+                    if (b == moved_from[i]) { return true; }
+                }
+                return false;
+            }
 
             // Fast reciprocal for grid division (same as GridDistanceOracle)
             partition_t grid_W = 1;
@@ -357,16 +370,17 @@ namespace HeiProMap {
             std::vector<f64> ej_deltas;
 
             inline partition_t part_of(const vertex_t u) const {
-                if (__builtin_expect(!moved_v.empty(), 0)) {
+                const partition_t bp = base_pm[u];
+                if (__builtin_expect(n_moved_from > 0, 0) && has_moved_from(bp)) {
                     for (size_t i = moved_v.size(); i-- > 0;) {
                         if (moved_v[i].first == u) { return moved_v[i].second; }
                     }
                 }
-                return base_pm[u];
+                return bp;
             }
 
             inline bool is_locked(const vertex_t u) const {
-                if (__builtin_expect(!moved_v.empty(), 0)) {
+                if (__builtin_expect(n_moved_from > 0, 0)) {
                     for (const auto &p : moved_v) {
                         if (p.first == u) { return true; }
                     }
@@ -458,6 +472,9 @@ namespace HeiProMap {
                 for (const vertex_t u : c.group) {
                     moved_v.emplace_back(u, to);
                 }
+                if (!has_moved_from(from) && n_moved_from < 8) {
+                    moved_from[n_moved_from++] = from;
+                }
                 add_bweight(from, -c.weight);
                 add_bweight(to, +c.weight);
                 q_apply_group_move(from, to, c.ext, c.weight_to_own);
@@ -467,6 +484,7 @@ namespace HeiProMap {
                 moved_v.clear();
                 delta_bw.clear();
                 n_mod_rows = 0;
+                n_moved_from = 0;
             }
 
             // Collect all sender groups S_{x, e} and their weights in ONE pass over bv(x).
@@ -483,10 +501,11 @@ namespace HeiProMap {
                 weights.assign(nn, 0);
                 if (nn == 0) { return; }
 
+                const bool check_lock = has_moved_from(x);
                 const size_t bn = bv.size(x);
                 for (size_t i = 0; i < bn; ++i) {
                     const vertex_t u = bv.get(x, i);
-                    if (is_locked(u)) { continue; }
+                    if (check_lock && is_locked(u)) { continue; }
                     const weight_t uw = g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const partition_t d = part_of(g.edges_v[j]);

@@ -461,6 +461,8 @@ namespace HeiProMap {
                 std::vector<char> group_valid;
                 std::vector<std::pair<partition_t, weight_t>> ext_neighbors;
                 std::vector<f64> ext_h;
+                std::vector<partition_t> ext_x;
+                std::vector<partition_t> ext_y;
                 std::vector<char> ext_removed;
                 std::vector<CandidateGroupMove> local_moves;
                 std::vector<vertex_t> cand_verts;
@@ -469,6 +471,24 @@ namespace HeiProMap {
 
             std::vector<ThreadScratch> t_sc(n_threads);
             std::vector<std::pair<partition_t, weight_t>> commit_ext_buf;
+
+            const partition_t grid_W = d_oracle.current_W();
+            const u64 grid_inv_W = (grid_W >= 2)
+                                       ? static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(grid_W) - 1) /
+                                                          static_cast<__uint128_t>(grid_W))
+                                       : 0;
+            auto grid_xy = [grid_W, grid_inv_W](const partition_t id, partition_t &x, partition_t &y) {
+                if (__builtin_expect(grid_W >= 2 && id < (partition_t{1} << 32), 1)) {
+                    y = static_cast<partition_t>((static_cast<__uint128_t>(id) * grid_inv_W) >> 64);
+                    x = id - y * grid_W;
+                } else {
+                    y = id / grid_W;
+                    x = id - y * grid_W;
+                }
+            };
+            auto grid_dist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
+                return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
+            };
 
             std::vector<u64> last_touched(k, 0);
             std::vector<char> touched_prev(k, 0);
@@ -656,14 +676,19 @@ namespace HeiProMap {
                         f64 hop_base = 0.0;
                         const size_t n_ext = sc.ext_neighbors.size();
                         sc.ext_h.resize(n_ext);
+                        sc.ext_x.resize(n_ext);
+                        sc.ext_y.resize(n_ext);
                         sc.ext_removed.resize(n_ext);
+                        partition_t ax, ay;
+                        grid_xy(A, ax, ay);
                         {
                             const auto &row_A = quotient.neighbors_const(A);
                             size_t r_idx = 0;
                             const size_t r_sz = row_A.size();
                             for (size_t i = 0; i < n_ext; ++i) {
                                 const auto &[D, w] = sc.ext_neighbors[i];
-                                sc.ext_h[i] = static_cast<f64>(d_oracle.get(A, D));
+                                grid_xy(D, sc.ext_x[i], sc.ext_y[i]);
+                                sc.ext_h[i] = grid_dist(ax, ay, sc.ext_x[i], sc.ext_y[i]);
                                 while (r_idx < r_sz && row_A[r_idx].target < D) { ++r_idx; }
                                 const weight_t w_A_D = (r_idx < r_sz && row_A[r_idx].target == D) ? row_A[r_idx].weight : 0;
                                 sc.ext_removed[i] = (w_A_D > 0 && w_A_D == w);
@@ -681,28 +706,33 @@ namespace HeiProMap {
                             if (p_manager.bweights[A] - group_weight < p_manager.get_lmin(A)) { return; }
                             ++n_cands;
 
+                            partition_t cx, cy;
+                            grid_xy(C, cx, cy);
                             f64 d = removal_gain + hop_base;
                             bool pair_A_C_removed = false;
+                            bool c_in_ext = false;
                             const auto &row_C = quotient.neighbors_const(C);
                             size_t rc_idx = 0;
                             const size_t rc_sz = row_C.size();
                             for (size_t i = 0; i < n_ext; ++i) {
                                 const auto &[D, w] = sc.ext_neighbors[i];
                                 if (D == C) {
+                                    c_in_ext = true;
                                     d += beta_end * static_cast<f64>(w);
                                     pair_A_C_removed = sc.ext_removed[i];
                                     continue;
                                 }
                                 while (rc_idx < rc_sz && row_C[rc_idx].target < D) { ++rc_idx; }
                                 const bool has_C_D = (rc_idx < rc_sz && row_C[rc_idx].target == D);
-                                const f64 h = static_cast<f64>(d_oracle.get(C, D));
+                                const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
                                 if (!has_C_D) { d -= alpha_end + alpha_link * h; }
                                 d -= beta_link * static_cast<f64>(w) * h;
                             }
                             if (weight_to_A > 0) {
-                                const f64 h = static_cast<f64>(d_oracle.get(C, A));
+                                const f64 h = grid_dist(cx, cy, ax, ay);
                                 const f64 w = static_cast<f64>(weight_to_A);
-                                if (quotient.weight_const(C, A) == 0 || pair_A_C_removed) { d -= alpha_end + alpha_link * h; }
+                                const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                                if (!has_C_A || pair_A_C_removed) { d -= alpha_end + alpha_link * h; }
                                 d -= beta_end * w + beta_link * w * h;
                             }
                             if (d > best_delta + kMinGain) {

@@ -175,18 +175,43 @@ namespace HeiProMap {
                 tid = omp_get_thread_num();
 #endif
                 auto &local_ov = thread_ov[tid];
-                #pragma omp for schedule(dynamic, 1024)
+                partition_t run_b = NO_ID;
+                int64_t run_loc = 0;
+                int64_t run_sv = 0;
+                auto flush_run = [&]() {
+                    if (run_b != NO_ID) {
+                        if (run_loc > 0) {
+                            #pragma omp atomic
+                            internal[run_b] += run_loc;
+                        }
+                        if (run_sv > 0) {
+                            #pragma omp atomic
+                            sv[run_b] += run_sv;
+                        }
+                        run_loc = 0;
+                        run_sv = 0;
+                    }
+                };
+                #pragma omp for schedule(static)
                 for (vertex_t u = 0; u < g->n; ++u) {
+                    const partition_t b = part[u];
                     InlineConn &inl = conn[u];
-                    inl.count = 0;
+                    inl.blocks[0] = b;
+                    inl.counts[0] = 0;
+                    inl.count = 1;
+                    uint32_t self_cnt = 0;
                     std::vector<ConnItem> *ov_vec = nullptr;
                     const size_t begin = g->neighborhoods[u];
                     const size_t end = g->neighborhoods[u + 1];
                     for (size_t j = begin; j < end; ++j) {
                         const partition_t block = part[g->edges_v[j]];
+                        if (__builtin_expect(block == b, 1)) {
+                            ++self_cnt;
+                            continue;
+                        }
                         if (__builtin_expect(ov_vec == nullptr, 1)) {
                             bool found = false;
-                            for (uint8_t i = 0; i < inl.count; ++i) {
+                            for (uint8_t i = 1; i < inl.count; ++i) {
                                 if (inl.blocks[i] == block) {
                                     inl.counts[i] += 1;
                                     found = true;
@@ -211,9 +236,9 @@ namespace HeiProMap {
                             }
                         } else {
                             bool found_of = false;
-                            for (auto &item : *ov_vec) {
-                                if (item.first == block) {
-                                    item.second += 1;
+                            for (size_t i = 1; i < ov_vec->size(); ++i) {
+                                if ((*ov_vec)[i].first == block) {
+                                    (*ov_vec)[i].second += 1;
                                     found_of = true;
                                     break;
                                 }
@@ -223,42 +248,57 @@ namespace HeiProMap {
                             }
                         }
                     }
-                    if (!track_regions) {
-                        const partition_t b = part[u];
-                        int64_t foreign = 0;
-                        int64_t loc = 0;
-                        if (__builtin_expect(ov_vec == nullptr, 1)) {
-                            for (uint8_t i = 0; i < inl.count; ++i) {
-                                const partition_t block = inl.blocks[i];
-                                if (block == b) {
-                                    loc += static_cast<int64_t>(inl.counts[i]);
-                                } else {
-                                    ++foreign;
-                                    #pragma omp atomic
-                                    rv[block] += 1;
-                                }
-                            }
+                    if (__builtin_expect(ov_vec == nullptr, 1)) {
+                        if (self_cnt > 0) {
+                            inl.counts[0] = self_cnt;
                         } else {
-                            for (const auto &item : *ov_vec) {
-                                if (item.first == b) {
-                                    loc += static_cast<int64_t>(item.second);
-                                } else {
-                                    ++foreign;
-                                    #pragma omp atomic
-                                    rv[item.first] += 1;
-                                }
+                            // No self-edges: remove pre-seeded slot 0
+                            --inl.count;
+                            if (inl.count > 0) {
+                                inl.blocks[0] = inl.blocks[inl.count];
+                                inl.counts[0] = inl.counts[inl.count];
                             }
                         }
-                        if (loc > 0) {
-                            #pragma omp atomic
-                            internal[b] += loc;
+                        if (!track_regions) {
+                            const int64_t foreign = static_cast<int64_t>(inl.count) - (self_cnt > 0 ? 1 : 0);
+                            if (foreign > 0) {
+                                const uint8_t start_i = (self_cnt > 0) ? 1 : 0;
+                                for (uint8_t i = start_i; i < inl.count; ++i) {
+                                    #pragma omp atomic
+                                    rv[inl.blocks[i]] += 1;
+                                }
+                            }
+                            if (b != run_b) {
+                                flush_run();
+                                run_b = b;
+                            }
+                            run_loc += static_cast<int64_t>(self_cnt);
+                            run_sv += foreign;
                         }
-                        if (foreign > 0) {
-                            #pragma omp atomic
-                            sv[b] += foreign;
+                    } else {
+                        if (self_cnt > 0) {
+                            (*ov_vec)[0].second = self_cnt;
+                        } else {
+                            (*ov_vec)[0] = ov_vec->back();
+                            ov_vec->pop_back();
+                        }
+                        if (!track_regions) {
+                            const int64_t foreign = static_cast<int64_t>(ov_vec->size()) - (self_cnt > 0 ? 1 : 0);
+                            const size_t start_i = (self_cnt > 0) ? 1 : 0;
+                            for (size_t i = start_i; i < ov_vec->size(); ++i) {
+                                #pragma omp atomic
+                                rv[(*ov_vec)[i].first] += 1;
+                            }
+                            if (b != run_b) {
+                                flush_run();
+                                run_b = b;
+                            }
+                            run_loc += static_cast<int64_t>(self_cnt);
+                            run_sv += foreign;
                         }
                     }
                 }
+                if (!track_regions) { flush_run(); }
             }
             size_t total_ov = 0;
             for (const auto &lv : thread_ov) { total_ov += lv.size(); }
