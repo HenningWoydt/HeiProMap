@@ -86,6 +86,9 @@ namespace HeiProMap {
             }
 
             void init_cover() {
+                if (!omp_in_parallel()) {
+                    quotient.build_all_parallel(omp_get_max_threads());
+                }
                 std::fill(cover.begin(), cover.end(), 0);
                 const partition_t k = this->k;
                 for (partition_t a = 0; a < k; ++a) {
