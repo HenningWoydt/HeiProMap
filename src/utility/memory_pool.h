@@ -70,11 +70,15 @@ namespace HeiProMap {
 
             std::lock_guard<std::mutex> lock(m_mutex);
 
-            // Find best-fit block in free list
+            // Find best-fit block in free list, refusing huge blocks (> 2x requested) so small
+            // allocations never steal multi-GB buffers (e.g. WaverRegionLoad::conn) from the pool.
+            const size_t max_acceptable = std::max(size_bytes * 2, size_bytes + (size_t{4} << 20));
             size_t best_idx = m_free_list.size();
             size_t best_size = std::numeric_limits<size_t>::max();
             for (size_t i = 0; i < m_free_list.size(); ++i) {
-                if (m_free_list[i].size_bytes >= size_bytes && m_free_list[i].size_bytes < best_size) {
+                if (m_free_list[i].size_bytes >= size_bytes &&
+                    m_free_list[i].size_bytes <= max_acceptable &&
+                    m_free_list[i].size_bytes < best_size) {
                     best_idx = i;
                     best_size = m_free_list[i].size_bytes;
                     if (best_size == size_bytes) break;
