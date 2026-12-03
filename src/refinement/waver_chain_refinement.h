@@ -727,7 +727,8 @@ namespace HeiProMap {
             std::vector<u32> bnd_ext_off;
             std::vector<std::pair<u32, weight_t> > bnd_ext_data;
             std::vector<weight_t> slot_w;
-            Candidate top_cand[2];
+            static constexpr int kTopK = 4;
+            Candidate top_cand[kTopK];
 
             // Reusable eject() scratch (single-pass L1 summary + slot-indexed ext, zero measure() DRAM rescans)
             std::vector<partition_t> ej_nbrs;
@@ -1826,11 +1827,16 @@ namespace HeiProMap {
                 slot_w.assign(nn, 0);
 
                 const weight_t a_avail = base_pm.bweights[a] - base_pm.get_lmin(a);
-                // Keep top-2 depth-0 moves by best_delta descending
+                // Keep top-kTopK depth-0 moves by best_delta descending
                 int n_top = 0;
-                partition_t top_b[2] = {NO_ID, NO_ID};
-                partition_t top_c[2] = {NO_ID, NO_ID};
-                f64 top_d[2] = {cfg.min_gain, cfg.min_gain};
+                partition_t top_b[kTopK];
+                partition_t top_c[kTopK];
+                f64 top_d[kTopK];
+                for (int i = 0; i < kTopK; ++i) {
+                    top_b[i] = NO_ID;
+                    top_c[i] = NO_ID;
+                    top_d[i] = cfg.min_gain;
+                }
 
                 for (size_t idx = 0; idx < nn; ++idx) {
                     const weight_t gw = outer_weights[idx];
@@ -1909,7 +1915,7 @@ namespace HeiProMap {
                         }
                     }
 
-                    const f64 min_thr = (n_top == 2) ? top_d[1] : cfg.min_gain;
+                    const f64 min_thr = (n_top == kTopK) ? top_d[kTopK - 1] : cfg.min_gain;
                     if (can_prune_ub && min_thr > -1e299) {
                         const f64 ub = removed + beta_from + beta_end * static_cast<f64>(max_ext_w)
                                        - (spec_first.weight_to_own > 0 ? (beta_end + beta_link) * static_cast<f64>(spec_first.weight_to_own) : 0.0);
@@ -1933,20 +1939,19 @@ namespace HeiProMap {
                     }
                     if (best_c == NO_ID || !can_resolve(a, best_c, gw)) { continue; }
 
-                    // Insert into top-2
+                    // Insert into top-kTopK sorted descending by best_delta
                     int slot = -1;
-                    if (n_top == 0 || best_delta > top_d[0]) {
-                        if (n_top >= 1) {
-                            top_b[1] = top_b[0];
-                            top_c[1] = top_c[0];
-                            top_d[1] = top_d[0];
-                            top_cand[1] = std::move(top_cand[0]);
+                    if (n_top < kTopK || best_delta > top_d[kTopK - 1]) {
+                        int pos = (n_top < kTopK) ? n_top : (kTopK - 1);
+                        while (pos > 0 && best_delta > top_d[pos - 1]) {
+                            top_b[pos] = top_b[pos - 1];
+                            top_c[pos] = top_c[pos - 1];
+                            top_d[pos] = top_d[pos - 1];
+                            top_cand[pos] = std::move(top_cand[pos - 1]);
+                            --pos;
                         }
-                        slot = 0;
-                        if (n_top < 2) { ++n_top; }
-                    } else if (n_top == 1 || best_delta > top_d[1]) {
-                        slot = 1;
-                        n_top = 2;
+                        slot = pos;
+                        if (n_top < kTopK) { ++n_top; }
                     }
                     if (slot >= 0) {
                         top_b[slot] = b;
@@ -1961,21 +1966,14 @@ namespace HeiProMap {
                     }
                 }
 
-                // Run eject() on top-2 starting moves; skip #2 only if #1's resolved gain already >= #2's depth-0 gain.
-                SpecChain best_sc;
-                bool has_best = false;
-                f64 best_gain = cfg.min_gain;
-                for (int ti = 0; ti < n_top; ++ti) {
-                    if (ti > 0 && has_best && best_gain >= top_d[ti]) { break; }
+                // Run eject() on top-kTopK starting moves; emit up to 2 resolved chains per block a
+                int n_emitted = 0;
+                for (int ti = 0; ti < n_top && n_emitted < 2; ++ti) {
                     SpecChain sc;
-                    if (run_chain_from_measured(a, top_b[ti], top_cand[ti], top_c[ti], top_d[ti], best_gain, sc)) {
-                        best_gain = sc.gain;
-                        best_sc = std::move(sc);
-                        has_best = true;
+                    if (run_chain_from_measured(a, top_b[ti], top_cand[ti], top_c[ti], top_d[ti], cfg.min_gain, sc)) {
+                        out_chains.push_back(std::move(sc));
+                        ++n_emitted;
                     }
-                }
-                if (has_best) {
-                    out_chains.push_back(std::move(best_sc));
                 }
             }
 
@@ -2190,6 +2188,10 @@ namespace HeiProMap {
                         gain += c.gain;
                         ++primary.diag[0][0];
                     } else {
+                        for (const SpecMove &m : c.moves) {
+                            wave_stamp[m.from] = wave_epoch;
+                            wave_stamp[m.to] = wave_epoch;
+                        }
                         serial_queue.push_back(idx);
                     }
                 }

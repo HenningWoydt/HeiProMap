@@ -766,13 +766,6 @@ namespace HeiProMap {
                     partition_t ax = 0, ay = 0;
                     bool row_coords_ready = false;
 
-                    // Track only the single best move out of block A across all active targets B
-                    partition_t best_A_C = NO_ID;
-                    f64 best_A_delta = 0.0;
-                    size_t best_A_idx = 0;
-                    weight_t best_A_gw = 0;
-                    weight_t best_A_w_to_A = 0;
-
                     for (size_t a_i = 0; a_i < n_act; ++a_i) {
                         const partition_t B = sc.active_targets[a_i].first;
                         const size_t idx = static_cast<size_t>(sc.active_targets[a_i].second);
@@ -875,15 +868,15 @@ namespace HeiProMap {
                         }
                         const size_t n_ext = sc.ext_neighbors.size();
 
-                        // Exact mathematical upper bound against current best_A_delta (prunes worse groups of A!)
+                        // Exact mathematical upper bound against kMinGain
                         if (can_prune_ub) {
                             const f64 ub = removal_gain + hop_base + beta_end * static_cast<f64>(max_ext_w)
                                            - (weight_to_A > 0 ? (beta_end + beta_link) * static_cast<f64>(weight_to_A) : 0.0);
-                            if (ub <= best_A_delta + kMinGain) { continue; }
+                            if (ub <= kMinGain) { continue; }
                         }
 
                         partition_t best_C = NO_ID;
-                        f64 best_delta = best_A_delta;
+                        f64 best_delta = 0.0;
 
                         auto try_candidate = [&](const partition_t C) {
                             if (C == A || block_room[C].self < group_weight) { return; }
@@ -891,40 +884,78 @@ namespace HeiProMap {
 
                             partition_t cx, cy;
                             grid_xy(C, cx, cy);
-                            f64 d = removal_gain + hop_base;
-                            const f64 h_ca = (weight_to_A > 0) ? grid_dist(cx, cy, ax, ay) : 0.0;
-                            if (weight_to_A > 0) {
-                                const f64 w = static_cast<f64>(weight_to_A);
-                                d -= beta_end * w + beta_link * w * h_ca;
-                                if (can_prune_ub && d + beta_end * static_cast<f64>(max_ext_w) <= best_delta + kMinGain) {
-                                    return;
-                                }
-                            }
-                            bool pair_A_C_removed = false;
+                            weight_t w_C = 0;
                             bool c_in_ext = false;
-                            const auto *row_C = flat_q.row_begin(C);
-                            const size_t rc_sz = flat_q.row_size(C);
-                            size_t rc_idx = 0;
+                            bool pair_A_C_removed = false;
                             for (size_t i = 0; i < n_ext; ++i) {
-                                const auto &[D, w] = sc.ext_neighbors[i];
+                                const partition_t D = sc.ext_neighbors[i].first;
                                 if (D == C) {
                                     c_in_ext = true;
-                                    d += beta_end * static_cast<f64>(w);
-                                    pair_A_C_removed = sc.ext_removed[i];
-                                    continue;
+                                    w_C = sc.ext_neighbors[i].second;
+                                    pair_A_C_removed = sc.ext_removed[i] != 0;
+                                    break;
                                 }
-                                while (rc_idx < rc_sz && row_C[rc_idx].target < D) { ++rc_idx; }
-                                const bool has_C_D = (rc_idx < rc_sz && row_C[rc_idx].target == D);
-                                const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
-                                if (!has_C_D) { d -= alpha_end + alpha_link * h; }
-                                d -= beta_link * static_cast<f64>(w) * h;
-                                if (can_prune_ub && (c_in_ext || D > C) && d <= best_delta + kMinGain) {
-                                    return;
-                                }
+                                if (D > C) { break; }
                             }
+                            f64 d = removal_gain + hop_base + beta_end * static_cast<f64>(w_C);
                             if (weight_to_A > 0) {
-                                const bool has_C_A = c_in_ext ? true : (flat_q.weight(C, A) > 0);
+                                const f64 h_ca = grid_dist(cx, cy, ax, ay);
+                                const f64 w = static_cast<f64>(weight_to_A);
+                                d -= beta_end * w + beta_link * w * h_ca;
+                                bool has_C_A = c_in_ext;
+                                if (!has_C_A) {
+                                    if (r_sz <= 16) {
+                                        for (size_t s = 0; s < r_sz; ++s) {
+                                            if (row_A[s].target == C) { has_C_A = true; break; }
+                                        }
+                                    } else {
+                                        const auto *it = std::lower_bound(
+                                            row_A, row_A + r_sz, C,
+                                            [](const auto &e, const partition_t t) { return e.target < t; });
+                                        has_C_A = (it != row_A + r_sz && it->target == C);
+                                    }
+                                }
                                 if (!has_C_A || pair_A_C_removed) { d -= alpha_end + alpha_link * h_ca; }
+                            }
+                            if (can_prune_ub && d <= best_delta + kMinGain) { return; }
+
+                            f64 h_buf[64];
+                            if (n_ext <= 64) {
+                                // Phase A (100% L1, zero DRAM): subtract exact beta_link cost to all D != C
+                                for (size_t i = 0; i < n_ext; ++i) {
+                                    const auto &[D, w] = sc.ext_neighbors[i];
+                                    if (D == C) { h_buf[i] = 0.0; continue; }
+                                    const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
+                                    h_buf[i] = h;
+                                    d -= beta_link * static_cast<f64>(w) * h;
+                                }
+                                if (can_prune_ub && d <= best_delta + kMinGain) { return; }
+                                // Phase B (DRAM): only check alpha penalties for missing quotient edges (C, D)
+                                const auto *row_C = flat_q.row_begin(C);
+                                const size_t rc_sz = flat_q.row_size(C);
+                                size_t rc_idx = 0;
+                                for (size_t i = 0; i < n_ext; ++i) {
+                                    const partition_t D = sc.ext_neighbors[i].first;
+                                    if (D == C) { continue; }
+                                    while (rc_idx < rc_sz && row_C[rc_idx].target < D) { ++rc_idx; }
+                                    if (rc_idx >= rc_sz || row_C[rc_idx].target != D) {
+                                        d -= alpha_end + alpha_link * h_buf[i];
+                                        if (can_prune_ub && d <= best_delta + kMinGain) { return; }
+                                    }
+                                }
+                            } else {
+                                const auto *row_C = flat_q.row_begin(C);
+                                const size_t rc_sz = flat_q.row_size(C);
+                                size_t rc_idx = 0;
+                                for (size_t i = 0; i < n_ext; ++i) {
+                                    const auto &[D, w] = sc.ext_neighbors[i];
+                                    if (D == C) { continue; }
+                                    while (rc_idx < rc_sz && row_C[rc_idx].target < D) { ++rc_idx; }
+                                    const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
+                                    if (rc_idx >= rc_sz || row_C[rc_idx].target != D) { d -= alpha_end + alpha_link * h; }
+                                    d -= beta_link * static_cast<f64>(w) * h;
+                                    if (can_prune_ub && d <= best_delta + kMinGain) { return; }
+                                }
                             }
                             if (d > best_delta + kMinGain) {
                                 best_delta = d;
@@ -951,31 +982,21 @@ namespace HeiProMap {
                         }
 
                         if (best_C != NO_ID) {
-                            best_A_C = best_C;
-                            best_A_delta = best_delta;
-                            best_A_idx = idx;
-                            best_A_gw = group_weight;
-                            best_A_w_to_A = weight_to_A;
-                            sc.best_A_exts.swap(sc.ext_neighbors);
+                            CandidateGroupMove cand;
+                            cand.from = A;
+                            cand.to = best_C;
+                            cand.group_weight = group_weight;
+                            cand.weight_to_from = weight_to_A;
+                            cand.gain = best_delta;
+                            cand.v_off = static_cast<u32>(sc.cand_verts.size());
+                            cand.v_len = static_cast<u32>(gsz);
+                            cand.e_off = static_cast<u32>(sc.cand_exts.size());
+                            cand.e_len = static_cast<u32>(sc.ext_neighbors.size());
+                            cand.tid = tid;
+                            for (const u32 vi : group) { sc.cand_verts.push_back(bnd_ptr[vi]); }
+                            sc.cand_exts.insert(sc.cand_exts.end(), sc.ext_neighbors.begin(), sc.ext_neighbors.end());
+                            sc.local_moves.push_back(cand);
                         }
-                    }
-
-                    if (best_A_C != NO_ID) {
-                        const std::vector<u32> &win_grp = sc.groups[best_A_idx];
-                        CandidateGroupMove cand;
-                        cand.from = A;
-                        cand.to = best_A_C;
-                        cand.group_weight = best_A_gw;
-                        cand.weight_to_from = best_A_w_to_A;
-                        cand.gain = best_A_delta;
-                        cand.v_off = static_cast<u32>(sc.cand_verts.size());
-                        cand.v_len = static_cast<u32>(win_grp.size());
-                        cand.e_off = static_cast<u32>(sc.cand_exts.size());
-                        cand.e_len = static_cast<u32>(sc.best_A_exts.size());
-                        cand.tid = tid;
-                        for (const u32 vi : win_grp) { sc.cand_verts.push_back(bnd_ptr[vi]); }
-                        sc.cand_exts.insert(sc.cand_exts.end(), sc.best_A_exts.begin(), sc.best_A_exts.end());
-                        sc.local_moves.push_back(cand);
                     }
                 }
                 }
