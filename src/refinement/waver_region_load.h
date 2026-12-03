@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,56 +41,76 @@ namespace HeiProMap {
         using p_manager_t = PartitionManager;
 
     public:
+        static constexpr uint8_t INLINE_CAP = 4;
+
         struct ConnItem {
             partition_t first;
             uint32_t second;
         };
 
+        // Struct-of-arrays layout removes ConnItem padding and fits within a single 64-byte cache line
+        // while keeping partition_t 64-bit (56 bytes vs 136 bytes previously).
         struct InlineConn {
+            partition_t blocks[INLINE_CAP];
+            uint32_t counts[INLINE_CAP];
             uint8_t count;
-            ConnItem items[8];
         };
 
         class ConnView {
             const InlineConn &m_inline;
-            const std::unordered_map<vertex_t, std::vector<ConnItem> > &m_overflow;
-            vertex_t m_v;
+            const std::vector<ConnItem> *m_ov_vec;
 
         public:
+            struct Iterator {
+                const InlineConn *inl;
+                const ConnItem *ov;
+                size_t idx;
+
+                ConnItem operator*() const {
+                    return inl ? ConnItem{inl->blocks[idx], inl->counts[idx]} : ov[idx];
+                }
+
+                Iterator &operator++() {
+                    ++idx;
+                    return *this;
+                }
+
+                bool operator!=(const Iterator &other) const { return idx != other.idx; }
+            };
+
             ConnView(const InlineConn &inl,
-                     const std::unordered_map<vertex_t, std::vector<ConnItem> > &overflow,
-                     const vertex_t v)
-                : m_inline(inl), m_overflow(overflow), m_v(v) {}
+                     const std::vector<std::vector<ConnItem> > &overflow)
+                : m_inline(inl),
+                  m_ov_vec(__builtin_expect(m_inline.count != 255, 1)
+                               ? nullptr
+                               : &overflow[static_cast<size_t>(m_inline.blocks[0])]) {}
 
             size_t size() const {
                 if (__builtin_expect(m_inline.count != 255, 1)) {
                     return m_inline.count;
                 }
-                auto it = m_overflow.find(m_v);
-                return it != m_overflow.end() ? it->second.size() : 0;
+                return m_ov_vec ? m_ov_vec->size() : 0;
             }
 
-            const ConnItem *begin() const {
+            Iterator begin() const {
                 if (__builtin_expect(m_inline.count != 255, 1)) {
-                    return m_inline.items;
+                    return Iterator{&m_inline, nullptr, 0};
                 }
-                auto it = m_overflow.find(m_v);
-                return it != m_overflow.end() ? it->second.data() : nullptr;
+                return Iterator{nullptr, m_ov_vec ? m_ov_vec->data() : nullptr, 0};
             }
 
-            const ConnItem *end() const {
+            Iterator end() const {
                 if (__builtin_expect(m_inline.count != 255, 1)) {
-                    return m_inline.items + m_inline.count;
+                    return Iterator{&m_inline, nullptr, m_inline.count};
                 }
-                auto it = m_overflow.find(m_v);
-                return it != m_overflow.end() ? it->second.data() + it->second.size() : nullptr;
+                return Iterator{nullptr, m_ov_vec ? m_ov_vec->data() : nullptr, m_ov_vec ? m_ov_vec->size() : 0};
             }
 
-            const ConnItem &operator[](size_t i) const {
+            ConnItem operator[](size_t i) const {
                 if (__builtin_expect(m_inline.count != 255, 1)) {
-                    return m_inline.items[i];
+                    return ConnItem{m_inline.blocks[i], m_inline.counts[i]};
                 }
-                return m_overflow.at(m_v)[i];
+                return (*m_ov_vec)[i];
             }
         };
 
@@ -138,74 +161,118 @@ namespace HeiProMap {
             dirty.clear();
             conn.set_pool(pool);
             conn.initialize(alloc_n);
-            std::memset(conn.begin(), 0, g->n * sizeof(InlineConn));
             conn_overflow.clear();
-            #pragma omp parallel for schedule(dynamic, 1024)
-            for (vertex_t u = 0; u < g->n; ++u) {
-                InlineConn &inl = conn[u];
-                for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
-                    const partition_t block = part[g->edges_v[j]];
-                    bool found = false;
-                    for (uint8_t i = 0; i < inl.count; ++i) {
-                        if (inl.items[i].first == block) {
-                            inl.items[i].second += 1;
-                            found = true;
-                            break;
+            conn_overflow_free.clear();
+            int n_threads = 1;
+#ifdef _OPENMP
+            n_threads = omp_get_max_threads();
+#endif
+            std::vector<std::vector<std::pair<vertex_t, std::vector<ConnItem>>>> thread_ov(n_threads);
+            #pragma omp parallel
+            {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                auto &local_ov = thread_ov[tid];
+                #pragma omp for schedule(dynamic, 1024)
+                for (vertex_t u = 0; u < g->n; ++u) {
+                    InlineConn &inl = conn[u];
+                    inl.count = 0;
+                    std::vector<ConnItem> *ov_vec = nullptr;
+                    const size_t begin = g->neighborhoods[u];
+                    const size_t end = g->neighborhoods[u + 1];
+                    for (size_t j = begin; j < end; ++j) {
+                        const partition_t block = part[g->edges_v[j]];
+                        if (__builtin_expect(ov_vec == nullptr, 1)) {
+                            bool found = false;
+                            for (uint8_t i = 0; i < inl.count; ++i) {
+                                if (inl.blocks[i] == block) {
+                                    inl.counts[i] += 1;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                if (inl.count < INLINE_CAP) {
+                                    inl.blocks[inl.count] = block;
+                                    inl.counts[inl.count] = 1;
+                                    ++inl.count;
+                                } else {
+                                    local_ov.emplace_back(u, std::vector<ConnItem>());
+                                    ov_vec = &local_ov.back().second;
+                                    ov_vec->reserve(INLINE_CAP * 2);
+                                    for (uint8_t i = 0; i < INLINE_CAP; ++i) {
+                                        ov_vec->push_back({inl.blocks[i], inl.counts[i]});
+                                    }
+                                    ov_vec->push_back({block, 1});
+                                    inl.count = 255;
+                                }
+                            }
+                        } else {
+                            bool found_of = false;
+                            for (auto &item : *ov_vec) {
+                                if (item.first == block) {
+                                    item.second += 1;
+                                    found_of = true;
+                                    break;
+                                }
+                            }
+                            if (!found_of) {
+                                ov_vec->push_back({block, 1});
+                            }
                         }
                     }
-                    if (!found) {
-                        if (inl.count < 8) {
-                            inl.items[inl.count++] = {block, 1};
-                        } else {
-                            #pragma omp critical(conn_overflow_init)
-                            {
-                                auto &vec = conn_overflow[u];
-                                if (vec.empty()) {
-                                    vec.reserve(16);
-                                    for (size_t i = 0; i < 8; ++i) { vec.push_back(inl.items[i]); }
+                    if (!track_regions) {
+                        const partition_t b = part[u];
+                        int64_t foreign = 0;
+                        int64_t loc = 0;
+                        if (__builtin_expect(ov_vec == nullptr, 1)) {
+                            for (uint8_t i = 0; i < inl.count; ++i) {
+                                const partition_t block = inl.blocks[i];
+                                if (block == b) {
+                                    loc += static_cast<int64_t>(inl.counts[i]);
+                                } else {
+                                    ++foreign;
+                                    #pragma omp atomic
+                                    rv[block] += 1;
                                 }
-                                bool found_of = false;
-                                for (auto &item : vec) {
-                                    if (item.first == block) {
-                                        item.second += 1;
-                                        found_of = true;
-                                        break;
-                                    }
-                                }
-                                if (!found_of) {
-                                    vec.push_back({block, 1});
-                                }
-                                inl.count = 255;
                             }
+                        } else {
+                            for (const auto &item : *ov_vec) {
+                                if (item.first == b) {
+                                    loc += static_cast<int64_t>(item.second);
+                                } else {
+                                    ++foreign;
+                                    #pragma omp atomic
+                                    rv[item.first] += 1;
+                                }
+                            }
+                        }
+                        if (loc > 0) {
+                            #pragma omp atomic
+                            internal[b] += loc;
+                        }
+                        if (foreign > 0) {
+                            #pragma omp atomic
+                            sv[b] += foreign;
                         }
                     }
                 }
             }
-            if (!track_regions) {
-                #pragma omp parallel for schedule(static) if(g->n >= 16384)
-                for (vertex_t u = 0; u < g->n; ++u) {
-                    const partition_t b = part[u];
-                    int64_t foreign = 0;
-                    int64_t loc = 0;
-                    for (const auto &[block, count]: connections(u)) {
-                        if (block == b) {
-                            loc += static_cast<int64_t>(count);
-                        } else {
-                            ++foreign;
-                            #pragma omp atomic
-                            rv[block] += 1;
-                        }
-                    }
-                    if (loc > 0) {
-                        #pragma omp atomic
-                        internal[b] += loc;
-                    }
-                    if (foreign > 0) {
-                        #pragma omp atomic
-                        sv[b] += foreign;
+            size_t total_ov = 0;
+            for (const auto &lv : thread_ov) { total_ov += lv.size(); }
+            if (total_ov > 0) {
+                conn_overflow.reserve(total_ov);
+                for (auto &lv : thread_ov) {
+                    for (auto &kv : lv) {
+                        const size_t idx = conn_overflow.size();
+                        conn[kv.first].blocks[0] = static_cast<partition_t>(idx);
+                        conn_overflow.push_back(std::move(kv.second));
                     }
                 }
-            } else {
+            }
+            if (track_regions) {
                 for (vertex_t u = 0; u < g->n; ++u) {
                     for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                         if (part[g->edges_v[j]] == part[u]) { ++internal[part[u]]; }
@@ -218,7 +285,7 @@ namespace HeiProMap {
         }
 
         ConnView connections(const vertex_t v) const {
-            return ConnView(conn[v], conn_overflow, v);
+            return ConnView(conn[v], conn_overflow);
         }
 
         // The load of block x, given the number of its neighbor blocks.
@@ -268,18 +335,15 @@ namespace HeiProMap {
         const Weights &weights() const { return w; }
 
         uint32_t edges_to(const vertex_t v, const partition_t block) const {
-            if (__builtin_expect(conn[v].count != 255, 1)) {
-                const auto &inl = conn[v];
+            const auto &inl = conn[v];
+            if (__builtin_expect(inl.count != 255, 1)) {
                 for (uint8_t i = 0; i < inl.count; ++i) {
-                    if (inl.items[i].first == block) return inl.items[i].second;
+                    if (inl.blocks[i] == block) return inl.counts[i];
                 }
                 return 0;
             }
-            auto it = conn_overflow.find(v);
-            if (it != conn_overflow.end()) {
-                for (const auto &p : it->second) {
-                    if (p.first == block) return p.second;
-                }
+            for (const auto &p : conn_overflow[static_cast<size_t>(inl.blocks[0])]) {
+                if (p.first == block) return p.second;
             }
             return 0;
         }
@@ -323,7 +387,8 @@ namespace HeiProMap {
         Weights w;
         AlignedArray<partition_t> part;
         AlignedArray<InlineConn> conn; // vertex -> inline list of (block, number of edges)
-        std::unordered_map<vertex_t, std::vector<ConnItem> > conn_overflow; // overflow for vertices with > 8 foreign blocks
+        std::vector<std::vector<ConnItem> > conn_overflow; // O(1) indexed overflow for vertices with > INLINE_CAP blocks
+        std::vector<size_t> conn_overflow_free; // recycled overflow indices
         struct Region {
             uint32_t count = 0;
         };
@@ -346,40 +411,58 @@ namespace HeiProMap {
             InlineConn &inl = conn[v];
             if (__builtin_expect(inl.count != 255, 1)) {
                 for (uint8_t i = 0; i < inl.count; ++i) {
-                    if (inl.items[i].first == block) {
-                        inl.items[i].second = static_cast<uint32_t>(static_cast<int64_t>(inl.items[i].second) + delta);
-                        if (inl.items[i].second == 0) {
-                            inl.items[i] = inl.items[inl.count - 1];
+                    if (inl.blocks[i] == block) {
+                        inl.counts[i] = static_cast<uint32_t>(static_cast<int64_t>(inl.counts[i]) + delta);
+                        if (inl.counts[i] == 0) {
+                            inl.blocks[i] = inl.blocks[inl.count - 1];
+                            inl.counts[i] = inl.counts[inl.count - 1];
                             --inl.count;
                         }
                         return;
                     }
                 }
-                if (__builtin_expect(inl.count < 8, 1)) {
-                    inl.items[inl.count++] = {block, static_cast<uint32_t>(delta)};
+                if (__builtin_expect(inl.count < INLINE_CAP, 1)) {
+                    inl.blocks[inl.count] = block;
+                    inl.counts[inl.count] = static_cast<uint32_t>(delta);
+                    ++inl.count;
                     return;
                 }
-                // Spill to overflow: was 8 items, now adding 9th
-                auto &vec = conn_overflow[v];
-                vec.reserve(16);
-                for (size_t i = 0; i < 8; ++i) { vec.push_back(inl.items[i]); }
+                // Spill to overflow: was INLINE_CAP items, now adding next
+                size_t ov_idx;
+                if (!conn_overflow_free.empty()) {
+                    ov_idx = conn_overflow_free.back();
+                    conn_overflow_free.pop_back();
+                } else {
+                    ov_idx = conn_overflow.size();
+                    conn_overflow.emplace_back();
+                }
+                auto &vec = conn_overflow[ov_idx];
+                vec.clear();
+                if (vec.capacity() < INLINE_CAP * 2) { vec.reserve(INLINE_CAP * 2); }
+                for (uint8_t i = 0; i < INLINE_CAP; ++i) { vec.push_back({inl.blocks[i], inl.counts[i]}); }
                 vec.push_back({block, static_cast<uint32_t>(delta)});
+                inl.blocks[0] = static_cast<partition_t>(ov_idx);
                 inl.count = 255;
                 return;
             }
 
             // Already in overflow
-            auto &vec = conn_overflow[v];
+            const size_t ov_idx = static_cast<size_t>(inl.blocks[0]);
+            auto &vec = conn_overflow[ov_idx];
             for (size_t i = 0; i < vec.size(); ++i) {
                 if (vec[i].first == block) {
                     vec[i].second = static_cast<uint32_t>(static_cast<int64_t>(vec[i].second) + delta);
                     if (vec[i].second == 0) {
                         vec[i] = vec.back();
                         vec.pop_back();
-                        if (vec.size() <= 8) {
-                            for (size_t j = 0; j < vec.size(); ++j) { inl.items[j] = vec[j]; }
+                        if (vec.size() <= INLINE_CAP) {
+                            for (size_t j = 0; j < vec.size(); ++j) {
+                                inl.blocks[j] = vec[j].first;
+                                inl.counts[j] = vec[j].second;
+                            }
                             inl.count = static_cast<uint8_t>(vec.size());
-                            conn_overflow.erase(v);
+                            vec.clear();
+                            conn_overflow_free.push_back(ov_idx);
                         }
                     }
                     return;
