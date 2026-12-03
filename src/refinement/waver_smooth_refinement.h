@@ -53,11 +53,32 @@ namespace HeiProMap {
             std::vector<Entry> table;
             u64 mask = 0;
 
-            void init(size_t expected_elements) {
+            void init(size_t expected_elements, const int n_threads = 1) {
                 size_t cap = 16;
                 while (cap < expected_elements * 2) { cap <<= 1; }
                 mask = cap - 1;
-                table.assign(cap, {0, 0});
+                table.resize(cap);
+                #pragma omp parallel for schedule(static) num_threads(n_threads) if(cap >= 65536 && n_threads > 1)
+                for (size_t i = 0; i < cap; ++i) {
+                    table[i] = {0, 0};
+                }
+            }
+
+            // Lock-free parallel insert when caller guarantees all keys are unique and non-zero.
+            inline void insert_unique_parallel(u64 k, int64_t val) {
+                u64 idx = hash(k) & mask;
+                while (true) {
+                    u64 cur = __atomic_load_n(&table[idx].key, __ATOMIC_RELAXED);
+                    if (cur == 0) {
+                        u64 expected = 0;
+                        if (__atomic_compare_exchange_n(&table[idx].key, &expected, k, false,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                            table[idx].count = val;
+                            return;
+                        }
+                    }
+                    idx = (idx + 1) & mask;
+                }
             }
 
             static inline u64 hash(u64 x) {
@@ -413,12 +434,24 @@ namespace HeiProMap {
 
                 size_t total_pairs = 0;
                 for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
-                cut.init(total_pairs + 2048);
-                for (int t = 0; t < n_threads; ++t) {
-                    for (const auto &[k_pair, c] : t_pairs[t]) {
-                        cut.add(k_pair, c);
+                cut.init(total_pairs + 2048, n_threads);
+                #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
+                {
+                    const int tid = omp_get_thread_num();
+                    if (tid < n_threads) {
+                        for (const auto &[k_pair, c] : t_pairs[tid]) {
+                            cut.insert_unique_parallel(k_pair, c);
+                        }
+                        t_pairs[tid].clear();
                     }
-                    t_pairs[t].clear();
+                }
+                if (total_pairs < 16384 || n_threads <= 1) {
+                    for (int t = 0; t < n_threads; ++t) {
+                        for (const auto &[k_pair, c] : t_pairs[t]) {
+                            cut.add(k_pair, c);
+                        }
+                        t_pairs[t].clear();
+                    }
                 }
             }
 

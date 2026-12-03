@@ -107,7 +107,7 @@ namespace HeiProMap {
             if (i + 4 < n) {
                 const vertex_t u = vertex(i + 4);
                 __builtin_prefetch(&g.edges_v[g.neighborhoods[u]]);
-                __builtin_prefetch(&g.edges_w[g.neighborhoods[u]]);
+                if (!g.uniform_e_weights) { __builtin_prefetch(&g.edges_w[g.neighborhoods[u]]); }
             }
             if (i + 2 < n) {
                 const vertex_t u = vertex(i + 2);
@@ -133,7 +133,7 @@ namespace HeiProMap {
                 bv = &t_bv;
                 rows.assign(k, {});
                 valid.assign(k, 0);
-                acc.assign(k, 0);
+                acc.clear();
             }
 
             // Compact read-only flat CSR snapshot for cache-friendly Phase 1 exploration
@@ -205,12 +205,19 @@ namespace HeiProMap {
                 #pragma omp parallel num_threads(n_threads)
                 {
                     std::vector<Entry> local_tmp;
+                    std::vector<vertex_t> local_bnd;
                     local_tmp.reserve(32);
+                    local_bnd.reserve(32);
                     #pragma omp for schedule(dynamic, 128)
                     for (partition_t x = 0; x < k; ++x) {
                         if (valid[x]) { continue; }
                         local_tmp.clear();
-                        for (const vertex_t u : bv->boundary(x)) {
+                        local_bnd.clear();
+                        for (const vertex_t u : bv->boundary(x)) { local_bnd.push_back(u); }
+                        const size_t nb = local_bnd.size();
+                        for (size_t bi = 0; bi < nb; ++bi) {
+                            prefetch_ahead(*g, *pm, bi, nb, [&](const size_t at) { return local_bnd[at]; });
+                            const vertex_t u = local_bnd[bi];
                             for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                                 const partition_t d = (*pm)[g->edges_v[j]];
                                 if (d == x) { continue; }
@@ -336,6 +343,7 @@ namespace HeiProMap {
             std::vector<partition_t> dirty; // blocks with a non-zero entry in acc
 
             void build(const partition_t x) {
+                if (acc.size() < rows.size()) { acc.assign(rows.size(), 0); }
                 for (const vertex_t u : bv->boundary(x)) {
                     for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                         const partition_t d = (*pm)[g->edges_v[j]];
@@ -963,56 +971,60 @@ namespace HeiProMap {
                 }
                 }
 
-                // Phase 2: Parallel per-thread sort + merge, then serial recheck and execution
+                // Phase 2: Parallel sort of lightweight (gain, index) pairs, then multi-wave parallel commit
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase2");
                 const auto t_p2_start = clock::now();
-                auto cmp_msg_cand = [](const CandidateGroupMove &a, const CandidateGroupMove &b) {
-                    return a.gain > b.gain;
-                };
                 std::vector<CandidateGroupMove> all_candidates;
                 size_t total_cand_count = 0;
                 for (int t = 0; t < n_threads; ++t) {
                     total_cand_count += t_sc[t].local_moves.size();
                 }
                 if (total_cand_count > 0) {
+                    all_candidates.reserve(total_cand_count);
+                    for (int t = 0; t < n_threads; ++t) {
+                        all_candidates.insert(all_candidates.end(),
+                                              t_sc[t].local_moves.begin(),
+                                              t_sc[t].local_moves.end());
+                        t_sc[t].local_moves.clear();
+                    }
+                    std::vector<std::pair<f64, u32>> order(total_cand_count);
+                    f64 total_theoretical_gain = 0.0;
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:total_theoretical_gain) if(total_cand_count >= 16384)
+                    for (size_t i = 0; i < total_cand_count; ++i) {
+                        order[i] = {all_candidates[i].gain, static_cast<u32>(i)};
+                        total_theoretical_gain += all_candidates[i].gain;
+                    }
+                    auto cmp_ord = [](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
+                        return a.first > b.first;
+                    };
                     if (n_threads > 1 && total_cand_count >= 16384) {
+                        const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
                         #pragma omp parallel for schedule(static) num_threads(n_threads)
                         for (int t = 0; t < n_threads; ++t) {
-                            std::sort(t_sc[t].local_moves.begin(), t_sc[t].local_moves.end(), cmp_msg_cand);
+                            const size_t lo = static_cast<size_t>(t) * chunk;
+                            const size_t hi = std::min(total_cand_count, lo + chunk);
+                            if (lo < hi) { std::sort(order.begin() + lo, order.begin() + hi, cmp_ord); }
                         }
-                        std::vector<std::vector<CandidateGroupMove>> cur(n_threads);
-                        for (int t = 0; t < n_threads; ++t) cur[t] = std::move(t_sc[t].local_moves);
-                        while (cur.size() > 1) {
-                            const size_t pairs = cur.size() / 2;
-                            const size_t next_sz = (cur.size() + 1) / 2;
-                            std::vector<std::vector<CandidateGroupMove>> nxt(next_sz);
-                            #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(pairs)))
-                            for (size_t i = 0; i < pairs; ++i) {
-                                nxt[i].resize(cur[2 * i].size() + cur[2 * i + 1].size());
-                                std::merge(cur[2 * i].begin(), cur[2 * i].end(),
-                                           cur[2 * i + 1].begin(), cur[2 * i + 1].end(),
-                                           nxt[i].begin(), cmp_msg_cand);
+                        std::vector<std::pair<f64, u32>> tmp(total_cand_count);
+                        size_t width = chunk;
+                        while (width < total_cand_count) {
+                            const size_t num_pairs = (total_cand_count + 2 * width - 1) / (2 * width);
+                            #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(num_pairs)))
+                            for (size_t p = 0; p < num_pairs; ++p) {
+                                const size_t lo = p * 2 * width;
+                                const size_t mid = std::min(total_cand_count, lo + width);
+                                const size_t hi = std::min(total_cand_count, lo + 2 * width);
+                                std::merge(order.begin() + lo, order.begin() + mid,
+                                           order.begin() + mid, order.begin() + hi,
+                                           tmp.begin() + lo, cmp_ord);
                             }
-                            if (cur.size() % 2 == 1) { nxt[next_sz - 1] = std::move(cur.back()); }
-                            cur = std::move(nxt);
+                            order.swap(tmp);
+                            width *= 2;
                         }
-                        all_candidates = std::move(cur[0]);
                     } else {
-                        all_candidates.reserve(total_cand_count);
-                        for (int t = 0; t < n_threads; ++t) {
-                            all_candidates.insert(all_candidates.end(),
-                                                  t_sc[t].local_moves.begin(),
-                                                  t_sc[t].local_moves.end());
-                            t_sc[t].local_moves.clear();
-                        }
-                        std::sort(all_candidates.begin(), all_candidates.end(), cmp_msg_cand);
+                        std::sort(order.begin(), order.end(), cmp_ord);
                     }
 
-                    // Compute total theoretical gain across all candidates
-                    f64 total_theoretical_gain = 0.0;
-                    for (const auto &cand : all_candidates) {
-                        total_theoretical_gain += cand.gain;
-                    }
                     const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
@@ -1023,13 +1035,12 @@ namespace HeiProMap {
                     conflict_queue.clear();
 
                     // Partition candidates up to cutoff into a conflict-free parallel wave + serial conflict tail
-                    const size_t n_all = all_candidates.size();
-                    for (size_t ci = 0; ci < n_all; ++ci) {
+                    for (const auto &[g_val, ci] : order) {
                         if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
                             break;
                         }
                         const auto &cand = all_candidates[ci];
-                        remaining_theoretical_gain -= cand.gain;
+                        remaining_theoretical_gain -= g_val;
 
                         const partition_t A = cand.from;
                         const partition_t C = cand.to;
