@@ -181,12 +181,38 @@ namespace HeiProMap {
                     }
                 }
             }
-            for (vertex_t u = 0; u < g->n; ++u) {
-                for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
-                    if (part[g->edges_v[j]] == part[u]) { ++internal[part[u]]; }
+            if (!track_regions) {
+                #pragma omp parallel for schedule(static) if(g->n >= 16384)
+                for (vertex_t u = 0; u < g->n; ++u) {
+                    const partition_t b = part[u];
+                    int64_t foreign = 0;
+                    int64_t loc = 0;
+                    for (const auto &[block, count]: connections(u)) {
+                        if (block == b) {
+                            loc += static_cast<int64_t>(count);
+                        } else {
+                            ++foreign;
+                            #pragma omp atomic
+                            rv[block] += 1;
+                        }
+                    }
+                    if (loc > 0) {
+                        #pragma omp atomic
+                        internal[b] += loc;
+                    }
+                    if (foreign > 0) {
+                        #pragma omp atomic
+                        sv[b] += foreign;
+                    }
                 }
+            } else {
+                for (vertex_t u = 0; u < g->n; ++u) {
+                    for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
+                        if (part[g->edges_v[j]] == part[u]) { ++internal[part[u]]; }
+                    }
+                }
+                for (vertex_t u = 0; u < g->n; ++u) { reg(u, +1); }
             }
-            for (vertex_t u = 0; u < g->n; ++u) { reg(u, +1); }
             dirty.clear();
             ++epoch;
         }
@@ -239,6 +265,7 @@ namespace HeiProMap {
         }
 
         bool has_region_tracking() const { return track_regions; }
+        const Weights &weights() const { return w; }
 
         uint32_t edges_to(const vertex_t v, const partition_t block) const {
             if (__builtin_expect(conn[v].count != 255, 1)) {

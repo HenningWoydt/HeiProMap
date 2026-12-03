@@ -141,6 +141,17 @@ namespace HeiProMap {
                 return rows[x];
             }
 
+            const std::vector<Entry> &neighbors_const(const partition_t x) const {
+                return rows[x];
+            }
+
+            weight_t weight_const(const partition_t x, const partition_t y) const {
+                const std::vector<Entry> &row = rows[x];
+                const auto it = std::lower_bound(row.begin(), row.end(), y,
+                                                 [](const Entry &e, const partition_t t) { return e.target < t; });
+                return it != row.end() && it->target == y ? it->weight : 0;
+            }
+
             void build_all_parallel(const int n_threads) {
                 const partition_t k = rows.size();
                 if (n_threads <= 1 || k < 256) {

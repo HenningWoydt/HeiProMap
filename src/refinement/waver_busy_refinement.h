@@ -69,16 +69,137 @@ namespace HeiProMap {
                        const WaverBusyRefinementConfiguration &t_busy,
                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                        MemoryPool *pool = nullptr, const size_t capacity = 0)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link),
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
                   busy(t_busy) {
                 if (busy.exact) { tracker.initialize(t_g, t_pm, this->k, busy.costs, pool, capacity); }
             }
 
+            struct SpecBusyMove {
+                partition_t a = NO_ID;
+                partition_t best_c = NO_ID;
+                weight_t weight = 0;
+                u64 tried = 0;
+                std::vector<vertex_t> group;
+                std::vector<partition_t> affected;
+            };
+
+            // Read-only exact evaluation of moving sorted `group` from `a` to `c` (requires !tracker.has_region_tracking()).
+            bool eval_exact_readonly(const partition_t a,
+                                     const partition_t c,
+                                     const std::vector<vertex_t> &group,
+                                     const std::vector<std::pair<partition_t, weight_t> > &ext,
+                                     const weight_t weight_to_own,
+                                     const std::vector<std::pair<vertex_t, uint32_t> > &ext_nb,
+                                     const int64_t e_in_G,
+                                     std::vector<std::pair<partition_t, f64> > &deltas,
+                                     std::vector<partition_t> &new_blks,
+                                     f64 &before_out,
+                                     f64 &after_out) const {
+                deltas.clear();
+                auto add_delta = [&](const partition_t blk, const f64 val) {
+                    for (auto &p : deltas) {
+                        if (p.first == blk) { p.second += val; return; }
+                    }
+                    deltas.emplace_back(blk, val);
+                };
+
+                const auto &W = tracker.weights();
+
+                // 1. Message degree deltas
+                const weight_t w_ac = quotient.weight_const(a, c);
+                weight_t dw_to_c = 0;
+                for (const auto &[d, dw] : ext) {
+                    if (d == c) {
+                        dw_to_c = dw;
+                    } else {
+                        if (quotient.weight_const(a, d) == dw) {
+                            add_delta(a, -W.message);
+                            add_delta(d, -W.message);
+                        }
+                        if (quotient.weight_const(c, d) == 0) {
+                            add_delta(c, W.message);
+                            add_delta(d, W.message);
+                        }
+                    }
+                }
+                const weight_t new_w_ac = w_ac - dw_to_c + weight_to_own;
+                if (w_ac > 0 && new_w_ac == 0) {
+                    add_delta(a, -W.message);
+                    add_delta(c, -W.message);
+                } else if (w_ac == 0 && new_w_ac > 0) {
+                    add_delta(a, W.message);
+                    add_delta(c, W.message);
+                }
+
+                // 2. Internal edges inside G
+                if (e_in_G > 0) {
+                    add_delta(a, -W.local_nnz * static_cast<f64>(e_in_G));
+                    add_delta(c, W.local_nnz * static_cast<f64>(e_in_G));
+                }
+
+                // 3. Vertices in G: old vs new foreign blocks
+                for (const vertex_t u : group) {
+                    for (const auto &[blk, cnt] : tracker.connections(u)) {
+                        if (blk != a) {
+                            add_delta(a, -W.send_value);
+                            add_delta(blk, -W.receive_value);
+                        }
+                    }
+                    new_blks.clear();
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        const partition_t nb = std::binary_search(group.begin(), group.end(), v) ? c : pm[v];
+                        if (nb != c) { new_blks.push_back(nb); }
+                    }
+                    std::sort(new_blks.begin(), new_blks.end());
+                    new_blks.erase(std::unique(new_blks.begin(), new_blks.end()), new_blks.end());
+                    for (const partition_t blk : new_blks) {
+                        add_delta(c, W.send_value);
+                        add_delta(blk, W.receive_value);
+                    }
+                }
+
+                // 4. External neighbors of G
+                for (const auto &[v, cnt] : ext_nb) {
+                    const partition_t b = pm[v];
+                    if (b == a) {
+                        add_delta(a, -W.local_nnz * 2.0 * static_cast<f64>(cnt));
+                    } else if (b == c) {
+                        add_delta(c, W.local_nnz * 2.0 * static_cast<f64>(cnt));
+                    }
+                    const uint32_t old_a = tracker.edges_to(v, a);
+                    const uint32_t old_c = tracker.edges_to(v, c);
+                    if (b != a && old_a > 0 && old_a == cnt) {
+                        add_delta(b, -W.send_value);
+                        add_delta(a, -W.receive_value);
+                    }
+                    if (b != c && old_c == 0 && cnt > 0) {
+                        add_delta(b, W.send_value);
+                        add_delta(c, W.receive_value);
+                    }
+                }
+
+                f64 before = 0.0, after = 0.0;
+                const f64 p = busy.power;
+                for (const auto &[blk, d_load] : deltas) {
+                    const f64 old_l = tracker.load(blk, quotient.neighbors_const(blk).size());
+                    const f64 new_l = old_l + d_load;
+                    before += fast_pow(old_l, p);
+                    after += fast_pow(new_l, p);
+                }
+                before_out = before;
+                after_out = after;
+                return true;
+            }
+
             void run() {
                 u64 stale = 0;
+                const int n_threads = std::max(1, omp_get_max_threads());
+                std::vector<u32> touched_stamp;
+                u32 commit_gen = 0;
                 for (u64 round = 0; round < busy.max_rounds; ++round) {
                     std::vector<f64> loads(k);
-                    quotient.build_all_parallel(omp_get_max_threads());
+                    quotient.build_all_parallel(n_threads);
                     #pragma omp parallel for schedule(static) if(k >= 4096)
                     for (partition_t x = 0; x < k; ++x) { loads[x] = load(x); }
                     std::vector<partition_t> order(k);
@@ -91,11 +212,180 @@ namespace HeiProMap {
                     const f64 max_before = loads[order.front()];
 
                     u64 tried = 0, kept = 0;
-                    for (const partition_t a: order) {
-                        if (load(a) < threshold) { continue; }
-                        const auto result = relieve(a);
-                        tried += result.first;
-                        kept += result.second;
+                    const bool can_parallel = busy.exact && !tracker.has_region_tracking() && !busy.chain &&
+                                              n_threads > 1 && order.size() >= 64;
+                    if (can_parallel) {
+                        std::vector<SpecBusyMove> spec(order.size());
+                        #pragma omp parallel num_threads(n_threads)
+                        {
+                            std::vector<std::pair<weight_t, partition_t> > cand;
+                            std::vector<vertex_t> group;
+                            std::vector<std::pair<partition_t, weight_t> > ext;
+                            std::vector<std::pair<vertex_t, uint32_t> > ext_nb;
+                            std::vector<vertex_t> ext_nb_raw;
+                            std::vector<partition_t> targets;
+                            std::vector<std::pair<partition_t, f64> > deltas;
+                            std::vector<partition_t> new_blks;
+
+                            #pragma omp for schedule(dynamic, 32)
+                            for (size_t idx = 0; idx < order.size(); ++idx) {
+                                const partition_t a = order[idx];
+                                if (loads[a] < threshold) { continue; }
+                                cand.clear();
+                                for (const auto &he : quotient.neighbors_const(a)) { cand.emplace_back(he.weight, he.target); }
+                                std::sort(cand.begin(), cand.end());
+                                if (cand.size() > busy.max_tries) { cand.resize(busy.max_tries); }
+
+                                u64 local_tried = 0;
+                                for (const auto &[w_ae, e] : cand) {
+                                    group.clear();
+                                    const size_t bn = bv.size(a);
+                                    for (size_t i = 0; i < bn; ++i) {
+                                        const vertex_t u = bv.get(a, i);
+                                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                            if (pm[g.edges_v[j]] == e) {
+                                                group.push_back(u);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (group.empty()) { continue; }
+                                    std::sort(group.begin(), group.end());
+
+                                    weight_t g_weight = 0;
+                                    for (const vertex_t u : group) { g_weight += g.v_weight(u); }
+                                    if (pm.bweights[a] - g_weight < pm.get_lmin(a)) { continue; }
+
+                                    // Compute group ext, weight_to_own, ext_nb, e_in_G read-only
+                                    ext.clear();
+                                    ext_nb_raw.clear();
+                                    weight_t weight_to_own = 0;
+                                    int64_t e_in_G = 0;
+                                    for (const vertex_t u : group) {
+                                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                            const vertex_t v = g.edges_v[j];
+                                            if (std::binary_search(group.begin(), group.end(), v)) {
+                                                ++e_in_G;
+                                                continue;
+                                            }
+                                            ext_nb_raw.push_back(v);
+                                            const partition_t d = pm[v];
+                                            const weight_t ew = g.edge_w(j);
+                                            if (d == a) {
+                                                weight_to_own += ew;
+                                            } else {
+                                                bool found = false;
+                                                for (auto &p : ext) {
+                                                    if (p.first == d) { p.second += ew; found = true; break; }
+                                                }
+                                                if (!found) { ext.emplace_back(d, ew); }
+                                            }
+                                        }
+                                    }
+                                    std::sort(ext.begin(), ext.end());
+                                    std::sort(ext_nb_raw.begin(), ext_nb_raw.end());
+                                    ext_nb.clear();
+                                    for (const vertex_t v : ext_nb_raw) {
+                                        if (!ext_nb.empty() && ext_nb.back().first == v) {
+                                            ++ext_nb.back().second;
+                                        } else {
+                                            ext_nb.emplace_back(v, 1u);
+                                        }
+                                    }
+
+                                    // Build targets read-only
+                                    targets.clear();
+                                    targets.push_back(e);
+                                    for (const auto &he : quotient.neighbors_const(e)) {
+                                        if (he.target != a && he.target != e) { targets.push_back(he.target); }
+                                    }
+                                    if (busy.wide) {
+                                        for (const auto &[d, dw] : ext) {
+                                            if (d != a && std::find(targets.begin(), targets.end(), d) == targets.end()) {
+                                                targets.push_back(d);
+                                            }
+                                        }
+                                    }
+
+                                    partition_t best_c = NO_ID;
+                                    f64 best_gain = 0.0;
+                                    std::vector<partition_t> best_affected;
+                                    for (const partition_t c : targets) {
+                                        if (pm.bweights[c] + g_weight > pm.get_lmax(c)) { continue; }
+                                        f64 before = 0.0, after = 0.0;
+                                        eval_exact_readonly(a, c, group, ext, weight_to_own, ext_nb, e_in_G,
+                                                            deltas, new_blks, before, after);
+                                        ++local_tried;
+                                        const f64 gain = before - after;
+                                        if (gain > best_gain && gain > busy.min_gain * before) {
+                                            best_gain = gain;
+                                            best_c = c;
+                                            best_affected.clear();
+                                            best_affected.reserve(deltas.size() + 2);
+                                            best_affected.push_back(a);
+                                            best_affected.push_back(c);
+                                            for (const auto &[blk, dl] : deltas) { best_affected.push_back(blk); }
+                                        }
+                                    }
+                                    if (best_c != NO_ID) {
+                                        spec[idx].a = a;
+                                        spec[idx].best_c = best_c;
+                                        spec[idx].weight = g_weight;
+                                        spec[idx].group = group;
+                                        spec[idx].affected = std::move(best_affected);
+                                        break;
+                                    }
+                                }
+                                spec[idx].tried = local_tried;
+                            }
+                        }
+
+                        // Deterministic serial commit of mutually non-conflicting moves;
+                        // defer serial relieve() for conflicts & still-busy PEs until after the wave
+                        // so touched_stamp is never invalidated mid-wave.
+                        if (touched_stamp.size() < k) { touched_stamp.assign(k, 0); }
+                        if (++commit_gen == 0) {
+                            std::fill(touched_stamp.begin(), touched_stamp.end(), 0);
+                            commit_gen = 1;
+                        }
+                        std::vector<partition_t> retry_list;
+                        for (size_t idx = 0; idx < order.size(); ++idx) {
+                            tried += spec[idx].tried;
+                            const partition_t a = order[idx];
+                            if (spec[idx].best_c == NO_ID) { continue; }
+                            bool conflict = false;
+                            for (const partition_t blk : spec[idx].affected) {
+                                if (touched_stamp[blk] == commit_gen) { conflict = true; break; }
+                            }
+                            if (!conflict &&
+                                pm.bweights[a] - spec[idx].weight >= pm.get_lmin(a) &&
+                                pm.bweights[spec[idx].best_c] + spec[idx].weight <= pm.get_lmax(spec[idx].best_c)) {
+                                typename Base::Candidate group_c;
+                                group_c.group = std::move(spec[idx].group);
+                                measure(a, group_c);
+                                apply(group_c, a, spec[idx].best_c);
+                                for (const vertex_t u : group_c.group) { tracker.move(u, a, spec[idx].best_c); }
+                                for (const partition_t blk : spec[idx].affected) { touched_stamp[blk] = commit_gen; }
+                                ++kept;
+                                if (load(a) >= threshold) { retry_list.push_back(a); }
+                            } else {
+                                retry_list.push_back(a);
+                            }
+                        }
+                        for (const partition_t a : retry_list) {
+                            if (load(a) >= threshold) {
+                                const auto res = relieve(a);
+                                tried += res.first;
+                                kept += res.second;
+                            }
+                        }
+                    } else {
+                        for (const partition_t a: order) {
+                            if (load(a) < threshold) { continue; }
+                            const auto result = relieve(a);
+                            tried += result.first;
+                            kept += result.second;
+                        }
                     }
                     f64 max_after = 0.0;
                     if (busy.verbose || busy.patience > 0) {
