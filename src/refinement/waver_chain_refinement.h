@@ -917,6 +917,15 @@ namespace HeiProMap {
                 bool best_fits = false;
                 f64 best_delta = -1e300;
 
+                // Precompute max room among the ~2 blocks in delta_bw that lost weight (gained extra room)
+                weight_t max_delta_room = 0;
+                for (const auto &[blk, dbw] : delta_bw) {
+                    if (blk != from && dbw < 0) {
+                        const weight_t r = base_pm.get_lmax(blk) - (base_pm.bweights[blk] + dbw);
+                        if (r > max_delta_room) { max_delta_room = r; }
+                    }
+                }
+
                 for (size_t idx = 0; idx < ej_nbrs.size(); ++idx) {
                     const partition_t e = ej_nbrs[idx];
                     const weight_t group_weight = ej_weights[idx];
@@ -925,10 +934,17 @@ namespace HeiProMap {
                     if (!partial) {
                         if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
                         if (need_fit) {
-                            bool room = bweight(e) + group_weight <= base_pm.get_lmax(e);
-                            for (const auto &hn : q_neighbors(e)) {
-                                if (room) { break; }
-                                room = hn.target != from && bweight(hn.target) + group_weight <= base_pm.get_lmax(hn.target);
+                            bool room = false;
+                            if (base_room && max_delta_room < group_weight) {
+                                const BlockRoom &br = (*base_room)[e];
+                                const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
+                                room = (br.self >= group_weight || r_nbr >= group_weight);
+                            } else {
+                                room = bweight(e) + group_weight <= base_pm.get_lmax(e);
+                                for (const auto &hn : q_neighbors(e)) {
+                                    if (room) { break; }
+                                    room = hn.target != from && bweight(hn.target) + group_weight <= base_pm.get_lmax(hn.target);
+                                }
                             }
                             if (!room) { continue; }
                         }
@@ -937,14 +953,20 @@ namespace HeiProMap {
                     if (ej_cand.group.empty()) { continue; }
                     measure(from, ej_cand);
                     if (ej_cand.weight < over || bw_from - ej_cand.weight < lmin_from) { continue; }
-                    targets_of(from, e, ej_targets);
-                    if (need_fit) {
-                        size_t kept = 0;
-                        for (const partition_t to : ej_targets) {
-                            if (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
-                        }
-                        ej_targets.resize(kept);
+                    if (need_fit && base_room && max_delta_room < ej_cand.weight && (*base_room)[e].max1 < ej_cand.weight) {
+                        ej_targets.clear();
+                        if (bweight(e) + ej_cand.weight <= base_pm.get_lmax(e)) { ej_targets.push_back(e); }
                         if (ej_targets.empty()) { continue; }
+                    } else {
+                        targets_of(from, e, ej_targets);
+                        if (need_fit) {
+                            size_t kept = 0;
+                            for (const partition_t to : ej_targets) {
+                                if (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
+                            }
+                            ej_targets.resize(kept);
+                            if (ej_targets.empty()) { continue; }
+                        }
                     }
                     const f64 min_thr = last
                                             ? std::max(best_delta, min_chain_gain - total)

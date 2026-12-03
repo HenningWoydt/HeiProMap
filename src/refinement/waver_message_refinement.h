@@ -204,28 +204,39 @@ namespace HeiProMap {
                 }
                 #pragma omp parallel num_threads(n_threads)
                 {
-                    std::vector<weight_t> local_acc(k, 0);
-                    std::vector<partition_t> local_dirty;
-                    #pragma omp for schedule(dynamic, 64)
+                    std::vector<Entry> local_tmp;
+                    local_tmp.reserve(32);
+                    #pragma omp for schedule(dynamic, 128)
                     for (partition_t x = 0; x < k; ++x) {
                         if (valid[x]) { continue; }
+                        local_tmp.clear();
                         for (const vertex_t u : bv->boundary(x)) {
                             for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                                 const partition_t d = (*pm)[g->edges_v[j]];
                                 if (d == x) { continue; }
-                                if (local_acc[d] == 0) { local_dirty.push_back(d); }
-                                local_acc[d] += g->edge_w(j);
+                                const weight_t w = g->edge_w(j);
+                                if (!local_tmp.empty() && local_tmp.back().target == d) {
+                                    local_tmp.back().weight += w;
+                                } else {
+                                    local_tmp.push_back({d, w});
+                                }
                             }
                         }
-                        std::sort(local_dirty.begin(), local_dirty.end());
                         std::vector<Entry> &row = rows[x];
                         row.clear();
-                        row.reserve(local_dirty.size());
-                        for (const partition_t d: local_dirty) {
-                            row.push_back({d, local_acc[d]});
-                            local_acc[d] = 0;
+                        if (!local_tmp.empty()) {
+                            std::sort(local_tmp.begin(), local_tmp.end(),
+                                      [](const Entry &a, const Entry &b) { return a.target < b.target; });
+                            size_t wr = 0;
+                            for (size_t rd = 1; rd < local_tmp.size(); ++rd) {
+                                if (local_tmp[rd].target == local_tmp[wr].target) {
+                                    local_tmp[wr].weight += local_tmp[rd].weight;
+                                } else {
+                                    local_tmp[++wr] = local_tmp[rd];
+                                }
+                            }
+                            row.assign(local_tmp.begin(), local_tmp.begin() + wr + 1);
                         }
-                        local_dirty.clear();
                         valid[x] = 1;
                     }
                 }
@@ -688,6 +699,8 @@ namespace HeiProMap {
                         sc.bnd_ext_off[vi] = ext_beg;
                         weight_t own_tot = 0;
 
+                        partition_t last_D = NO_ID;
+                        u32 last_slot = UINT32_MAX;
                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                             const vertex_t v = g.edges_v[j];
                             const partition_t D = p_manager[v];
@@ -696,17 +709,23 @@ namespace HeiProMap {
                                 own_tot += w;
                                 continue;
                             }
-                            // Map D to its slot s in row_A (0..r_sz-1)
+                            // Map D to its slot s in row_A (0..r_sz-1), caching last_D
                             u32 slot = UINT32_MAX;
-                            if (r_sz <= 16) {
-                                for (size_t s = 0; s < r_sz; ++s) {
-                                    if (row_A[s].target == D) { slot = static_cast<u32>(s); break; }
-                                }
+                            if (D == last_D) {
+                                slot = last_slot;
                             } else {
-                                const auto *it = std::lower_bound(
-                                    row_A, row_A + r_sz, D,
-                                    [](const auto &e, const partition_t t) { return e.target < t; });
-                                if (it != row_A + r_sz && it->target == D) { slot = static_cast<u32>(it - row_A); }
+                                if (r_sz <= 16) {
+                                    for (size_t s = 0; s < r_sz; ++s) {
+                                        if (row_A[s].target == D) { slot = static_cast<u32>(s); break; }
+                                    }
+                                } else {
+                                    const auto *it = std::lower_bound(
+                                        row_A, row_A + r_sz, D,
+                                        [](const auto &e, const partition_t t) { return e.target < t; });
+                                    if (it != row_A + r_sz && it->target == D) { slot = static_cast<u32>(it - row_A); }
+                                }
+                                last_D = D;
+                                last_slot = slot;
                             }
                             if (slot == UINT32_MAX) { continue; }
                             bool merged = false;
