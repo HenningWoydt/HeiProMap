@@ -1324,7 +1324,9 @@ namespace HeiProMap {
                              const size_t h, const size_t w, const size_t fine_w, const InsideFn &inside,
                              const CentreFn &outside_centre, const GroupFn &outside_group,
                              const std::vector<partition_t> &assignment, std::vector<vertex_t> &local_id,
-                             const u64 seed, std::vector<partition_t> &result) {
+                             const u64 seed, std::vector<partition_t> &result,
+                             const std::vector<partition_t> *old_part = nullptr,
+                             const u8 *cell_color = nullptr, const int cur_color = 4) {
             const graph_t &g = graphs.back();
             SpectralSmoothing smoothing = ac.spectral_smoothing;
             smoothing.threads = 1;
@@ -1364,7 +1366,8 @@ namespace HeiProMap {
             std::vector<f64> term_row(out_vertex.size()), term_col(out_vertex.size());
             for (size_t e = 0; e < out_vertex.size(); ++e) {
                 const vertex_t v = out_neighbor[e];
-                if (assignment[v] != NO_ID) {
+                const bool ready = (!cell_color || !old_part || cell_color[(*old_part)[v]] < cur_color);
+                if (ready && assignment[v] != NO_ID) {
                     term_row[e] = static_cast<f64>(assignment[v] / fine_w);
                     term_col[e] = static_cast<f64>(assignment[v] % fine_w);
                 } else {
@@ -1779,49 +1782,163 @@ namespace HeiProMap {
             // (saves ~1.0 GB on L1 / ~9.5 GB on L4).
             std::vector<vertex_t> shared_local_id(g.n);
 
+            // 4-color checkerboard over coarse cells eliminates concurrent read/write data races on assignment[v]
+            size_t coarse_w = 1;
+            while (coarse_w < coarse_k && std::abs(centre_row[coarse_w] - centre_row[0]) < 1e-9) { ++coarse_w; }
+            std::vector<u8> cell_color(coarse_k, 0);
+            std::vector<partition_t> color_cells[4];
+            struct CellRect {
+                size_t row0 = 0, col0 = 0, h = 0, w = 0;
+                bool rect_ok = false;
+            };
+            std::vector<CellRect> cell_rect(coarse_k);
+            for (partition_t c = 0; c < coarse_k; ++c) {
+                const size_t cr = static_cast<size_t>(c) / coarse_w;
+                const size_t cc = static_cast<size_t>(c) % coarse_w;
+                const u8 col = static_cast<u8>(((cr & 1) << 1) | (cc & 1));
+                cell_color[c] = col;
+                color_cells[col].push_back(c);
+                const auto &children = coarse_to_fine[c];
+                if (children.size() > 1) {
+                    size_t r0 = children[0] / fine_w, r1 = r0, c0 = children[0] % fine_w, c1 = c0;
+                    for (const partition_t f : children) {
+                        r0 = std::min(r0, f / fine_w);
+                        r1 = std::max(r1, f / fine_w);
+                        c0 = std::min(c0, f % fine_w);
+                        c1 = std::max(c1, f % fine_w);
+                    }
+                    const size_t hh = r1 - r0 + 1, ww = c1 - c0 + 1;
+                    if (hh * ww == children.size()) {
+                        cell_rect[c] = {r0, c0, hh, ww, true};
+                    }
+                }
+            }
+
             const int n_threads = std::max(1, static_cast<int>(ac.threads));
             #pragma omp parallel num_threads(n_threads)
             {
-                SplitRefineScratch split_sc;
-                #pragma omp for schedule(dynamic, 64)
-                for (partition_t c = 0; c < coarse_k; ++c) {
-                    const std::vector<partition_t> &children = coarse_to_fine[c];
-                    const size_t nv = first[c + 1] - first[c];
-                    if (nv == 0) { continue; }
-                    if (children.size() == 1) {
-                        for (size_t i = first[c]; i < first[c + 1]; ++i) { assignment[members[i]] = children[0]; }
-                        continue;
-                    }
-
-                    // The children form a rectangle of the fine grid.
-                    size_t row0 = children[0] / fine_w, row1 = row0, col0 = children[0] % fine_w, col1 = col0;
-                    for (const partition_t f: children) {
-                        row0 = std::min(row0, f / fine_w);
-                        row1 = std::max(row1, f / fine_w);
-                        col0 = std::min(col0, f % fine_w);
-                        col1 = std::max(col1, f % fine_w);
-                    }
-                    const size_t h = row1 - row0 + 1, w = col1 - col0 + 1;
-                    const size_t row0_cell = row0, col0_cell = col0;
-
-                    // Too few vertices (or an irregular set of children) to place: cut the cell into contiguous chunks.
-                    if (h * w != children.size() || nv < 8) {
-                        for (size_t i = 0; i < nv; ++i) {
-                            assignment[members[first[c] + i]] = children[i * children.size() / nv];
+                // Stage 1: Spectral placement of every coarse cell (4-color checkerboard, zero data race)
+                for (int color = 0; color < 4; ++color) {
+                    const auto &cells = color_cells[color];
+                    const size_t n_cells = cells.size();
+                    #pragma omp for schedule(dynamic, 32)
+                    for (size_t ci = 0; ci < n_cells; ++ci) {
+                        const partition_t c = cells[ci];
+                        const std::vector<partition_t> &children = coarse_to_fine[c];
+                        const size_t nv = first[c + 1] - first[c];
+                        if (nv == 0) { continue; }
+                        if (children.size() == 1) {
+                            for (size_t i = first[c]; i < first[c + 1]; ++i) { assignment[members[i]] = children[0]; }
+                            continue;
                         }
-                        continue;
+                        const CellRect &cr_info = cell_rect[c];
+                        if (!cr_info.rect_ok || nv < 8) {
+                            for (size_t i = 0; i < nv; ++i) {
+                                assignment[members[first[c] + i]] = children[i * children.size() / nv];
+                            }
+                            continue;
+                        }
+                        std::vector<partition_t> placed;
+                        place_rectangle(&members[first[c]], nv, cr_info.row0, cr_info.col0, cr_info.h, cr_info.w, fine_w,
+                                        [&](const vertex_t v) { return old_partition[v] == c; },
+                                        [&](const vertex_t v) { return std::pair<f64, f64>(centre_row[old_partition[v]], centre_col[old_partition[v]]); },
+                                        [&](const vertex_t v) { return static_cast<unsigned long long>(old_partition[v]); },
+                                        assignment, shared_local_id, ac.seed + c, placed,
+                                        &old_partition, cell_color.data(), color);
+                        for (size_t i = 0; i < nv; ++i) { assignment[members[first[c] + i]] = placed[i]; }
                     }
+                }
 
-                    std::vector<partition_t> placed;
-                    place_rectangle(&members[first[c]], nv, row0_cell, col0_cell, h, w, fine_w,
-                                    [&](const vertex_t v) { return old_partition[v] == c; },
-                                    [&](const vertex_t v) { return std::pair<f64, f64>(centre_row[old_partition[v]], centre_col[old_partition[v]]); },
-                                    [&](const vertex_t v) { return static_cast<unsigned long long>(old_partition[v]); },
-                                    assignment, shared_local_id, ac.seed + c, placed);
-                    for (size_t i = 0; i < nv; ++i) { assignment[members[first[c] + i]] = placed[i]; }
-                    if (ac.split_refine_passes > 0) {
-                        refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
-                                          fine_w, inv_fine_w, assignment, split_sc);
+                // Stage 2: Post-split coarse-cell orientation alignment (2 sweeps, 4-color checkerboard).
+                // Fixes any coarse cell whose spectral orientation flipped relative to its fine-split neighbors.
+                for (int sweep = 0; sweep < 2; ++sweep) {
+                    for (int color = 0; color < 4; ++color) {
+                        const auto &cells = color_cells[color];
+                        const size_t n_cells = cells.size();
+                        #pragma omp for schedule(dynamic, 32)
+                        for (size_t ci = 0; ci < n_cells; ++ci) {
+                            const partition_t c = cells[ci];
+                            const CellRect &cr_info = cell_rect[c];
+                            const size_t nv = first[c + 1] - first[c];
+                            if (!cr_info.rect_ok || nv < 8) { continue; }
+                            const size_t r0 = cr_info.row0, c0 = cr_info.col0, hh = cr_info.h, ww = cr_info.w;
+                            const bool square = (hh == ww);
+                            const int n_orient = square ? 8 : 4;
+                            f64 cost[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                            bool any_ext = false;
+                            for (size_t i = first[c]; i < first[c + 1]; ++i) {
+                                const vertex_t u = members[i];
+                                const partition_t au = assignment[u];
+                                const size_t lr = (au / fine_w) - r0;
+                                const size_t lc = (au % fine_w) - c0;
+                                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                    const vertex_t v = g.edges_v[j];
+                                    if (old_partition[v] == c) { continue; }
+                                    const partition_t av = assignment[v];
+                                    const size_t vr = av / fine_w;
+                                    const size_t vc = av % fine_w;
+                                    const f64 ew = static_cast<f64>(g.edge_w(j));
+                                    any_ext = true;
+                                    auto add_d = [&](const int oi, const size_t ur, const size_t uc) {
+                                        const size_t dr = ur > vr ? ur - vr : vr - ur;
+                                        const size_t dc = uc > vc ? uc - vc : vc - uc;
+                                        cost[oi] += ew * static_cast<f64>(dr + dc);
+                                    };
+                                    add_d(0, r0 + lr, c0 + lc);
+                                    add_d(1, r0 + lr, c0 + (ww - 1 - lc));
+                                    add_d(2, r0 + (hh - 1 - lr), c0 + lc);
+                                    add_d(3, r0 + (hh - 1 - lr), c0 + (ww - 1 - lc));
+                                    if (square) {
+                                        add_d(4, r0 + lc, c0 + lr);
+                                        add_d(5, r0 + lc, c0 + (ww - 1 - lr));
+                                        add_d(6, r0 + (hh - 1 - lc), c0 + lr);
+                                        add_d(7, r0 + (hh - 1 - lc), c0 + (ww - 1 - lr));
+                                    }
+                                }
+                            }
+                            if (!any_ext) { continue; }
+                            int best_o = 0;
+                            for (int oi = 1; oi < n_orient; ++oi) {
+                                if (cost[oi] < cost[best_o] - 1e-6) { best_o = oi; }
+                            }
+                            if (best_o == 0) { continue; }
+                            for (size_t i = first[c]; i < first[c + 1]; ++i) {
+                                const vertex_t u = members[i];
+                                const partition_t au = assignment[u];
+                                const size_t lr = (au / fine_w) - r0;
+                                const size_t lc = (au % fine_w) - c0;
+                                size_t nr = lr, nc = lc;
+                                switch (best_o) {
+                                    case 1: nc = ww - 1 - lc; break;
+                                    case 2: nr = hh - 1 - lr; break;
+                                    case 3: nr = hh - 1 - lr; nc = ww - 1 - lc; break;
+                                    case 4: nr = lc; nc = lr; break;
+                                    case 5: nr = lc; nc = ww - 1 - lr; break;
+                                    case 6: nr = hh - 1 - lc; nc = lr; break;
+                                    case 7: nr = hh - 1 - lc; nc = ww - 1 - lr; break;
+                                    default: break;
+                                }
+                                assignment[u] = static_cast<partition_t>((r0 + nr) * fine_w + (c0 + nc));
+                            }
+                        }
+                    }
+                }
+
+                // Stage 3: Boundary refinement of every coarse cell (4-color checkerboard, all neighbors already oriented!)
+                if (ac.split_refine_passes > 0) {
+                    SplitRefineScratch split_sc;
+                    for (int color = 0; color < 4; ++color) {
+                        const auto &cells = color_cells[color];
+                        const size_t n_cells = cells.size();
+                        #pragma omp for schedule(dynamic, 32)
+                        for (size_t ci = 0; ci < n_cells; ++ci) {
+                            const partition_t c = cells[ci];
+                            const std::vector<partition_t> &children = coarse_to_fine[c];
+                            const size_t nv = first[c + 1] - first[c];
+                            if (nv < 8 || !cell_rect[c].rect_ok) { continue; }
+                            refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
+                                              fine_w, inv_fine_w, assignment, split_sc);
+                        }
                     }
                 }
             }
