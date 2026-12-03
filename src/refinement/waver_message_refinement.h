@@ -538,6 +538,7 @@ namespace HeiProMap {
             std::vector<char> touched_prev(k, 0);
             std::vector<char> near_touched(k, 0);
             std::vector<u64> block_mod_stamp(k, 0);
+            u64 wave_stamp_epoch = 0;
             std::vector<weight_t> block_slack(k, 0);
             std::vector<weight_t> max1_nbr_slack(k, 0);
             std::vector<weight_t> max2_nbr_slack(k, 0);
@@ -905,8 +906,9 @@ namespace HeiProMap {
                     const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
-                    // Track which blocks had a move committed in this phase (reused stamp array)
-                    const u64 mod_epoch = iter + 1;
+                    // Track which blocks had a move committed in this phase (reused monotonic stamp)
+                    const u64 mod_epoch = ++wave_stamp_epoch;
+                    const u64 touch_epoch = iter + 1;
                     wave_batch.clear();
                     conflict_queue.clear();
 
@@ -935,11 +937,11 @@ namespace HeiProMap {
 
                         if (!conflict) {
                             block_mod_stamp[A] = block_mod_stamp[C] = mod_epoch;
-                            last_touched[A] = last_touched[C] = mod_epoch;
+                            last_touched[A] = last_touched[C] = touch_epoch;
                             for (u32 ei = 0; ei < cand.e_len; ++ei) {
                                 const partition_t D = e_ptr[ei].first;
                                 block_mod_stamp[D] = mod_epoch;
-                                last_touched[D] = mod_epoch;
+                                last_touched[D] = touch_epoch;
                             }
                             wave_batch.push_back(static_cast<u32>(ci));
                         } else {
@@ -964,7 +966,131 @@ namespace HeiProMap {
                         quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
                     }
 
-                    // Serial recheck and commit for conflicting tail
+                    // Fast two-pointer exact delta recheck on read-only quotient.neighbors_const (ext is sorted by D)
+                    auto recheck_delta = [&](const partition_t A, const partition_t C,
+                                             const std::pair<partition_t, weight_t> *e_ptr, const u32 e_len,
+                                             const weight_t w_to_A) -> f64 {
+                        partition_t ax, ay, cx, cy;
+                        grid_xy(A, ax, ay);
+                        grid_xy(C, cx, cy);
+                        const auto &row_A = quotient.neighbors_const(A);
+                        const auto &row_C = quotient.neighbors_const(C);
+                        const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
+                        size_t ra_i = 0, rc_i = 0;
+                        f64 delta = 0.0;
+                        bool pair_A_C_removed = false;
+                        bool c_in_ext = false;
+                        for (u32 ei = 0; ei < e_len; ++ei) {
+                            const partition_t D = e_ptr[ei].first;
+                            const weight_t w = e_ptr[ei].second;
+                            partition_t dx, dy;
+                            grid_xy(D, dx, dy);
+                            const f64 h_ad = grid_dist(ax, ay, dx, dy);
+                            while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
+                            const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
+                            if (w_A_D > 0 && w_A_D == w) {
+                                delta += alpha_end + alpha_link * h_ad;
+                                if (D == C) { pair_A_C_removed = true; }
+                            }
+                            if (D == C) {
+                                c_in_ext = true;
+                                delta += (beta_end + beta_link * h_ad) * static_cast<f64>(w);
+                            } else {
+                                while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
+                                const f64 h_cd = grid_dist(cx, cy, dx, dy);
+                                if (rc_i >= rc_sz || row_C[rc_i].target != D) {
+                                    delta -= alpha_end + alpha_link * h_cd;
+                                }
+                                delta += beta_link * static_cast<f64>(w) * (h_ad - h_cd);
+                            }
+                        }
+                        if (w_to_A > 0) {
+                            const f64 h_ca = grid_dist(cx, cy, ax, ay);
+                            const f64 w = static_cast<f64>(w_to_A);
+                            const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                            if (!has_C_A || pair_A_C_removed) { delta -= alpha_end + alpha_link * h_ca; }
+                            delta -= (beta_end + beta_link * h_ca) * w;
+                        }
+                        return delta;
+                    };
+
+                    // Multi-wave parallel recheck + commit for conflicting candidates (up to 3 additional waves)
+                    std::vector<char> cq_valid;
+                    std::vector<u32> next_cq;
+                    for (int wave = 0; wave < 3 && conflict_queue.size() >= 1024 && n_threads > 1; ++wave) {
+                        const size_t cq_sz = conflict_queue.size();
+                        cq_valid.assign(cq_sz, 0);
+                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                        for (size_t qi = 0; qi < cq_sz; ++qi) {
+                            const auto &cand = all_candidates[conflict_queue[qi]];
+                            const partition_t A = cand.from;
+                            const partition_t C = cand.to;
+                            if (p_manager.bweights[A] - cand.group_weight < p_manager.get_lmin(A)) { continue; }
+                            if (p_manager.bweights[C] + cand.group_weight > p_manager.get_lmax(C)) { continue; }
+                            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
+                            bool ok = true;
+                            for (u32 vi = 0; vi < cand.v_len; ++vi) {
+                                if (p_manager[v_ptr[vi]] != A) { ok = false; break; }
+                            }
+                            if (!ok) { continue; }
+                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+                            if (recheck_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from) > kMinGain) {
+                                cq_valid[qi] = 1;
+                            }
+                        }
+
+                        const u64 wave_epoch = ++wave_stamp_epoch;
+                        wave_batch.clear();
+                        next_cq.clear();
+                        for (size_t qi = 0; qi < cq_sz; ++qi) {
+                            if (!cq_valid[qi]) { continue; }
+                            const u32 ci = conflict_queue[qi];
+                            const auto &cand = all_candidates[ci];
+                            const partition_t A = cand.from;
+                            const partition_t C = cand.to;
+                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+                            bool conflict = (block_mod_stamp[A] == wave_epoch) || (block_mod_stamp[C] == wave_epoch);
+                            if (!conflict) {
+                                for (u32 ei = 0; ei < cand.e_len; ++ei) {
+                                    if (block_mod_stamp[e_ptr[ei].first] == wave_epoch) { conflict = true; break; }
+                                }
+                            }
+                            if (!conflict) {
+                                block_mod_stamp[A] = block_mod_stamp[C] = wave_epoch;
+                                last_touched[A] = last_touched[C] = touch_epoch;
+                                for (u32 ei = 0; ei < cand.e_len; ++ei) {
+                                    const partition_t D = e_ptr[ei].first;
+                                    block_mod_stamp[D] = wave_epoch;
+                                    last_touched[D] = touch_epoch;
+                                }
+                                wave_batch.push_back(ci);
+                            } else {
+                                next_cq.push_back(ci);
+                            }
+                        }
+                        if (wave_batch.empty()) {
+                            conflict_queue.swap(next_cq);
+                            break;
+                        }
+                        const size_t w2_sz = wave_batch.size();
+                        n_moves += w2_sz;
+                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(w2_sz >= 256)
+                        for (size_t wi = 0; wi < w2_sz; ++wi) {
+                            const auto &cand = all_candidates[wave_batch[wi]];
+                            const partition_t A = cand.from;
+                            const partition_t C = cand.to;
+                            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
+                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+                            for (u32 vi = 0; vi < cand.v_len; ++vi) {
+                                const vertex_t u = v_ptr[vi];
+                                apply_move(g, bv_manager, p_manager, u, g.v_weight(u), A, C);
+                            }
+                            quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
+                        }
+                        conflict_queue.swap(next_cq);
+                    }
+
+                    // Serial recheck and commit for remaining tiny conflicting tail
                     for (const u32 ci : conflict_queue) {
                         const auto &cand = all_candidates[ci];
                         const partition_t A = cand.from;
@@ -985,11 +1111,7 @@ namespace HeiProMap {
                         }
                         if (!valid_group) { continue; }
 
-                        commit_ext_buf.assign(e_ptr, e_ptr + cand.e_len);
-                        const f64 rechecked = compute_group_delta(
-                            A, C, commit_ext_buf, cand.weight_to_from,
-                            quotient, d_oracle,
-                            alpha_end, beta_end, alpha_link, beta_link);
+                        const f64 rechecked = recheck_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from);
                         if (rechecked <= kMinGain) { continue; }
 
                         ++n_moves;
@@ -998,12 +1120,9 @@ namespace HeiProMap {
                             apply_move(g, bv_manager, p_manager, u, g.v_weight(u), A, C);
                         }
                         quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
-                        last_touched[A] = last_touched[C] = mod_epoch;
-                        block_mod_stamp[A] = block_mod_stamp[C] = mod_epoch;
+                        last_touched[A] = last_touched[C] = touch_epoch;
                         for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                            const partition_t D = e_ptr[ei].first;
-                            last_touched[D] = mod_epoch;
-                            block_mod_stamp[D] = mod_epoch;
+                            last_touched[e_ptr[ei].first] = touch_epoch;
                         }
                     }
                 }
