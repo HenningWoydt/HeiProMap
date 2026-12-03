@@ -163,8 +163,7 @@ namespace HeiProMap {
             // The vertices of block x that have an edge to block e and have not been moved by the current chain.
             void collect_group(const partition_t x, const partition_t e, std::vector<vertex_t> &out) const {
                 out.clear();
-                for (size_t i = 0; i < bv.size(x); ++i) {
-                    const vertex_t u = bv.get(x, i);
+                for (const vertex_t u : bv.boundary(x)) {
                     if (locked[u]) { continue; }
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         if (pm[g.edges_v[j]] == e) {
@@ -179,8 +178,7 @@ namespace HeiProMap {
             // moved by the current chain), for all e at once: one pass over the boundary of x. Returns the blocks e.
             void group_weights(const partition_t x, std::vector<partition_t> &blocks) {
                 blocks.clear();
-                for (size_t i = 0; i < bv.size(x); ++i) {
-                    const vertex_t u = bv.get(x, i);
+                for (const vertex_t u : bv.boundary(x)) {
                     if (locked[u]) { continue; }
                     ++gw_clock;
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {

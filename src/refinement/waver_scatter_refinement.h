@@ -455,10 +455,8 @@ namespace HeiProMap {
                 for (size_t i = 0; i < n_nbr; ++i) { groups[i].clear(); }
                 group_weights.assign(n_nbr, 0);
 
-                // Collect all sender groups S_{a, b} in one pass over bv(a)
-                const size_t n_bv = bv.size(a);
-                for (size_t i = 0; i < n_bv; ++i) {
-                    const vertex_t u = bv.get(a, i);
+                // Collect all sender groups S_{a, b} in one O(n) pass over bv(a)
+                for (const vertex_t u : bv.boundary(a)) {
                     const weight_t vw = g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const partition_t d = pm[g.edges_v[j]];

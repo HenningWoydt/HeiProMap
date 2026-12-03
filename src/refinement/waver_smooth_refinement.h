@@ -486,6 +486,8 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase1");
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
                 for (u32 a = 0; a < k; ++a) {
+                    if (p_manager.n_vertices[a] <= 1) continue;
+                    if (g.uniform_v_weights && p_manager.bweights[a] - 1 < p_manager.lmin[a]) continue;
                     const size_t beg = bb_offset[a], end = bb_offset[a + 1];
                     const size_t e_beg = has_extra ? extra_off[a] : 0;
                     const size_t e_end = has_extra ? extra_off[a + 1] : 0;
@@ -501,30 +503,32 @@ namespace HeiProMap {
                         const vertex_t u = (idx < (end - beg)) ? bb_verts[beg + idx] : extra_bnd[e_beg + (idx - (end - beg))].second;
                         if (p_manager.partition[u] != a) continue;
                         const weight_t w = g.v_weight(u);
-                        if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) {
+                        if (!g.uniform_v_weights && p_manager.bweights[a] - w < p_manager.lmin[a]) {
                             continue;
                         }
 
                         // Read exact (block, count) directly from tracker.connections(u) (1 cache line vs scanning g.edges_v)
                         sc.around.clear();
                         int64_t to_a = 0;
-                        int64_t max_foreign = 0;
+                        int64_t max_foreign_room = 0;
                         for (const auto &[c, cnt] : tracker.connections(u)) {
                             const int64_t icnt = static_cast<int64_t>(cnt);
                             if (c == a) {
                                 to_a = icnt;
                             } else {
-                                if (icnt > max_foreign) max_foreign = icnt;
+                                if (p_manager.bweights[c] + w <= p_manager.lmax[c] && icnt > max_foreign_room) {
+                                    max_foreign_room = icnt;
+                                }
                                 sc.around.push_back({c, icnt, 0, 0, 0, 0.0});
                             }
                         }
-                        if (sc.around.empty()) continue;
+                        if (max_foreign_room == 0) continue;
 
                         // Fast pruning: a vertex whose connection to its own block overwhelmingly exceeds
-                        // any candidate block (by more than the total degree can overcome in cut savings) cannot profit
+                        // any candidate block with room (by more than the total degree can overcome in cut savings) cannot profit
                         const int64_t deg = static_cast<int64_t>(g.neighborhoods[u + 1] - g.neighborhoods[u]);
                         const f64 max_possible_gain = (weights.send_value + weights.receive_value) * deg + 2.0 * weights.message;
-                        if (weights.local_nnz * 2.0 * static_cast<f64>(to_a - max_foreign) > max_possible_gain) {
+                        if (weights.local_nnz * 2.0 * static_cast<f64>(to_a - max_foreign_room) > max_possible_gain) {
                             continue;
                         }
 
@@ -647,13 +651,7 @@ namespace HeiProMap {
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
                     auto &sc0 = t_sc[0];
-                    struct CommittedSmoothMove {
-                        vertex_t u;
-                        partition_t from;
-                        partition_t to;
-                    };
-                    std::vector<CommittedSmoothMove> committed_moves;
-                    committed_moves.reserve(all_candidates.size());
+                    const bool need_next_bnd = (round + 1 < config.max_rounds);
 
                     // Pass 1: Greedily accept non-conflicting candidates
                     // If a or best has already been modified in this pass, skip to avoid stale load / cut clashes
@@ -706,14 +704,15 @@ namespace HeiProMap {
                         p_manager.move_serial(u, w, a, best);
                         block_touched_stamp[a] = current_block_stamp;
                         block_touched_stamp[best] = current_block_stamp;
-                        committed_moves.push_back({u, a, best});
                         ++round_moves;
 
-                        extra_bnd.emplace_back(best, u);
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const vertex_t v = g.edges_v[j];
-                            const partition_t pv = p_manager.partition[v];
-                            if (pv == a) extra_bnd.emplace_back(a, v);
+                        if (need_next_bnd) {
+                            extra_bnd.emplace_back(best, u);
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = g.edges_v[j];
+                                const partition_t pv = p_manager.partition[v];
+                                if (pv == a) extra_bnd.emplace_back(a, v);
+                            }
                         }
                     }
                     total_p2_ms += since(t_p2_start);

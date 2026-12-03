@@ -513,9 +513,7 @@ namespace HeiProMap {
                 if (nn == 0) { return; }
 
                 const bool check_lock = has_moved_from(x);
-                const size_t bn = bv.size(x);
-                for (size_t i = 0; i < bn; ++i) {
-                    const vertex_t u = bv.get(x, i);
+                for (const vertex_t u : bv.boundary(x)) {
                     if (check_lock && is_locked(u)) { continue; }
                     const weight_t uw = g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -545,9 +543,7 @@ namespace HeiProMap {
 
             void collect_group(const partition_t x, const partition_t e, std::vector<vertex_t> &out) const {
                 out.clear();
-                const size_t bn = bv.size(x);
-                for (size_t i = 0; i < bn; ++i) {
-                    const vertex_t u = bv.get(x, i);
+                for (const vertex_t u : bv.boundary(x)) {
                     if (is_locked(u)) { continue; }
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         if (part_of(g.edges_v[j]) == e) {

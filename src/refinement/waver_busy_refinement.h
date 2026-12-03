@@ -244,10 +244,8 @@ namespace HeiProMap {
                                     if (cand_groups.size() < nc) { cand_groups.resize(nc); }
                                     for (size_t ci = 0; ci < nc; ++ci) { cand_groups[ci].clear(); }
 
-                                    // Collect sender groups for all candidate neighbors of `a` in ONE pass over bv(a)
-                                    const size_t bn = bv.size(a);
-                                    for (size_t i = 0; i < bn; ++i) {
-                                        const vertex_t u = bv.get(a, i);
+                                    // Collect sender groups for all candidate neighbors of `a` in ONE O(n) pass over bv(a)
+                                    for (const vertex_t u : bv.boundary(a)) {
                                         for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                                             const partition_t nb = pm[g.edges_v[j]];
                                             if (nb == a) { continue; }

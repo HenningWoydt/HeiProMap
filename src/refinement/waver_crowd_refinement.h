@@ -539,9 +539,7 @@ namespace HeiProMap {
 
             bool speculate_move(const partition_t x, const partition_t y, CrowdCandidate &cand) {
                 grp.clear();
-                const size_t bn = bv.size(x);
-                for (size_t i = 0; i < bn; ++i) {
-                    const vertex_t u = bv.get(x, i);
+                for (const vertex_t u : bv.boundary(x)) {
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         if (pm[g.edges_v[j]] == y) {
                             grp.push_back(u);
