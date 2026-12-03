@@ -44,6 +44,8 @@ namespace HeiProMap {
     class HeavyEdgeMatchingConfiguration {
     public:
         EdgeRatingFunction rating_function = EdgeRatingFunction::EXPANSIONSTAR;
+        int first_fit_levels = 0; // suitor / local-max: use sequential first-fit matching on the first levels
+        bool midpoint_order = false; // local-max / suitor: number the coarse vertices by the midpoint of their members instead of the smaller member
     };
 
     class HeavyEdgeMatching {

@@ -45,6 +45,11 @@
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
 #include "../coarsening/heavy_edge_matching.h"
+#include "../coarsening/suitor_matching.h"
+#include "../coarsening/first_fit_matching.h"
+#include "../coarsening/gpu_heipa_matching.h"
+#include "../coarsening/local_max_matching.h"
+#include "../refinement/jet_refinement.h"
 #include "../rebalance/rebalancer.h"
 #include "../init_partitioning/global_multisection.h"
 #include "../refinement/flow_based_refinement.h"
@@ -89,6 +94,10 @@ namespace HeiProMap {
         GlobalPathAlgorithmMatcher gpa_matcher;
         SizeConstrainedLP size_constrained_lp;
         HeavyEdgeMatching heavy_edge_matching;
+        SuitorMatching suitor_matching;
+        FirstFitMatching first_fit_matching;
+        GpuHeiPaMatching gpu_heipa_matching;
+        LocalMaxMatching local_max_matching;
 
         Rebalancer rebalancer;
 
@@ -99,6 +108,7 @@ namespace HeiProMap {
 
         // simple refinement (no quotient graph / block connectivity), see ac.simple_refinement
         SimpleLabelPropagationRefinement<LARGE_K> simple_lp_refine;
+        JetRefinement jet_refine;
         SimpleQuotientGraphRefinement<LARGE_K> simple_qg_refine;
         SimpleFlowBasedRefinement<LARGE_K> simple_flow_refine;
         SimpleLabelPropagationConfiguration simple_lp_config = SimpleLabelPropagationConfiguration("Simple Label Propagation");
@@ -116,6 +126,8 @@ namespace HeiProMap {
 
         f64 misc_ms = 0.0;
         f64 coarsening_ms = 0.0;
+        size_t n_levels = 0;       // number of graphs in the hierarchy (finest included) after coarsening
+        vertex_t coarsest_n = 0;
         f64 contraction_ms = 0.0;
         f64 initial_partitioning_ms = 0.0;
         f64 uncontraction_ms = 0.0;
@@ -199,6 +211,12 @@ namespace HeiProMap {
                 simple_lp_config = ac.get_simple_label_propagation_config();
                 simple_qg_config = ac.get_simple_qg_refinement_config();
                 simple_flow_config = ac.get_simple_flow_based_refinement_config();
+
+                if (ac.jet_refinement) {
+                    jet_refine.initialize(ac.k, ac.threads, random_engine.get_u64());
+                    simple_lp_config.enabled = false;
+                    if (ac.jet_replace_qg) { simple_qg_config.enabled = false; }
+                }
 
                 if (simple_lp_config.enabled) {
                     simple_lp_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), simple_lp_config, &m_pool);
@@ -336,6 +354,8 @@ namespace HeiProMap {
             std::cout << "Distances               : " << ac.distance_string << std::endl;
             std::cout << "Distance Oracle         : " << (std::is_same_v<DistanceOracleT, BinaryDistanceOracle> ? "binary" : "matrix") << std::endl;
             std::cout << "Lmax                    : " << lmax << std::endl;
+            std::cout << "#Levels                 : " << n_levels << std::endl;
+            std::cout << "Coarsest n              : " << coarsest_n << std::endl;
             std::cout << "Threads                 : " << ac.threads << std::endl;
             std::cout << "--------------------------" << std::endl;
             std::cout << "Init. QAP               : " << initial_qap << std::endl;
@@ -414,6 +434,9 @@ namespace HeiProMap {
 
                 level += 1;
             }
+
+            n_levels = graphs.size();
+            coarsest_n = graphs.back().n;
 
             #if ENABLE_PROFILER
             // if the loop stopped because coarsening stalled, the entry of this level already exists
@@ -549,10 +572,11 @@ namespace HeiProMap {
 
             for (u64 pass = 0; pass < passes; ++pass) {
                 bool base = graphs.back().n <= ac.k * ac.initial_c;
+                #if ENABLE_PROFILER
+                // also the base level is indexed by the timers of rebalancing / refinement / uncontraction
+                while (level_infos.size() <= level) { level_infos.emplace_back(); }
+                #endif
                 if (!base) {
-                    #if ENABLE_PROFILER
-                    while (level_infos.size() <= level) { level_infos.emplace_back(); }
-                    #endif
                     coarsening(level, level_imbalance);
                     contraction(level);
                     if (graphs.back().n == graphs[graphs.size() - 2].n) {
@@ -596,7 +620,7 @@ namespace HeiProMap {
             HEIPROMAP_PROFILE_SCOPE("partition", "partition", "partition");
 
             for (u64 iteration = 0; iteration < 1; ++iteration) {
-                if (ac.partitioning_algorithm_id != PARTITIONING_ALG_MULTISECTION && ac.partitioning_algorithm_id != PARTITIONING_ALG_GREEDY && ac.partitioning_algorithm_id != PARTITIONING_ALG_FLOW_BISECTION && ac.partitioning_algorithm_id != PARTITIONING_ALG_GREEDY_GRAPH_GROWING) {
+                if (ac.partitioning_algorithm_id != PARTITIONING_ALG_MULTISECTION && ac.partitioning_algorithm_id != PARTITIONING_ALG_GREEDY && ac.partitioning_algorithm_id != PARTITIONING_ALG_FLOW_BISECTION && ac.partitioning_algorithm_id != PARTITIONING_ALG_GREEDY_GRAPH_GROWING && ac.partitioning_algorithm_id != PARTITIONING_ALG_ML_BISECTION) {
                     std::cerr << "Partitioning algorithm " << partitioning_algorithm_to_string(ac.partitioning_algorithm_id) << " with id " << ac.partitioning_algorithm_id << " not known!" << std::endl;
                     exit(EXIT_FAILURE);
                 }
@@ -608,6 +632,8 @@ namespace HeiProMap {
                     FlowBisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, ac.distance, level_imbalance, ac.flow_bisection_config, ac.seed, ac.threads);
                 } else if (ac.partitioning_algorithm_id == PARTITIONING_ALG_GREEDY_GRAPH_GROWING) {
                     GggMultisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, level_imbalance, ac.seed, ac.ggg_tries);
+                } else if (ac.partitioning_algorithm_id == PARTITIONING_ALG_ML_BISECTION) {
+                    GggMultisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, level_imbalance, ac.seed, ac.ml_tries, true, ac.ml_flow_init ? &ac.flow_bisection_config : nullptr);
                 } else {
                     AlignedArray<vertex_t> vertices;
                     vertices.initialize(graphs.back().n);
@@ -798,6 +824,19 @@ namespace HeiProMap {
                 }
             } else if (ac.coarsening_algorithm_id == COARSENING_ALG_HEAVY_EDGE) {
                 heavy_edge_matching.match(graphs.back(), p_manager, mappings.back(), level_imbalance, random_engine.get_u64(), ac.heavy_edge_matching_config);
+            } else if ((ac.coarsening_algorithm_id == COARSENING_ALG_SUITOR || ac.coarsening_algorithm_id == COARSENING_ALG_LOCAL_MAX || ac.coarsening_algorithm_id == COARSENING_ALG_GPU_HEIPA) &&
+                       static_cast<int>(level) < ac.heavy_edge_matching_config.first_fit_levels) {
+                first_fit_matching.match(graphs.back(), p_manager, mappings.back(),
+                                         std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) p_manager.k)), ac.threads);
+            } else if (ac.coarsening_algorithm_id == COARSENING_ALG_SUITOR) {
+                const weight_t suitor_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) p_manager.k));
+                suitor_matching.match(graphs.back(), p_manager, mappings.back(), ac.heavy_edge_matching_config, suitor_lmax, ac.threads, random_engine.get_u64());
+            } else if (ac.coarsening_algorithm_id == COARSENING_ALG_GPU_HEIPA) {
+                const weight_t gh_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) p_manager.k));
+                gpu_heipa_matching.match(graphs.back(), p_manager, mappings.back(), ac.heavy_edge_matching_config, gh_lmax, ac.threads, random_engine.get_u64());
+            } else if (ac.coarsening_algorithm_id == COARSENING_ALG_LOCAL_MAX) {
+                const weight_t lm_lmax = std::ceil((1.0 + level_imbalance) * ((f64) graphs[0].g_weight / (f64) p_manager.k));
+                local_max_matching.match(graphs.back(), p_manager, mappings.back(), ac.heavy_edge_matching_config, lm_lmax, ac.threads, random_engine.get_u64());
             } else {
                 std::cerr << "Coarsening algorithm " << coarsening_algorithm_to_string(ac.coarsening_algorithm_id) << " with id " << ac.coarsening_algorithm_id << " not known!" << std::endl;
                 exit(EXIT_FAILURE);
@@ -972,6 +1011,11 @@ namespace HeiProMap {
             set_block_lmax(level_imbalance);
 
             if (ac.simple_refinement) {
+                if (ac.jet_refinement) {
+                    auto sp_local = get_time_point();
+                    jet_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
+                    lp_refine_ms += get_milli_seconds(sp_local, get_time_point());
+                }
                 if (simple_lp_config.enabled) {
                     auto sp_local = get_time_point();
                     simple_lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);

@@ -87,6 +87,7 @@ namespace HeiProMap {
         std::vector<std::vector<int>> ib_bk;
         std::vector<int> *ib_next = nullptr, *ib_otherf = nullptr;
         int act_h = 0, act_t = 0, orph_n = 0;
+        const char *flow_tag = "maxflow"; // profiler kernel name of the next max flow (who calls it)
 
         // scratch of build_network
         AlignedArray<int> deg_buf, pos_buf;
@@ -519,7 +520,7 @@ namespace HeiProMap {
 
         // grows the trees until no active vertex is left; returns the added flow (early return at `limit`)
         s64 bk_maxflow(const s64 limit = INF) {
-            HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", "maxflow");
+            HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", flow_tag);
             s64 flow = 0;
             bk_process_orphans();
             while (act_h != act_t) {

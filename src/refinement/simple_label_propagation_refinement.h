@@ -82,6 +82,46 @@ namespace HeiProMap {
         Distance1Matching<LARGE_K> d1_matcher;
         BlockAdjacency block_adjacency;
 
+        // Parallel version only. Per vertex: superset bitmask (m_conn_words * 64 bits, bit = block id modulo that) of the
+        // blocks of its neighbors, so that a pair only evaluates vertices that border the other block of the pair.
+        static constexpr size_t MAX_CONN_WORDS = 4;
+        size_t m_conn_words = 1; // as many as k needs, at most MAX_CONN_WORDS
+        std::vector<u64> m_conn_mask;
+
+        size_t conn_word(const partition_t id) { return (static_cast<size_t>(id) / 64) % m_conn_words; }
+        static u64 conn_bit(const partition_t id) { return static_cast<u64>(1) << (static_cast<u64>(id) % 64); }
+
+        void build_conn_masks(const graph_t &g, const bv_manager_t &bv_manager, const p_manager_t &p_manager) {
+            m_conn_words = std::min(MAX_CONN_WORDS, (static_cast<size_t>(m_k) + 63) / 64);
+            m_conn_mask.resize(static_cast<size_t>(m_n) * m_conn_words);
+            #pragma omp parallel num_threads(m_threads)
+            {
+                #pragma omp for schedule(static)
+                for (size_t i = 0; i < static_cast<size_t>(g.n) * m_conn_words; ++i) { m_conn_mask[i] = 0; }
+                #pragma omp for schedule(dynamic)
+                for (partition_t id = 0; id < m_k; ++id) {
+                    for (const vertex_t u: bv_manager.boundary(id)) {
+                        u64 *mask = &m_conn_mask[static_cast<size_t>(u) * m_conn_words];
+                        for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                            const partition_t v_id = p_manager[g.edges_v[i]];
+                            mask[conn_word(v_id)] |= conn_bit(v_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        bool may_border(const vertex_t u, const partition_t id) {
+            return __atomic_load_n(&m_conn_mask[static_cast<size_t>(u) * m_conn_words + conn_word(id)], __ATOMIC_RELAXED) & conn_bit(id);
+        }
+
+        // u moved to block id: all its neighbors now border it
+        void mark_moved(const graph_t &g, const vertex_t u, const partition_t id) {
+            for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                __atomic_fetch_or(&m_conn_mask[static_cast<size_t>(g.edges_v[i]) * m_conn_words + conn_word(id)], conn_bit(id), __ATOMIC_RELAXED);
+            }
+        }
+
         static inline __attribute__((always_inline)) void apply_move(graph_t &g,
                                                                      bv_manager_t &bv_manager,
                                                                      p_manager_t &p_manager,
@@ -142,7 +182,7 @@ namespace HeiProMap {
         ~SimpleLabelPropagationRefinement() = default;
 
         size_t heap_bytes() const {
-            return active_block_scheduling.heap_bytes() + d1_matcher.heap_bytes()
+            return m_conn_mask.capacity() * sizeof(u64) + active_block_scheduling.heap_bytes() + d1_matcher.heap_bytes()
                  + block_adjacency.heap_bytes();
         }
 
@@ -222,6 +262,7 @@ namespace HeiProMap {
             std::vector<std::pair<partition_t, partition_t> > matching;
 
             std::vector<std::vector<vertex_t>> thread_local_boundary(m_threads);
+            build_conn_masks(g, bv_manager, p_manager); // once: moves only add bits, so it stays a superset
 
             for (u64 iteration = 0; iteration < config.max_iteration; ++iteration) {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "recompute_adjacency");
@@ -270,6 +311,7 @@ namespace HeiProMap {
                                 if (u_id != A && u_id != B) { continue; }
 
                                 const partition_t target_id = (u_id == A) ? B : A;
+                                if (!may_border(u, target_id)) { continue; }
                                 const weight_t u_weight = t_uniform_v_weights ? 1 : g.v_weight(u);
 
                                 if (p_manager.get_bweight(target_id) + u_weight > p_manager.lmax[target_id]) { continue; }
@@ -283,6 +325,7 @@ namespace HeiProMap {
 
                                 if (qap_delta > 0 || (qap_delta == 0 && rng.get_f32() < 0.5f)) {
                                     apply_move(g, bv_manager, p_manager, u, u_weight, u_id, target_id);
+                                    mark_moved(g, u, target_id);
                                     if (qap_delta > 0) {
                                         moved_in_pair = true;
                                     }
@@ -335,6 +378,7 @@ namespace HeiProMap {
                                 if (u_id != A && u_id != B) { continue; }
 
                                 const partition_t target_id = (u_id == A) ? B : A;
+                                if (!may_border(u, target_id)) { continue; }
                                 const weight_t u_weight = t_uniform_v_weights ? 1 : g.v_weight(u);
 
                                 if (p_manager.get_bweight(target_id) + u_weight > p_manager.lmax[target_id]) { continue; }
@@ -348,6 +392,7 @@ namespace HeiProMap {
 
                                 if (qap_delta > 0 || (qap_delta == 0 && rng.get_f32() < 0.5f)) {
                                     apply_move(g, bv_manager, p_manager, u, u_weight, u_id, target_id);
+                                    mark_moved(g, u, target_id);
                                     if (qap_delta > 0) {
                                         moved_in_pair = true;
                                     }

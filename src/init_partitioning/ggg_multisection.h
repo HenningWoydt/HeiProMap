@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <queue>
 #include <random>
 #include <utility>
@@ -39,6 +40,7 @@
 #include "../datastructures/partition_manager.h"
 #include "../definitions.h"
 #include "flow_bisection.h"
+#include "ml_bisector.h"
 
 namespace HeiProMap {
     /**
@@ -193,9 +195,102 @@ namespace HeiProMap {
             }
         }
 
+
+        // IntegratedMapping / KaHIP style: recursive bisection, every bisection a multilevel run (see MlBisector).
+        // Power-of-two k: one recursive bisection over all blocks (identity mapping afterwards); otherwise
+        // recursive bisection along the hierarchy (perform_partitioning_inner_krec_hierarchy).
+        static void partition_ml(const CSRGraph &g, PartitionManager &p_manager, const std::vector<partition_t> &hierarchy,
+                                 const f64 imbalance, const u64 seed, const u64 tries,
+                                 const FlowBisectionConfiguration *flow_cfg = nullptr) {
+            std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + 777);
+            // optional: max-flow bisection (no corridor refinement) of the coarsest graph instead of BFS region growing
+            FlowBisectionPartitioner flow;
+            std::function<bool(const CSRGraph &, s64, s64, std::vector<char> &)> init_fn;
+            if (flow_cfg != nullptr) {
+                FlowBisectionConfiguration fc = *flow_cfg;
+                fc.refine_rounds = 0;
+                fc.ml_n = 0;
+                fc.ml_bisect_n = 0;
+                flow.configure(fc);
+                flow.init_loc(g.n);
+                const u64 ns = fc.num_seeds;
+                init_fn = [&flow, &rng, ns](const CSRGraph &cs, s64 a, s64 b, std::vector<char> &side) { return flow.bisect_graph(cs, a, b, ns, rng(), side); };
+            }
+            std::vector<int> loc(g.n, -1);
+            partition_t k = 1;
+            for (const partition_t h: hierarchy) { k *= h; }
+            const bool pow2 = (k & (k - 1)) == 0;
+            std::vector<partition_t> levels;
+            if (pow2) { levels = {k}; } else { levels = hierarchy; }
+            const size_t l = levels.size();
+            std::vector<partition_t> stride(l);
+            partition_t kk_all = 1;
+            for (size_t j = 0; j < l; ++j) { stride[j] = kk_all; kk_all *= levels[j]; }
+            const weight_t lmax = (weight_t) std::ceil((1.0 + imbalance) * (f64) g.g_weight / (f64) k);
+            const double post_ml = k <= 4 ? 6.0 : 5.0, post_fm = k <= 4 ? 30.0 : 25.0;
+
+            std::vector<vertex_t> order(g.n);
+            for (vertex_t u = 0; u < g.n; ++u) { order[u] = u; }
+
+            struct Item { size_t b, e, level; partition_t offset; };
+            std::vector<Item> stack = {{0, (size_t) g.n, l - 1, 0}};
+            while (!stack.empty()) {
+                const Item item = stack.back();
+                stack.pop_back();
+                const partition_t kk = levels[item.level];
+                const bool multisec = item.level > 0; // group_sizes.size() > 1
+                const double rnd_bal = 1.0 + (double) (rng() % 1000000) / 1000000.0;
+                std::vector<size_t> bounds(kk + 1, item.e);
+                struct Task { size_t b, e; partition_t lb, ub; };
+                std::vector<Task> tasks = {{item.b, item.e, 0, kk - 1}};
+                while (!tasks.empty()) {
+                    const Task t = tasks.back();
+                    tasks.pop_back();
+                    const partition_t K = t.ub - t.lb + 1;
+                    if (K == 1 || t.e - t.b < 2) {
+                        bounds[t.lb] = t.b;
+                        for (partition_t i = t.lb + 1; i <= t.ub; ++i) { bounds[i] = t.e; }
+                        continue;
+                    }
+                    weight_t work = 0;
+                    for (size_t x = t.b; x < t.e; ++x) { work += g.v_weight(order[x]); }
+                    double eps = K < 64 ? rnd_bal / 100.0 : 1.0 / 100.0;
+                    bool soft = K >= 64;
+                    if (kk == 2) { eps = 3.0 / 100.0; }
+                    if (multisec) { eps = 0.4 / 100.0; soft = true; }
+                    const s64 upper = (s64) std::ceil((1.0 + eps) * (double) work / 2.0);
+                    const partition_t new_ub_lhs = (t.lb + t.ub) / 2, new_lb_rhs = new_ub_lhs + 1;
+                    const double lhs_blocks = (double) (new_ub_lhs - t.lb + 1), rhs_blocks = (double) (t.ub - new_lb_rhs + 1);
+                    s64 tw0 = upper, tw1 = upper;
+                    bool ip = false;
+                    if (K % 2 != 0) {
+                        tw0 = (s64) ((1.0 + eps) * lhs_blocks / (lhs_blocks + rhs_blocks) * (double) work);
+                        tw1 = (s64) ((1.0 + eps) * rhs_blocks / (lhs_blocks + rhs_blocks) * (double) work);
+                        ip = true;
+                    }
+                    const s64 grow = (s64) std::ceil(lhs_blocks / (lhs_blocks + rhs_blocks) * (double) work);
+                    const size_t n0 = MlBisector::bisect(g, order.data() + t.b, t.e - t.b, loc, upper, tw0, tw1, grow, work,
+                                                         ip, soft, post_ml, post_fm, tries, rng, flow_cfg != nullptr ? &init_fn : nullptr);
+                    tasks.push_back({t.b + n0, t.e, new_lb_rhs, t.ub});
+                    tasks.push_back({t.b, t.b + n0, t.lb, new_ub_lhs});
+                }
+                for (partition_t i = 0; i < kk; ++i) {
+                    const size_t pb = bounds[i], pe = (i + 1 < kk) ? bounds[i + 1] : item.e;
+                    if (item.level == 0) {
+                        for (size_t x = pb; x < pe; ++x) { p_manager.set(order[x], g.v_weight(order[x]), item.offset + i); }
+                    } else {
+                        stack.push_back({pb, pe, item.level - 1, item.offset + i * stride[item.level]});
+                    }
+                }
+            }
+            FlowBisectionPartitioner::repair_global(g, p_manager, k, lmax);
+        }
+
     public:
         static void partition(const CSRGraph &g, PartitionManager &p_manager, const std::vector<partition_t> &hierarchy,
-                              const f64 imbalance, const u64 seed, const u64 tries = 1) {
+                              const f64 imbalance, const u64 seed, const u64 tries = 1, const bool ml = false,
+                              const FlowBisectionConfiguration *flow_cfg = nullptr) {
+            if (ml) { partition_ml(g, p_manager, hierarchy, imbalance, seed, tries, flow_cfg); return; }
             GggMultisectionPartitioner p;
             p.rng.seed(seed * 0x9E3779B97F4A7C15ULL + 12345);
             p.loc.assign(g.n, -1);

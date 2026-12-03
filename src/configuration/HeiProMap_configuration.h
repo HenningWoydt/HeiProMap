@@ -41,6 +41,9 @@ namespace HeiProMap {
         COARSENING_ALG_GLOBAL_PATHS,
         COARSENING_ALG_SIZE_CONSTRAINED_LP,
         COARSENING_ALG_HEAVY_EDGE,
+        COARSENING_ALG_SUITOR,
+        COARSENING_ALG_LOCAL_MAX,
+        COARSENING_ALG_GPU_HEIPA,
         COARSENING_ALG_HEAVY_MATCHING = COARSENING_ALG_HEAVY_EDGE
     };
 
@@ -48,6 +51,9 @@ namespace HeiProMap {
         if (str == "UNDEFINED") return COARSENING_ALG_UNDEFINED;
         if (str == "global-paths") return COARSENING_ALG_GLOBAL_PATHS;
         if (str == "size-constrained-lp") return COARSENING_ALG_SIZE_CONSTRAINED_LP;
+        if (str == "suitor") return COARSENING_ALG_SUITOR;
+        if (str == "local-max") return COARSENING_ALG_LOCAL_MAX;
+        if (str == "gpu-heipa") return COARSENING_ALG_GPU_HEIPA;
         if (str == "heavy-edge" || str == "heavy-matching") return COARSENING_ALG_HEAVY_EDGE;
         return COARSENING_ALG_UNDEFINED;
     }
@@ -62,6 +68,12 @@ namespace HeiProMap {
                 return "size-constrained-lp";
             case COARSENING_ALG_HEAVY_EDGE:
                 return "heavy-edge";
+            case COARSENING_ALG_SUITOR:
+                return "suitor";
+            case COARSENING_ALG_GPU_HEIPA:
+                return "gpu-heipa";
+            case COARSENING_ALG_LOCAL_MAX:
+                return "local-max";
             default:
                 return "UNDEFINED";
         }
@@ -80,6 +92,7 @@ namespace HeiProMap {
         PARTITIONING_ALG_GREEDY_GRAPH_GROWING,
         PARTITIONING_ALG_HYBRID,
         PARTITIONING_ALG_FLOW_BISECTION,
+        PARTITIONING_ALG_ML_BISECTION,
     };
 
     inline PARTITIONING_ALGS string_to_partitioning_algorithm(const std::string &str) {
@@ -91,6 +104,7 @@ namespace HeiProMap {
         if (str == "greedy-graph-growing") return PARTITIONING_ALG_GREEDY_GRAPH_GROWING;
         if (str == "hybrid") return PARTITIONING_ALG_HYBRID;
         if (str == "flow-bisection") return PARTITIONING_ALG_FLOW_BISECTION;
+        if (str == "ml-bisection") return PARTITIONING_ALG_ML_BISECTION;
         return PARTITIONING_ALG_UNDEFINED;
     }
 
@@ -104,6 +118,7 @@ namespace HeiProMap {
             case PARTITIONING_ALG_GREEDY_GRAPH_GROWING: return "greedy-graph-growing";
             case PARTITIONING_ALG_HYBRID: return "hybrid";
             case PARTITIONING_ALG_FLOW_BISECTION: return "flow-bisection";
+            case PARTITIONING_ALG_ML_BISECTION: return "ml-bisection";
             default: return "UNDEFINED";
         }
     }
@@ -211,6 +226,8 @@ namespace HeiProMap {
 
             // optional
             {"--hm-level", "", "Level of hierarchical multisection.", "0", "", false},
+            {"--ml-flow-init", "", "ml-bisection init: bisect the coarsest graph of every bisection with the max-flow bisection (seed pairs, piercing) instead of BFS region growing (0/1).", "0", "", false},
+            {"--ml-tries", "", "ml-bisection init: BFS region growing attempts per bisection on the coarsest graph.", "4", "", false},
             {"--ggg-tries", "", "Greedy graph growing init: attempts per bisection (the smallest cut wins).", "1", "", false},
             {"--perturb-cycles", "", "Perturbation steps after the V-cycles: move a random fraction of the boundary vertices, run a V-cycle, keep the result only if the QAP improved. 0 = off.", "0", "", false},
             {"--perturb-strength", "", "Fraction of the vertices that are tried to be moved to a neighbouring block by a perturbation step.", "0.01", "", false},
@@ -223,12 +240,13 @@ namespace HeiProMap {
             {"--initial-c", "", "Initial contracting limit.", "64", "", false},
             {"--dump-multisection", "", "After every multisection item (one kaffpa call) write its graph, partition and stats to this directory.", "", "", false},
             {"--save-coarsest-graph", "", "Write the coarsest graph (METIS format, with weights) to this file before initial partitioning.", "", "", false},
-            {"--partitioning", "", "Initial partitioning algorithm (multisection, greedy, greedy-graph-growing, flow-bisection). Default: flow-bisection in the fast, eco and strong profiles.", "", "", false},
+            {"--partitioning", "", "Initial partitioning algorithm (multisection, greedy, greedy-graph-growing, ml-bisection, flow-bisection). Default: ml-bisection (IntegratedMapping-style) in the fast, eco and strong profiles.", "", "", false},
             {"--flow-bisection-seed-pool", "", "Flow bisection: every seed is drawn at random from the N farthest vertices (1 = the farthest, deterministic).", "1", "", false},
             {"--flow-bisection-kway-rounds", "", "Flow bisection: passes of pairwise flow refinement between adjacent blocks of every level, 0 = off.", "3", "", false},
             {"--flow-bisection-low-kway-rounds", "", "Flow bisection: kway rounds for the levels below the top, -1 = same as the top level.", "-1", "", false},
             {"--flow-bisection-low-small-seeds", "", "Flow bisection: small seeds for the levels below the top, -1 = same as the top level.", "2", "", false},
             {"--flow-bisection-low-refine-rounds", "", "Flow bisection: refine rounds for the levels below the top, -1 = same as the top level.", "-1", "", false},
+            {"--flow-bisection-ml-bisect-n", "", "Flow bisection: every bisection contracts its subgraph to about this many vertices, bisects there and refines with the corridor refinement on every level. 0 = off.", "0", "", false},
             {"--flow-bisection-ml-n", "", "Flow bisection: multilevel top level, contracts to this many vertices, 0 = off.", "1000", "", false},
             {"--neg-cycle-rounds", "", "Initial partitioning: rounds of negative cycle refinement (cycles of single vertex moves between blocks) after the flow bisection, 0 = off.", "0", "", false},
             {"--neg-cycle-refine-rounds", "", "Refinement: rounds of negative cycle refinement on every uncoarsening level after the other refiners, 0 = off.", "0", "", false},
@@ -248,6 +266,9 @@ namespace HeiProMap {
             {"--flow-bisection-repair", "", "Flow bisection: move vertices out of overloaded blocks after every k'-partition (0/1).", "1", "", false},
             {"--flow-bisection-ibfs", "", "Flow bisection: use IBFS instead of BK for the first max flow of every seed pair (0/1).", "0", "", false},
             {"--flow-bisection-refine-rounds", "", "Flow bisection: max number of improving flow refinements (corridor around the cut) of every bisection, 0 = off.", "100", "", false},
+            {"--qg-refinement-coarse-iterations", "", "Simple quotient graph refinement: maximum iterations on levels with fewer than --qg-refinement-coarse-n-per-block * k vertices, 0 = off.", "0", "", false},
+            {"--qg-refinement-coarse-n-per-block", "", "Simple quotient graph refinement: vertices per block below which a level counts as coarse.", "0", "", false},
+            {"--flow-bisection-pierce-min-vertices", "", "Flow bisection: a piercing step adds at least this many vertices (it stops earlier once the side reaches its weight window).", "1", "", false},
             {"--flow-bisection-contract-min-n", "", "Flow bisection: the corridor refinement of bisections with at least this many vertices solves on the network with all terminals of a side contracted into one node, 0 = off.", "0", "", false},
             {"--flow-bisection-refine-band", "", "Flow bisection: weight fraction of the corridor (the refinement tries 0.2, 0.5, 1, 2, 4 times this).", "0.1", "", false},
             {"--flow-bisection-adaptive", "", "Flow bisection: every hierarchy level gets its own (adaptive) imbalance like the multisection, instead of the global one (true/false).", "true", "", false},
@@ -260,6 +281,8 @@ namespace HeiProMap {
             {"--flow-bisection-seed-budget", "", "Flow bisection: a bisection with A arcs uses at most 1 + budget / A seeds (large sub problems get fewer seeds). 0 = no limit.", "300000", "", false},
             {"--flow-bisection-seeds-mid", "", "Flow bisection: seeds on the hierarchy levels between the top and the bottom one (the cuts there weigh less in the QAP).", "2", "", false},
             {"--flow-bisection-bnb", "", "Flow bisection: multi-seed branch-and-bound balanced bisection: 0 = off, 1 = replaces the seed pair search, 2 = also runs it and keeps the smaller balanced cut.", "0", "", false},
+            {"--bnb-no-refine", "", "Flow bisection: with --flow-bisection-bnb 1 the branch and bound cut is not refined by the corridor refinement.", "0", "", false},
+            {"--bnb-patience", "", "Branch-and-bound bisection: stop after this many consecutive searched seed pairs without a better cut, 0 = off.", "0", "", false},
             {"--bnb-min-n", "", "Flow bisection: the branch-and-bound bisection only runs for bisections with at least this many vertices.", "0", "", false},
             {"--bnb-max-n", "", "Flow bisection: the branch-and-bound bisection only runs for bisections with at most this many vertices, 0 = no limit.", "0", "", false},
             {"--bnb-ball-ratio", "", "Branch-and-bound bisection: weight of a seed ball as a fraction of the total weight.", "0.05", "", false},
@@ -271,12 +294,15 @@ namespace HeiProMap {
             {"--use-parallel-contraction", "", "Use parallel contraction (true/false).", "", "", false},
             {"--flow-pierce-steps", "", "Simple flow refinement: imbalanced min cuts with positive gain are repaired by locking boundary vertices of the overweight side to the other terminal and re-solving, at most this many times (0 = off).", "0", "", false},
             {"--flow-pierce-beam", "", "Simple flow refinement piercing: alternatives expanded per search node.", "2", "", false},
+            {"--simple-skip-clean-pairs", "", "Simple flow refinement: skip block pairs whose boundary region did not change since their last failed attempt (true/false).", "false", "", false},
             {"--simple-accept-zero-gain", "", "With the simple refiners: the simple flow refinement applies zero-gain cuts like the regular one (true/false).", "true", "", false},
+            {"--jet-refinement", "", "Jet label propagation (port of GPU-HeiPa) instead of the simple label propagation (true/false).", "false", "", false},
+            {"--jet-replace-qg", "", "With --jet-refinement: also skip the quotient graph refinement (true/false).", "false", "", false},
             {"--force-parallel-suite", "", "Always use the parallel suite (simple refiners without quotient graph / block connectivity, parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
             {"--simple-refinement", "", "Explicitly enable/disable only the simple refiners (true/false). Default: follows the parallel suite.", "", "", false},
 
             // Coarsening options
-            {"--coarsening", "", "Coarsening algorithm (global-paths, size-constrained-lp, heavy-edge).", "", "", false},
+            {"--coarsening", "", "Coarsening algorithm (global-paths, size-constrained-lp, heavy-edge, suitor, local-max, gpu-heipa).", "", "", false},
 
             // Global Path Algorithm (GPA) Coarsening
             {"--gpa-coarsening-rating-function", "", "GPA rating function (weight, expansion, expansionstar, expansionstarstar, innerouter).", "", "", false},
@@ -285,6 +311,8 @@ namespace HeiProMap {
             {"--gpa-coarsening-two-hop-threshold", "", "GPA two-hop threshold.", "", "", false},
 
             // Size-Constrained Label Propagation (SCLP) Coarsening
+            {"--hem-midpoint-order", "", "Local-max/suitor coarsening: number the coarse vertices by the midpoint of their two members (true/false).", "false", "", false},
+            {"--hem-first-fit-levels", "", "Local-max/suitor coarsening: number of initial levels matched with sequential first-fit.", "0", "", false},
             {"--sclp-coarsening-max-rounds", "", "SCLP max rounds.", "", "", false},
             {"--sclp-coarsening-min-threshold", "", "SCLP min threshold.", "", "", false},
             {"--sclp-coarsening-f", "", "SCLP tuning parameter f (max cluster weight lmax / f).", "18.0", "", false},
@@ -367,6 +395,8 @@ namespace HeiProMap {
         u64 final_refine_rounds = 0; // extra refinement passes of the finest level (while they improve by final_refine_gain)
         f64 final_refine_gain = 0.001;
         u64 final_refine_mode = 0; // 0 = all refiners, 1 = label propagation only, 2 = quotient graph only
+        bool ml_flow_init = false; // ml-bisection: max-flow bisection of the coarsest graph instead of BFS growing
+        u64 ml_tries = 4; // ml-bisection init: BFS attempts per bisection on the coarsest graph
         u64 ggg_tries = 1; // greedy-graph-growing init: attempts per bisection
         std::string coarsest_graph_out;
         bool use_parallel_contraction = false;
@@ -374,8 +404,13 @@ namespace HeiProMap {
         // if true: no quotient graph / block connectivity datastructures, simple refiners are used
         // parallel suite: automatically enabled when threads > 1 (or forced with --force-parallel-suite)
         bool parallel_suite = false;
+        bool jet_refinement = false;
+        bool jet_replace_qg = false;
         bool simple_refinement = false;
         bool simple_accept_zero_gain = true;
+        bool simple_skip_clean_pairs = false;
+        u64 qg_coarse_iterations = 0; // simple quotient graph refinement: iterations on levels with few vertices per block (0 = off)
+        f64 qg_coarse_n_per_block = 0.0;
         u64 flow_pierce_steps = 0;
         u64 flow_pierce_beam = 2;
 
@@ -527,6 +562,10 @@ namespace HeiProMap {
             }
             if (is_set("--flow-pierce-beam")) { flow_pierce_beam = std::stoull(get("--flow-pierce-beam")); }
             if (is_set("--flow-pierce-steps")) { flow_pierce_steps = std::stoull(get("--flow-pierce-steps")); }
+            if (is_set("--simple-skip-clean-pairs")) {
+                const std::string val = get("--simple-skip-clean-pairs");
+                simple_skip_clean_pairs = (val == "true" || val == "1" || val == "yes");
+            }
             if (is_set("--simple-accept-zero-gain")) {
                 const std::string val = get("--simple-accept-zero-gain");
                 simple_accept_zero_gain = (val == "true" || val == "1" || val == "yes");
@@ -559,7 +598,16 @@ namespace HeiProMap {
                 std::cout << "Config " << config_name << " not recognized!" << std::endl;
                 exit(EXIT_FAILURE);
             }
+            // after the profile, so that the command line overrides its defaults
+            if (is_set("--jet-refinement")) { jet_refinement = get("--jet-refinement") == "true"; }
+            if (is_set("--jet-replace-qg")) { jet_replace_qg = get("--jet-replace-qg") == "true"; }
 
+            if (is_set("--ml-flow-init")) {
+                ml_flow_init = std::stoi(get("--ml-flow-init")) != 0;
+            }
+            if (is_set("--ml-tries")) {
+                ml_tries = std::stoull(get("--ml-tries"));
+            }
             if (is_set("--ggg-tries")) {
                 ggg_tries = std::stoull(get("--ggg-tries"));
             }
@@ -610,6 +658,9 @@ namespace HeiProMap {
                         if (is_set("--flow-bisection-low-refine-rounds")) {
                 flow_bisection_config.low_refine_rounds = std::stoll(get("--flow-bisection-low-refine-rounds"));
             }
+            if (is_set("--flow-bisection-ml-bisect-n")) {
+                flow_bisection_config.ml_bisect_n = std::stoull(get("--flow-bisection-ml-bisect-n"));
+            }
             if (is_set("--flow-bisection-ml-n")) {
                 flow_bisection_config.ml_n = std::stoull(get("--flow-bisection-ml-n"));
             }
@@ -658,6 +709,11 @@ namespace HeiProMap {
             if (is_set("--flow-bisection-refine-rounds")) {
                 flow_bisection_config.refine_rounds = std::stoull(get("--flow-bisection-refine-rounds"));
             }
+            if (is_set("--qg-refinement-coarse-iterations")) { qg_coarse_iterations = std::stoull(get("--qg-refinement-coarse-iterations")); }
+            if (is_set("--qg-refinement-coarse-n-per-block")) { qg_coarse_n_per_block = std::stod(get("--qg-refinement-coarse-n-per-block")); }
+            if (is_set("--flow-bisection-pierce-min-vertices")) {
+                flow_bisection_config.pierce_min_vertices = std::stoull(get("--flow-bisection-pierce-min-vertices"));
+            }
             if (is_set("--flow-bisection-contract-min-n")) {
                 flow_bisection_config.contract_min_n = std::stoull(get("--flow-bisection-contract-min-n"));
             }
@@ -694,6 +750,8 @@ namespace HeiProMap {
                 flow_bisection_config.num_seeds_mid = std::stoull(get("--flow-bisection-seeds-mid"));
             }
             if (is_set("--flow-bisection-bnb")) { flow_bisection_config.bnb_mode = std::stoull(get("--flow-bisection-bnb")); }
+            if (is_set("--bnb-no-refine")) { flow_bisection_config.bnb_no_refine = std::stoull(get("--bnb-no-refine")); }
+            if (is_set("--bnb-patience")) { flow_bisection_config.bnb_patience = std::stoull(get("--bnb-patience")); }
             if (is_set("--bnb-min-n")) { flow_bisection_config.bnb_min_n = std::stoull(get("--bnb-min-n")); }
             if (is_set("--bnb-max-n")) { flow_bisection_config.bnb_max_n = std::stoull(get("--bnb-max-n")); }
             if (is_set("--bnb-ball-ratio")) { flow_bisection_config.bnb_ball_ratio = std::stod(get("--bnb-ball-ratio")); }
@@ -813,6 +871,13 @@ namespace HeiProMap {
             }
 
             // Override HEM configs
+            if (is_set("--hem-first-fit-levels")) {
+                heavy_edge_matching_config.first_fit_levels = std::stoi(get("--hem-first-fit-levels"));
+            }
+            if (is_set("--hem-midpoint-order")) {
+                const std::string val = get("--hem-midpoint-order");
+                heavy_edge_matching_config.midpoint_order = (val == "true" || val == "1" || val == "yes");
+            }
             if (is_set("--hem-coarsening-rating-function")) {
                 heavy_edge_matching_config.rating_function = string_to_edge_rating_function(get("--hem-coarsening-rating-function"));
             }
@@ -871,10 +936,8 @@ namespace HeiProMap {
 
             initial_c = 32;
 
-            // set GPA matching algorithm
-            coarsening_algorithm_string = "size-constrained-lp";
-            // coarsening_algorithm_string = "global-paths";
-            // coarsening_algorithm_string = "heavy-edge";
+            // set coarsening algorithm
+            coarsening_algorithm_string = "gpu-heipa";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
             // configurate global-paths algorithm
@@ -891,7 +954,7 @@ namespace HeiProMap {
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
-            partitioning_algorithm_string = "flow-bisection";
+            partitioning_algorithm_string = "ml-bisection";
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
             flow_bisection_config.num_seeds = 6;
             flow_bisection_config.refine_rounds = 6; // corridor refinement of each bisection; 6 keeps the quality of 100 within 0.4% at 25% less init time
@@ -910,6 +973,11 @@ namespace HeiProMap {
             global_multisection_config.v_cycles = 0;
             global_multisection_config.v_cycle_depth = 100;
 
+            // Jet replaces label propagation in the simple refinement, quotient graph refinement runs after it
+            // (8 threads: -2% QAP for 1.3x the time)
+            jet_refinement = true;
+            jet_replace_qg = false;
+
             // enable label propagation
             label_propagation_config.enabled = true;
             label_propagation_config.max_iteration = 5;
@@ -918,6 +986,8 @@ namespace HeiProMap {
             // enable quotient graph refinement
             quotient_graph_refinement_config.enabled = true;
             quotient_graph_refinement_config.max_iteration = 4; // tuned with f = 12 and long searches (-0.6% QAP and 10% less time than f = 18, 3 iterations)
+            qg_coarse_iterations = 2; // levels with fewer than 40 vertices per block (the coarsest ones) need no more: -6% time at k = 8192, QAP unchanged
+            qg_coarse_n_per_block = 40.0;
             quotient_graph_refinement_config.alpha = 5.0;
             quotient_graph_refinement_config.min_n_steps = 20; // longer fruitless-move budget per block pair pays off
             quotient_graph_refinement_config.use_preemptive_exit = true;
@@ -938,10 +1008,8 @@ namespace HeiProMap {
             config_name = "eco";
             initial_c = 32;
 
-            // set GPA matching algorithm
-            coarsening_algorithm_string = "size-constrained-lp";
-            // coarsening_algorithm_string = "global-paths";
-            // coarsening_algorithm_string = "heavy-edge";
+            // set coarsening algorithm
+            coarsening_algorithm_string = "gpu-heipa";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
             // configurate global-paths algorithm
@@ -959,7 +1027,7 @@ namespace HeiProMap {
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
-            partitioning_algorithm_string = "flow-bisection";
+            partitioning_algorithm_string = "ml-bisection";
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
             flow_bisection_config.seed_budget = 0; // eco can afford all seeds on large and dense graphs
             flow_bisection_config.num_seeds = 8;
@@ -985,6 +1053,8 @@ namespace HeiProMap {
             // enable quotient graph refinement
             quotient_graph_refinement_config.enabled = true;
             quotient_graph_refinement_config.max_iteration = 2;
+            qg_coarse_iterations = 2; // levels with fewer than 40 vertices per block (the coarsest ones) need no more: -6% time at k = 8192, QAP unchanged
+            qg_coarse_n_per_block = 40.0;
             quotient_graph_refinement_config.alpha = 5.0;
             quotient_graph_refinement_config.min_n_steps = 3;
             quotient_graph_refinement_config.use_preemptive_exit = true;
@@ -1017,10 +1087,8 @@ namespace HeiProMap {
             }
             perturb_strength = 0.2;
 
-            // set GPA matching algorithm
-            coarsening_algorithm_string = "size-constrained-lp";
-            // coarsening_algorithm_string = "global-paths";
-            // coarsening_algorithm_string = "global-paths";
+            // set coarsening algorithm
+            coarsening_algorithm_string = "gpu-heipa";
             coarsening_algorithm_id = string_to_coarsening_algorithm(coarsening_algorithm_string);
 
             // configurate global-paths algorithm
@@ -1038,7 +1106,7 @@ namespace HeiProMap {
             size_constrained_lp_config.use_degree_ordering = true;
 
             // set multisection
-            partitioning_algorithm_string = "flow-bisection"; // the multisection (kaffpa-strong below) is still available with --partitioning multisection
+            partitioning_algorithm_string = "ml-bisection"; // the multisection (kaffpa-strong below) is still available with --partitioning multisection
             partitioning_algorithm_id = string_to_partitioning_algorithm(partitioning_algorithm_string);
             // same initial partitioning as fast and eco (the stronger settings gave no better final QAP)
             flow_bisection_config.num_seeds = 6;
@@ -1065,6 +1133,8 @@ namespace HeiProMap {
             // enable quotient graph refinement
             quotient_graph_refinement_config.enabled = true;
             quotient_graph_refinement_config.max_iteration = 4; // 4 iterations cost +0.06% QAP, 8 are 13% slower
+            qg_coarse_iterations = 2; // levels with fewer than 40 vertices per block (the coarsest ones) need no more: -6% time at k = 8192, QAP unchanged
+            qg_coarse_n_per_block = 40.0;
             quotient_graph_refinement_config.alpha = 5.0;
             quotient_graph_refinement_config.min_n_steps = 3;
             quotient_graph_refinement_config.use_preemptive_exit = true;
@@ -1119,6 +1189,8 @@ namespace HeiProMap {
             c.alpha = quotient_graph_refinement_config.alpha;
             c.use_preemptive_exit = quotient_graph_refinement_config.use_preemptive_exit;
             c.use_edge_cut = quotient_graph_refinement_config.use_edge_cut;
+            c.coarse_iterations = qg_coarse_iterations;
+            c.coarse_n_per_block = qg_coarse_n_per_block;
             return c;
         }
 
@@ -1135,6 +1207,7 @@ namespace HeiProMap {
             c.use_edge_cut = flow_based_refinement_config.use_edge_cut;
             c.always_include_boundary = flow_based_refinement_config.always_include_boundary;
             c.accept_zero_gain = simple_accept_zero_gain;
+            c.skip_clean_pairs = simple_skip_clean_pairs;
             c.pierce_steps = flow_pierce_steps;
             c.pierce_beam = flow_pierce_beam;
             return c;

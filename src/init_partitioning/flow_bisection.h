@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "flow_network.h"
+#include "ml_bisector.h"
 #include "bnb_bisection.h"
 #include "neg_cycle_refinement.h"
 #include "../datastructures/partition_manager.h"
@@ -83,6 +84,7 @@ namespace HeiProMap {
         // corridor refinement of bisections with at least this many vertices solves on the network in which all
         // terminals of a side are contracted into one node (only the corridor stays), 0 = off
         u64 contract_min_n = 0;
+        u64 pierce_min_vertices = 1; // a piercing step adds at least this many vertices (unless the window is reached)
         // After the recursive bisection of a level: passes of flow refinement between all pairs of adjacent blocks
         // (largest shared cut first), each pair as a bisection of the union of both blocks. 0 = off.
         u64 kway_rounds = 3;
@@ -109,6 +111,10 @@ namespace HeiProMap {
         // the lower levels use the multilevel scheme too for items of at least this many vertices (their plain
         // recursive bisection ends in one long sequential refinement of the first, large bisection). 0 = top level only.
         u64 ml_min_n = 20000;
+        // multilevel per bisection (like KaHIP / IntegratedMapping): every bisection of more than 2 * ml_bisect_n vertices
+        // contracts its subgraph to about ml_bisect_n vertices, runs the flow bisection there and refines the cut with
+        // the corridor refinement on every level while uncontracting. 0 = off.
+        u64 ml_bisect_n = 0;
         s64 low_kway_rounds = -1, low_small_seeds = 2, low_refine_rounds = -1;
         bool small_exact = true; // small bisections: keep_fraction 1 and prune_factor 1
         // seed_budget of the top hierarchy level (its few, large bisections decide most of the QAP); 0 = no limit
@@ -123,6 +129,8 @@ namespace HeiProMap {
         // multi-seed branch-and-bound balanced bisection (bnb_bisection.h): 0 = off, 1 = replaces the seed pair search,
         // 2 = runs after it and keeps the smaller balanced cut
         u64 bnb_mode = 0;
+        u64 bnb_patience = 0; // branch and bound: stop after this many consecutive seed pairs without a better cut
+        u64 bnb_no_refine = 0; // 1 = no corridor refinement after a branch and bound bisection (mode 1)
         u64 bnb_min_n = 0; // the branch and bound only runs for bisections with at least this many vertices
         u64 bnb_max_n = 0; // ... and at most this many (0 = no limit); only small bisections gain from it
         f64 bnb_ball_ratio = 0.05;
@@ -258,11 +266,13 @@ namespace HeiProMap {
         size_t refine_rounds = 0;
         f64 refine_band = 0.1;
         size_t contract_min_n = 0;
+        size_t pierce_min_v = 1;
         size_t kway_rounds = 0;
         size_t max_bands = 5;
         bool use_ibfs = false;
         u64 bnb_mode = 0;
         size_t bnb_min_n = 0, bnb_max_n = 0;
+        bool bnb_no_refine = false;
         BnbBisection::Params bnb_params;
         BnbBisection bnb;
         u64 bnb_states_total = 0;
@@ -363,9 +373,11 @@ namespace HeiProMap {
         // Pierces vertices into the side until `batch` weight is added without exceeding max_side. The frontier is
         // dynamic: when a vertex joins the side, the cut increase of its neighbours changes and new vertices become
         // adjacent. Min-heap with lazy deletion (an entry is stale if its score differs from the current score).
-        bool pierce(const bool source_side, const weight_t side_w, const weight_t max_side, const weight_t batch) {
+        bool pierce(const bool source_side, const weight_t side_w, const weight_t max_side, const weight_t batch,
+                    const weight_t need) {
             const char side = pq_side;
             weight_t added = 0;
+            size_t count = 0;
             bool any = false;
             auto greater = [](const Cand &a, const Cand &b) { return b < a; };
             heap.assign(cand.get_ptr(), cand.get_ptr() + cand_n);
@@ -383,8 +395,11 @@ namespace HeiProMap {
                     bk_add_sink(w);
                 }
                 added += vw[w];
+                ++count;
                 any = true;
-                if (added >= batch) { break; }
+                // the side reaches its window: no more vertices are needed, whatever the minimum is
+                if (pierce_min_v > 1 && side_w + added >= need) { break; }
+                if (added >= batch && count >= pierce_min_v) { break; }
                 for (int i = first[w]; i < first[w + 1]; ++i) {
                     const int x = arcs[i].to;
                     if (label[x] == side || is_terminal(x)) { continue; }
@@ -452,6 +467,7 @@ namespace HeiProMap {
                 j.lower = ibfs_maxflow(limit);
             } else {
                 bk_start();
+                flow_tag = "flow_first";
                 j.lower = bk_maxflow(limit);
             }
             if (j.lower >= limit) { return; }
@@ -501,6 +517,7 @@ namespace HeiProMap {
             cur.reset();
 
             for (int iter = 0; iter < nl + 2; ++iter) {
+                flow_tag = "flow_pierce";
                 flow += bk_maxflow(cut_bound - flow);
                 // the cut never shrinks when terminals grow: this pair cannot beat a known feasible cut
                 if (flow >= cut_bound) { return; }
@@ -544,11 +561,11 @@ namespace HeiProMap {
                     if (grow_source) {
                         const weight_t deficit = std::max<weight_t>(1, lo - w_rs);
                         collect_candidates(1, 2, dist_b);
-                        done = pierce(true, w_rs, hi, std::max(avg_w, deficit / PIERCE_DIVISOR));
+                        done = pierce(true, w_rs, hi, std::max(avg_w, deficit / PIERCE_DIVISOR), lo);
                     } else {
                         const weight_t deficit = std::max<weight_t>(1, (total_w - hi) - w_ct);
                         collect_candidates(2, 1, dist_a);
-                        done = pierce(false, w_ct, total_w - lo, std::max(avg_w, deficit / PIERCE_DIVISOR));
+                        done = pierce(false, w_ct, total_w - lo, std::max(avg_w, deficit / PIERCE_DIVISOR), total_w - hi);
                     }
                     grow_source = !grow_source;
                 }
@@ -911,6 +928,7 @@ namespace HeiProMap {
             set_terminal(T, 2);
             bk_activate(S);
             bk_activate(T);
+            flow_tag = "flow_corr_contr";
             const s64 flow = bk_maxflow(before);
             if (flow >= before) {
                 swap_state(sn);
@@ -1012,6 +1030,7 @@ namespace HeiProMap {
                 if (N > nl) { set_terminal(nl, 1); set_terminal(nl + 1, 2); }
                 bk_start();
                 const s64 before = best_res.cut;
+                flow_tag = "flow_corr_full";
                 const s64 flow = bk_maxflow(before);
                 if (flow >= before) { next_band(); continue; }
                 // only needed to guide the piercing of an improving attempt
@@ -1065,7 +1084,7 @@ namespace HeiProMap {
 
             const bool use_bnb = bnb_mode != 0 && (size_t) nl >= bnb_min_n && (bnb_max_n == 0 || (size_t) nl <= bnb_max_n);
             if (bnb_mode == 1 && use_bnb && bisect_bnb(lo, hi, symmetric)) {
-                refine_bisection(lo, hi);
+                if (!bnb_no_refine) { refine_bisection(lo, hi); }
                 return;
             }
 
@@ -1123,6 +1142,73 @@ namespace HeiProMap {
 
         }
 
+        // Multilevel bisection of verts[0, cnt): contract the induced subgraph (heavy edge matching) to about ml_bisect_n
+        // vertices, bisect the coarsest graph with the flow bisection, refine with the corridor refinement on every level
+        // while uncontracting. On success best_res.in_source[i] refers to verts[i]; returns false (nothing done) when no
+        // contraction was possible or the coarsest bisection was not balanced.
+        bool bisect_ml(const CSRGraph &g, const vertex_t *verts, const size_t cnt, const weight_t max1, const weight_t max2,
+                       const u64 num_seeds, const u64 task_seed) {
+            HEIPROMAP_PROFILE_SCOPE("partition", "FlowBisection", "bisect_ml");
+            std::vector<std::unique_ptr<CSRGraph>> lv;
+            std::vector<std::vector<vertex_t>> maps;
+            HeiProMap::ScopedTimer t_ind("partition", "FlowBisection", "mlb_induced");
+            lv.push_back(induced(g, verts, cnt));
+            t_ind.stop();
+            const weight_t work = lv[0]->g_weight;
+            const weight_t cap = std::max<weight_t>(1, (weight_t) (1.5 * (f64) work / 200.0));
+            HeiProMap::ScopedTimer t_co("partition", "FlowBisection", "mlb_coarsen");
+            while ((u64) lv.back()->n > saved_cfg.ml_bisect_n) {
+                std::vector<vertex_t> mp;
+                auto cg = MlBisector::coarsen_gpa(*lv.back(), cap, mp, rng);
+                if ((f64) cg->n > 0.91 * (f64) lv.back()->n) { break; }
+                maps.push_back(std::move(mp));
+                lv.push_back(std::move(cg));
+            }
+            t_co.stop();
+            if (lv.size() == 1) { return false; }
+            const weight_t lo_w = std::max<weight_t>(0, work - max2);
+            std::vector<vertex_t> ident;
+            auto setup_level = [&](const CSRGraph &gr) {
+                ident.resize(gr.n);
+                for (vertex_t v = 0; v < gr.n; ++v) { ident[v] = v; loc[v] = (int) v; }
+                setup_network(gr, ident.data(), (int) gr.n);
+                for (vertex_t v = 0; v < gr.n; ++v) { loc[v] = -1; }
+            };
+            setup_level(*lv.back());
+            rng.seed(task_seed);
+            bisect(lo_w, max1, max1 == max2, num_seeds);
+            if (!(best_res.valid && best_res.violation == 0)) { return false; }
+            std::vector<char> side(lv.back()->n);
+            for (vertex_t v = 0; v < lv.back()->n; ++v) { side[v] = best_res.in_source[v]; }
+            for (size_t l = lv.size() - 1; l-- > 0;) {
+                HeiProMap::ScopedTimer t_pr("partition", "FlowBisection", "mlb_project");
+                const CSRGraph &fg = *lv[l];
+                std::vector<char> fine(fg.n);
+                for (vertex_t v = 0; v < fg.n; ++v) { fine[v] = side[maps[l][v]]; }
+                s64 cut2 = 0;
+                for (vertex_t v = 0; v < fg.n; ++v) {
+                    for (size_t i = fg.neighborhoods[v]; i < fg.neighborhoods[v + 1]; ++i) {
+                        if (fine[v] != fine[fg.edges_v[i]]) { cut2 += fg.edge_w(i); }
+                    }
+                }
+                t_pr.stop();
+                HeiProMap::ScopedTimer t_su("partition", "FlowBisection", "mlb_setup");
+                setup_level(fg);
+                t_su.stop();
+                best_res.reset();
+                best_res.in_source.initialize(nl);
+                for (vertex_t v = 0; v < fg.n; ++v) { best_res.in_source[v] = fine[v]; }
+                best_res.valid = true;
+                best_res.violation = 0;
+                best_res.cut = cut2 / 2;
+                rng.seed(task_seed + 0x9E3779B97F4A7C15ULL * (l + 1));
+                refine_bisection(lo_w, max1);
+                side.assign(fg.n, 0);
+                for (vertex_t v = 0; v < fg.n; ++v) { side[v] = best_res.in_source[v]; }
+            }
+            return true;
+        }
+
         // Bisects the range of a task of kway_partition on this instance (the network of the range is built here):
         // afterwards order[task.b, task.e) holds the vertices of the first part, then the rest; returns the size of the
         // first part. pref = prefix sums of the block weight limits; the random stream is seeded with task_seed.
@@ -1135,13 +1221,17 @@ namespace HeiProMap {
             const weight_t max2 = pref[task.hi] - pref[mid];
 
             vertex_t *verts = order + task.b;
-            for (size_t i = 0; i < cnt; ++i) { loc[verts[i]] = (int) i; }
-            setup_network(g, verts, (int) cnt);
-            for (size_t i = 0; i < cnt; ++i) { loc[verts[i]] = -1; }
+            bool done = false;
+            if (saved_cfg.ml_bisect_n > 0 && cnt > 2 * saved_cfg.ml_bisect_n) { done = bisect_ml(g, verts, cnt, max1, max2, num_seeds, task_seed); }
+            if (!done) {
+                for (size_t i = 0; i < cnt; ++i) { loc[verts[i]] = (int) i; }
+                setup_network(g, verts, (int) cnt);
+                for (size_t i = 0; i < cnt; ++i) { loc[verts[i]] = -1; }
 
-            const weight_t lo_w = std::max<weight_t>(0, total_w - max2);
-            rng.seed(task_seed);
-            bisect(lo_w, max1, max1 == max2, num_seeds);
+                const weight_t lo_w = std::max<weight_t>(0, total_w - max2);
+                rng.seed(task_seed);
+                bisect(lo_w, max1, max1 == max2, num_seeds);
+            }
 
             // stable partition of the range: first part to the front
             if (scratch_order.size() < cnt) { scratch_order.initialize(cnt); }
@@ -1160,6 +1250,7 @@ namespace HeiProMap {
             refine_rounds = o.refine_rounds;
             refine_band = o.refine_band;
             contract_min_n = o.contract_min_n;
+            pierce_min_v = o.pierce_min_v;
             max_bands = o.max_bands;
         }
 
@@ -1392,6 +1483,7 @@ namespace HeiProMap {
                     w.refine_rounds = refine_rounds;
                     w.refine_band = refine_band;
                     w.contract_min_n = contract_min_n;
+                    w.pierce_min_v = pierce_min_v;
                     w.max_bands = max_bands;
                 }
                 const u64 salt = round_salt ^ ((u64) a * 0x9E3779B97F4A7C15ULL) ^ ((u64) b * 0xC2B2AE3D27D4EB4FULL);
@@ -1684,6 +1776,7 @@ namespace HeiProMap {
             const size_t cnt = e - b;
             std::vector<std::unique_ptr<CSRGraph>> lv;
             std::vector<std::vector<vertex_t>> maps;
+            HeiProMap::ScopedTimer ml_build_timer("partition", "FlowBisection", "ml_build");
             lv.push_back(induced(g, order + b, cnt));
             const weight_t cap = std::max<weight_t>(1, (weight_t) ((f64) lv[0]->g_weight / (saved_cfg.ml_cap * (f64) kk)));
             while ((u64) lv.back()->n > saved_cfg.ml_n) {
@@ -1693,6 +1786,7 @@ namespace HeiProMap {
                 maps.push_back(std::move(mp));
                 lv.push_back(std::move(cg));
             }
+            ml_build_timer.stop();
             // partition of the coarsest graph
             std::vector<int> part;
             auto run = [&](const CSRGraph &gr, std::vector<int> *init, const bool full) {
@@ -1754,6 +1848,7 @@ namespace HeiProMap {
             refine_rounds = (size_t) config.refine_rounds;
             refine_band = config.refine_band;
             contract_min_n = (size_t) config.contract_min_n;
+            pierce_min_v = (size_t) std::max<u64>(1, config.pierce_min_vertices);
             kway_rounds = (size_t) config.kway_rounds;
             pair_fraction = config.pair_fraction;
             pair_proxy = config.pair_proxy;
@@ -1763,6 +1858,8 @@ namespace HeiProMap {
             use_ibfs = config.ibfs;
             bnb_mode = config.bnb_mode;
             bnb_min_n = (size_t) config.bnb_min_n;
+            bnb_no_refine = config.bnb_no_refine != 0;
+            bnb_params.patience = config.bnb_patience;
             bnb_max_n = (size_t) config.bnb_max_n;
             bnb_params.ball_ratio = config.bnb_ball_ratio;
             bnb_params.num_pairs = config.bnb_pairs;
@@ -1782,6 +1879,24 @@ namespace HeiProMap {
 
         /// loc must have g.n entries (all -1)
         void init_loc(const vertex_t n) { loc.initialize(n, -1); }
+
+        /// Bisects all vertices of a stand-alone graph (used for the coarsest graph of a multilevel bisection): side[v] = 0
+        /// for the first part (weight <= tw0), 1 for the rest (weight <= tw1). false if no balanced cut was found.
+        /// init_loc(cs.n) must have been called.
+        bool bisect_graph(const CSRGraph &cs, const s64 tw0, const s64 tw1, const u64 num_seeds, const u64 seed,
+                          std::vector<char> &side) {
+            const size_t cnt = cs.n;
+            if (cnt < 2) { return false; }
+            std::vector<vertex_t> ord(cnt);
+            for (size_t i = 0; i < cnt; ++i) { ord[i] = (vertex_t) i; }
+            const std::vector<weight_t> pref = {0, (weight_t) tw0, (weight_t) (tw0 + tw1)};
+            const Task t{0, cnt, 0, 2};
+            bisect_range(cs, ord.data(), t, pref.data(), num_seeds, seed);
+            if (!(best_res.valid && best_res.violation == 0)) { return false; }
+            side.assign(cnt, 1);
+            for (size_t i = 0; i < cnt; ++i) { side[i] = best_res.in_source[i] ? 0 : 1; }
+            return true;
+        }
 
         /// result of the last split_item: block i owns order[block_begin(i), block_end(i))
         size_t block_begin(const partition_t i) const { return blk_b[i]; }

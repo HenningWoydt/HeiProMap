@@ -37,6 +37,7 @@ namespace HeiProMap {
             u64 num_pairs = 6;         // number of seed ball pairs (2 * num_pairs balls)
             u64 beam_width = 4;        // boundary vertices to branch on per state
             u64 max_states = 200;      // states expanded per ball pair
+            u64 patience = 0;          // stop after this many consecutive searched pairs without a better cut (0 = off)
             f64 keep_fraction = 1.0;   // only the best fraction of the ball pairs (by flow of the first solve) is searched
         };
 
@@ -299,6 +300,7 @@ namespace HeiProMap {
             std::unordered_set<u64> cut_cache;
             std::vector<int> cand, chain;
             std::vector<Node> pool;
+            u64 stale_pairs = 0; // consecutive searched pairs that did not improve the best cut
 
             for (size_t pi = 0; pi < pairs.size(); ++pi) {
                 const Pair &pr = pairs[pi];
@@ -307,6 +309,7 @@ namespace HeiProMap {
                 if (bs.weight > X || bt.weight > Y) { continue; }
                 // the first flow of a pair is a lower bound of all its cuts, and the pairs are sorted by it
                 if (pair_flow[pi] >= best_cost) { break; }
+                const s64 cost_before_pair = best_cost;
 
                 for (const int v: bs.verts) { locked_s[v] = 1; }
                 for (const int v: bt.verts) { locked_t[v] = 1; }
@@ -430,6 +433,8 @@ namespace HeiProMap {
                 }
                 for (const int v: bs.verts) { locked_s[v] = 0; }
                 for (const int v: bt.verts) { locked_t[v] = 0; }
+                stale_pairs = best_cost < cost_before_pair ? 0 : stale_pairs + 1;
+                if (p.patience > 0 && stale_pairs >= p.patience) { break; }
             }
 
             if (!found) { return false; }

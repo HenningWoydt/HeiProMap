@@ -34,8 +34,31 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace HeiProMap {
+    /**
+     * Allocation of a large array: 64 byte aligned like aligned_alloc(64, ...); from 2 MB on 2 MB aligned and
+     * advised for transparent huge pages (the random accesses of the refiners miss the TLB a lot on large graphs:
+     * -7% total time on a graph with 2M vertices; the advice is ignored where huge pages are not available).
+     * Free it with free().
+     */
+    inline void *aligned_alloc_large(const size_t size_bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        constexpr size_t HUGE_PAGE = (size_t) 2 << 20;
+        if (size_bytes >= HUGE_PAGE) {
+            const size_t rounded = (size_bytes + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE;
+            void *ptr = aligned_alloc(HUGE_PAGE, rounded);
+            if (ptr) {
+                madvise(ptr, rounded, MADV_HUGEPAGE);
+                return ptr;
+            }
+        }
+#endif
+        return aligned_alloc(64, size_bytes);
+    }
 
     class MemoryPool {
         struct FreeBlock {
@@ -90,7 +113,7 @@ namespace HeiProMap {
             }
 
             // No suitable block found, allocate new
-            void *ptr = aligned_alloc(64, size_bytes);
+            void *ptr = aligned_alloc_large(size_bytes);
             m_all_allocations.push_back(ptr);
             m_total_allocated += size_bytes;
             m_total_in_use += size_bytes;

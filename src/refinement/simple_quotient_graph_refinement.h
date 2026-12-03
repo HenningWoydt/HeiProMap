@@ -59,6 +59,9 @@ namespace HeiProMap {
         f64 alpha = 5.0;
         bool use_preemptive_exit = true;
         bool use_edge_cut = true;
+        // levels with fewer than coarse_n_per_block * k vertices run at most coarse_iterations iterations (0 = off)
+        u64 coarse_iterations = 0;
+        f64 coarse_n_per_block = 0.0;
     };
 
     template<bool LARGE_K>
@@ -425,7 +428,10 @@ namespace HeiProMap {
 
             std::vector<std::vector<std::pair<partition_t, partition_t>>> static_matchings;
 
-            for (u64 iteration = 0; iteration < config.max_iteration; ++iteration) {
+            const u64 max_iterations = (config.coarse_iterations > 0 && (f64) g.n < config.coarse_n_per_block * (f64) m_k)
+                                           ? std::min(config.max_iteration, config.coarse_iterations)
+                                           : config.max_iteration;
+            for (u64 iteration = 0; iteration < max_iterations; ++iteration) {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleQGRefinement", "recompute_adjacency");
                 block_adjacency.compute(g, p_manager, bv_manager, m_threads);
 

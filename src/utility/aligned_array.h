@@ -51,7 +51,7 @@ namespace HeiProMap {
                 m_ptr = (T *) m_pool->borrow(size * sizeof(T));
                 m_own_memory = false;
             } else {
-                m_ptr = (T *) aligned_alloc(64, size * sizeof(T));
+                m_ptr = (T *) aligned_alloc_large(size * sizeof(T));
                 m_own_memory = true;
             }
         }
