@@ -43,7 +43,14 @@ namespace HeiProMap {
         struct Level {
             CSRGraph topology;
             size_t W = 1;
+            u64 inv_W = 0; // ceil(2^64 / W) for fast exact division when W >= 2 and id < 2^32
         };
+
+        static u64 compute_inv_W(const size_t W) {
+            if (W < 2) { return 0; }
+            return static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(W) - 1) /
+                                    static_cast<__uint128_t>(W));
+        }
 
         std::vector<Level> m_levels;
         std::vector<Mapping> m_mappings; // m_mappings[i]: level[i] (fine) -> level[i+1] (coarse)
@@ -93,6 +100,7 @@ namespace HeiProMap {
             lvl.topology = std::move(topology);
             lvl.topology.infer_grid_coords();
             lvl.W = infer_W(lvl.topology);
+            lvl.inv_W = compute_inv_W(lvl.W);
             m_levels.push_back(std::move(lvl));
         }
 
@@ -140,6 +148,7 @@ namespace HeiProMap {
             Level coarse_lvl;
             coarse_lvl.topology.contract_topology(cur.topology, mapping, CSRGraph::ContractionMode::MAX);
             coarse_lvl.W = W_new;
+            coarse_lvl.inv_W = compute_inv_W(W_new);
 
             m_mappings.push_back(std::move(mapping));
             m_levels.push_back(std::move(coarse_lvl));
@@ -162,7 +171,18 @@ namespace HeiProMap {
 
         weight_t get(partition_t u_id, partition_t v_id, size_t /*thread_id*/) const {
             if (u_id == v_id) return 0;
-            size_t W = m_levels.back().W;
+            const Level &lvl = m_levels.back();
+            const size_t W = lvl.W;
+            if (__builtin_expect(W >= 2 && u_id < (partition_t{1} << 32) && v_id < (partition_t{1} << 32), 1)) {
+                const u64 inv = lvl.inv_W;
+                const partition_t uy = static_cast<partition_t>((static_cast<__uint128_t>(u_id) * inv) >> 64);
+                const partition_t vy = static_cast<partition_t>((static_cast<__uint128_t>(v_id) * inv) >> 64);
+                const partition_t ux = u_id - uy * W;
+                const partition_t vx = v_id - vy * W;
+                const partition_t dx = (ux > vx) ? (ux - vx) : (vx - ux);
+                const partition_t dy = (uy > vy) ? (uy - vy) : (vy - uy);
+                return static_cast<weight_t>(dx + dy);
+            }
             if (W > 0) {
                 partition_t dx = (u_id % W > v_id % W) ? (u_id % W - v_id % W) : (v_id % W - u_id % W);
                 partition_t dy = (u_id / W > v_id / W) ? (u_id / W - v_id / W) : (v_id / W - u_id / W);
