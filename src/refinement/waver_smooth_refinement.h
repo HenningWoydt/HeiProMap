@@ -321,66 +321,98 @@ namespace HeiProMap {
                 return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
             };
 
-            // Parallel initial cut edge scan
-            std::vector<std::unordered_map<u64, int64_t>> t_cut(n_threads);
-            #pragma omp parallel num_threads(n_threads)
-            {
-                const int tid = omp_get_thread_num();
-                auto &my_cut = t_cut[tid];
-                #pragma omp for schedule(static)
-                for (vertex_t u = 0; u < g.n; ++u) {
-                    const partition_t x = p_manager.partition[u];
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const partition_t y = p_manager.partition[g.edges_v[j]];
-                        if (y > x) my_cut[key(x, y)]++;
-                    }
-                }
-            }
-
-            std::unordered_map<u64, int64_t> merged_cut;
-            for (int t = 0; t < n_threads; ++t) {
-                for (const auto &[k_pair, c] : t_cut[t]) merged_cut[k_pair] += c;
-                t_cut[t].clear();
-            }
-
-            FastCutTable cut;
-            cut.init(merged_cut.size() + 2048);
-            for (const auto &[k_pair, c] : merged_cut) {
-                cut.add(k_pair, c);
-            }
-            merged_cut.clear();
-
-            // Boundary vertices partitioned by block (without critical section)
+            // Build flat CSR of boundary vertices per block (avoids 8 * k = 6.9M std::vector allocations per level),
+            // then populate block_boundary and FastCutTable directly with zero std::unordered_map overhead.
             std::vector<std::vector<vertex_t>> block_boundary(k);
-            std::vector<std::vector<std::vector<vertex_t>>> t_local_bb(n_threads, std::vector<std::vector<vertex_t>>(k));
-            #pragma omp parallel num_threads(n_threads)
+            FastCutTable cut;
             {
-                const int tid = omp_get_thread_num();
-                auto &local_bb = t_local_bb[tid];
-                #pragma omp for schedule(static)
-                for (vertex_t u = 0; u < g.n; ++u) {
-                    const partition_t x = p_manager.partition[u];
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        if (p_manager.partition[g.edges_v[j]] != x) {
-                            local_bb[x].push_back(u);
-                            break;
+                std::vector<size_t> bb_offset(k + 1, 0);
+                std::vector<vertex_t> bb_verts;
+                {
+                    std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
+                    std::vector<char> is_bnd(g.n, 0);
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_cnt = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            const partition_t x = p_manager.partition[u];
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                if (p_manager.partition[g.edges_v[j]] != x) {
+                                    is_bnd[u] = 1;
+                                    ++local_cnt[x];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    size_t run = 0;
+                    for (partition_t p = 0; p < k; ++p) {
+                        bb_offset[p] = run;
+                        for (int t = 0; t < n_threads; ++t) {
+                            const size_t c = thread_cnt[t][p];
+                            thread_cnt[t][p] = run;
+                            run += c;
+                        }
+                    }
+                    bb_offset[k] = run;
+                    bb_verts.resize(run);
+
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto &local_off = thread_cnt[tid];
+                        #pragma omp for schedule(static)
+                        for (vertex_t u = 0; u < g.n; ++u) {
+                            if (is_bnd[u]) {
+                                bb_verts[local_off[p_manager.partition[u]]++] = u;
+                            }
                         }
                     }
                 }
 
-                #pragma omp for schedule(dynamic, 64)
-                for (u32 p = 0; p < k; ++p) {
-                    size_t total_p = 0;
-                    for (int t = 0; t < n_threads; ++t) total_p += t_local_bb[t][p].size();
-                    block_boundary[p].reserve(total_p);
-                    for (int t = 0; t < n_threads; ++t) {
-                        block_boundary[p].insert(block_boundary[p].end(),
-                                                 t_local_bb[t][p].begin(),
-                                                 t_local_bb[t][p].end());
+                // Populate block_boundary and collect unique (key(x, y), count) pairs (y > x) in parallel
+                std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &my_pairs = t_pairs[tid];
+                    std::vector<int64_t> acc(k, 0);
+                    std::vector<partition_t> dirty;
+                    #pragma omp for schedule(dynamic, 64)
+                    for (partition_t x = 0; x < k; ++x) {
+                        const size_t beg = bb_offset[x], end = bb_offset[x + 1];
+                        if (beg == end) continue;
+                        block_boundary[x].assign(bb_verts.begin() + beg, bb_verts.begin() + end);
+                        for (size_t idx = beg; idx < end; ++idx) {
+                            const vertex_t u = bb_verts[idx];
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const partition_t y = p_manager.partition[g.edges_v[j]];
+                                if (y > x) {
+                                    if (acc[y] == 0) dirty.push_back(y);
+                                    ++acc[y];
+                                }
+                            }
+                        }
+                        for (const partition_t y : dirty) {
+                            my_pairs.emplace_back(key(x, y), acc[y]);
+                            acc[y] = 0;
+                        }
+                        dirty.clear();
                     }
                 }
+
+                size_t total_pairs = 0;
+                for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
+                cut.init(total_pairs + 2048);
+                for (int t = 0; t < n_threads; ++t) {
+                    for (const auto &[k_pair, c] : t_pairs[t]) {
+                        cut.add(k_pair, c);
+                    }
+                    t_pairs[t].clear();
+                }
             }
-            t_local_bb.clear();
 
             struct CandidateMove {
                 vertex_t u;

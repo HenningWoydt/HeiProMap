@@ -1661,7 +1661,7 @@ namespace HeiProMap {
             #pragma omp parallel num_threads(n_threads)
             {
                 std::vector<vertex_t> thread_local_id(g.n);
-                #pragma omp for schedule(dynamic)
+                #pragma omp for schedule(dynamic, 64)
                 for (partition_t c = 0; c < coarse_k; ++c) {
                     const std::vector<partition_t> &children = coarse_to_fine[c];
                     const size_t nv = first[c + 1] - first[c];
