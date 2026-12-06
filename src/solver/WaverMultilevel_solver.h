@@ -2857,6 +2857,32 @@ namespace HeiProMap {
                                             ac.waver_busy_refinement_config,
                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                             &m_pool(), max_n);
+                // On the finest graph level, run a two-stage focused tail-polishing pass:
+                // (1) top 1% busiest PEs (wide, parallel) to pull down the busy cluster and break long engine chains,
+                // (2) top 0.1% busiest PEs (wide + chain-ejection, steeper p-norm) to crush the peak max_engine.
+                if (graphs.size() == 1) {
+                    WaverBusyRefinementConfiguration cluster_cfg = ac.waver_busy_refinement_config;
+                    cluster_cfg.top_fraction = std::min(cluster_cfg.top_fraction, 0.01);
+                    cluster_cfg.max_rounds = std::max(cluster_cfg.max_rounds, u64{4});
+                    cluster_cfg.wide = true;
+                    cluster_cfg.chain = false;
+                    WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
+                                                cluster_cfg,
+                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                &m_pool(), max_n);
+
+                    WaverBusyRefinementConfiguration tail_cfg = ac.waver_busy_refinement_config;
+                    tail_cfg.top_fraction = std::min(tail_cfg.top_fraction, 0.001);
+                    tail_cfg.max_rounds = std::max(tail_cfg.max_rounds, u64{8});
+                    tail_cfg.max_tries = std::max(tail_cfg.max_tries, u64{32});
+                    tail_cfg.power = std::max(tail_cfg.power, 12.0);
+                    tail_cfg.wide = true;
+                    tail_cfg.chain = true;
+                    WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
+                                                tail_cfg,
+                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                &m_pool(), max_n);
+                }
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("busy");
             }
