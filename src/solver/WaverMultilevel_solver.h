@@ -1026,6 +1026,129 @@ namespace HeiProMap {
             }
         }
 
+        // Finest-level outlier-vertex long-message killer.
+        // Finds vertices with edges >= (W + H) / 4 hops and relocates misplaced/disconnected
+        // outlier vertices to their far neighbor's block (or a nearby grid neighbor with room)
+        // whenever doing so strictly reduces both their max incident hop distance and hop cost.
+        void eliminate_long_messages() {
+            const graph_t &g = graphs.back();
+            const partition_t k = ac.k;
+            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            if (W <= 1 || k <= 1 || static_cast<int64_t>(k) % W != 0) { return; }
+            const int64_t H = static_cast<int64_t>(k) / W;
+            const int64_t min_dist = std::max<int64_t>(200, (W + H) / 4);
+
+            auto grid_dist = [&](const partition_t a, const partition_t b) -> int64_t {
+                const int64_t ax = static_cast<int64_t>(a) % W, ay = static_cast<int64_t>(a) / W;
+                const int64_t bx = static_cast<int64_t>(b) % W, by = static_cast<int64_t>(b) / W;
+                return std::abs(ax - bx) + std::abs(ay - by);
+            };
+
+            const int n_threads = std::max(1, omp_get_max_threads());
+            std::vector<std::vector<std::pair<int64_t, vertex_t>>> thread_cands(n_threads);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &local = thread_cands[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t pu = p_manager.partition[u];
+                    int64_t max_d = 0;
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t pv = p_manager.partition[g.edges_v[j]];
+                        if (pv != pu) {
+                            const int64_t d = grid_dist(pu, pv);
+                            if (d > max_d) { max_d = d; }
+                        }
+                    }
+                    if (max_d >= min_dist) {
+                        local.emplace_back(max_d, u);
+                    }
+                }
+            }
+
+            std::vector<std::pair<int64_t, vertex_t>> cands;
+            for (auto &v : thread_cands) {
+                cands.insert(cands.end(), v.begin(), v.end());
+            }
+            if (cands.empty()) { return; }
+
+            std::sort(cands.begin(), cands.end(),
+                      [](const auto &a, const auto &b) { return a.first > b.first; });
+
+            auto eval_vertex = [&](const vertex_t u, const partition_t target, int64_t &max_d_out, f64 &hop_cost_out) {
+                max_d_out = 0;
+                hop_cost_out = 0.0;
+                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                    const partition_t pv = p_manager.partition[g.edges_v[j]];
+                    if (pv != target) {
+                        const int64_t d = grid_dist(target, pv);
+                        if (d > max_d_out) { max_d_out = d; }
+                        hop_cost_out += static_cast<f64>(g.edge_w(j)) * static_cast<f64>(d);
+                    }
+                }
+            };
+
+            // Up to 3 passes so small multi-vertex outlier islands can migrate together
+            for (int pass = 0; pass < 3; ++pass) {
+                size_t moved = 0;
+                for (const auto &[orig_d, u] : cands) {
+                    const partition_t pu = p_manager.partition[u];
+                    const weight_t uw = g.v_weight(u);
+                    if (p_manager.bweights[pu] - uw < p_manager.get_lmin(pu)) { continue; }
+
+                    int64_t cur_max_d = 0;
+                    f64 cur_hc = 0.0;
+                    eval_vertex(u, pu, cur_max_d, cur_hc);
+                    if (cur_max_d < min_dist) { continue; }
+
+                    // Collect unique neighbor blocks of u
+                    partition_t best_t = NO_ID;
+                    int64_t best_max_d = cur_max_d;
+                    f64 best_hc = cur_hc;
+
+                    auto try_target = [&](const partition_t t) {
+                        if (t == pu) { return; }
+                        if (p_manager.bweights[t] + uw > p_manager.get_lmax(t)) { return; }
+                        int64_t md = 0;
+                        f64 hc = 0.0;
+                        eval_vertex(u, t, md, hc);
+                        if (md < best_max_d && hc < cur_hc) {
+                            best_max_d = md;
+                            best_hc = hc;
+                            best_t = t;
+                        } else if (md == best_max_d && md < cur_max_d && hc < best_hc) {
+                            best_hc = hc;
+                            best_t = t;
+                        }
+                    };
+
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t pv = p_manager.partition[g.edges_v[j]];
+                        if (pv == pu) { continue; }
+                        try_target(pv);
+                        // If pv is full, also try its immediate 4-neighbors on the grid
+                        if (p_manager.bweights[pv] + uw > p_manager.get_lmax(pv)) {
+                            const int64_t vx = static_cast<int64_t>(pv) % W;
+                            const int64_t vy = static_cast<int64_t>(pv) / W;
+                            if (vx > 0) { try_target(static_cast<partition_t>(vy * W + (vx - 1))); }
+                            if (vx + 1 < W) { try_target(static_cast<partition_t>(vy * W + (vx + 1))); }
+                            if (vy > 0) { try_target(static_cast<partition_t>((vy - 1) * W + vx)); }
+                            if (vy + 1 < H) { try_target(static_cast<partition_t>((vy + 1) * W + vx)); }
+                        }
+                    }
+
+                    if (best_t != NO_ID) {
+                        p_manager.partition[u] = best_t;
+                        p_manager.bweights[pu] -= uw;
+                        p_manager.bweights[best_t] += uw;
+                        ++moved;
+                    }
+                }
+                if (moved == 0) { break; }
+            }
+        }
+
         // One line per refinement step with --level-stats: what the step did to the mapping, for the analysis of the levels.
         void print_step(const char *what) {
             if (ac.level_stats) { print_level_stats(what, true); }
@@ -2938,6 +3061,10 @@ namespace HeiProMap {
                                              ac.alpha_link, ac.beta_link);
                 timings.shift_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("shift");
+            }
+
+            if (graphs.size() == 1 && d_oracle.current_W() > 1) {
+                eliminate_long_messages();
             }
 
             if (ac.waver_long_message_refinement_config.enabled) {
