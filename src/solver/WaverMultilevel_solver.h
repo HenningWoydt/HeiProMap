@@ -805,6 +805,227 @@ namespace HeiProMap {
                       << " mean neighbor cells " << mean_block_degree() << std::endl;
         }
 
+        // Coarse-level (k <= 1000) X-Y max_link congestion swap pass.
+        // Minimizes exact directed X-Y max_link by swapping hot-link contributors,
+        // while keeping total hop cost within +2% of its starting value.
+        void coarse_maxlink_swap_refine() {
+            const graph_t &g = graphs.back();
+            const partition_t k = ac.k;
+            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            if (W <= 1 || k <= 1 || static_cast<int64_t>(k) % W != 0) { return; }
+            const int64_t H = static_cast<int64_t>(k) / W;
+
+            // 1. Build block-level communication graph: adj[u] = {(v, link_weight)}
+            std::vector<std::vector<std::pair<partition_t, f64>>> adj(k);
+            {
+                std::vector<std::vector<vertex_t>> blocks(k);
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    blocks[p_manager[u]].push_back(u);
+                }
+                std::vector<partition_t> seen(k, NO_ID);
+                std::vector<f64> pair_w(k, 0.0);
+                std::vector<partition_t> nbrs;
+                for (partition_t x = 0; x < k; ++x) {
+                    nbrs.clear();
+                    for (const vertex_t u : blocks[x]) {
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const partition_t y = p_manager[g.edges_v[j]];
+                            if (y == x) { continue; }
+                            const f64 ew = static_cast<f64>(g.edge_w(j));
+                            if (seen[y] != x) {
+                                seen[y] = x;
+                                pair_w[y] = ew;
+                                nbrs.push_back(y);
+                            } else {
+                                pair_w[y] += ew;
+                            }
+                        }
+                    }
+                    adj[x].reserve(nbrs.size());
+                    for (const partition_t y : nbrs) {
+                        adj[x].emplace_back(y, ac.alpha_link + ac.beta_link * pair_w[y]);
+                    }
+                }
+            }
+
+            // 2. Maintain cell_of[block] and block_at[cell], plus X-Y difference arrays
+            std::vector<partition_t> cell_of(k), block_at(k);
+            std::iota(cell_of.begin(), cell_of.end(), partition_t{0});
+            std::iota(block_at.begin(), block_at.end(), partition_t{0});
+
+            std::vector<f64> diff_e(k, 0.0), diff_w(k, 0.0); // row-major: y * W + x
+            std::vector<f64> diff_s(k, 0.0), diff_n(k, 0.0); // col-major: x * H + y
+            f64 hop_cost = 0.0;
+
+            auto add_directed = [&](const partition_t u, const partition_t v, const f64 lw) {
+                const int64_t cu = static_cast<int64_t>(cell_of[u]);
+                const int64_t cv = static_cast<int64_t>(cell_of[v]);
+                const int64_t x0 = cu % W, y0 = cu / W;
+                const int64_t x1 = cv % W, y1 = cv / W;
+                if (x1 > x0) {
+                    diff_e[y0 * W + x0] += lw;
+                    diff_e[y0 * W + x1] -= lw;
+                    hop_cost += lw * static_cast<f64>(x1 - x0);
+                } else if (x0 > x1) {
+                    diff_w[y0 * W + x1] += lw;
+                    diff_w[y0 * W + x0] -= lw;
+                    hop_cost += lw * static_cast<f64>(x0 - x1);
+                }
+                if (y1 > y0) {
+                    diff_s[x1 * H + y0] += lw;
+                    diff_s[x1 * H + y1] -= lw;
+                    hop_cost += lw * static_cast<f64>(y1 - y0);
+                } else if (y0 > y1) {
+                    diff_n[x1 * H + y1] += lw;
+                    diff_n[x1 * H + y0] -= lw;
+                    hop_cost += lw * static_cast<f64>(y0 - y1);
+                }
+            };
+
+            for (partition_t u = 0; u < k; ++u) {
+                for (const auto &[v, lw] : adj[u]) {
+                    add_directed(u, v, lw);
+                }
+            }
+
+            struct HotLink {
+                f64 load = 0.0;
+                int dir = 0; // 0=E, 1=W, 2=S, 3=N
+                int64_t x = 0, y = 0;
+            };
+            auto eval_max_link = [&]() -> HotLink {
+                HotLink best;
+                for (int64_t y = 0; y < H; ++y) {
+                    f64 ae = 0.0, aw = 0.0;
+                    const int64_t base = y * W;
+                    for (int64_t x = 0; x < W - 1; ++x) {
+                        ae += diff_e[base + x];
+                        aw += diff_w[base + x];
+                        if (ae > best.load) { best = {ae, 0, x, y}; }
+                        if (aw > best.load) { best = {aw, 1, x, y}; }
+                    }
+                }
+                for (int64_t x = 0; x < W; ++x) {
+                    f64 as = 0.0, an = 0.0;
+                    const int64_t base = x * H;
+                    for (int64_t y = 0; y < H - 1; ++y) {
+                        as += diff_s[base + y];
+                        an += diff_n[base + y];
+                        if (as > best.load) { best = {as, 2, x, y}; }
+                        if (an > best.load) { best = {an, 3, x, y}; }
+                    }
+                }
+                return best;
+            };
+
+            auto apply_swap = [&](const partition_t a, const partition_t b) {
+                for (const auto &[w, lw] : adj[a]) {
+                    add_directed(a, w, -lw);
+                    add_directed(w, a, -lw);
+                }
+                for (const auto &[w, lw] : adj[b]) {
+                    if (w == a) { continue; }
+                    add_directed(b, w, -lw);
+                    add_directed(w, b, -lw);
+                }
+                const partition_t ca = cell_of[a], cb = cell_of[b];
+                cell_of[a] = cb;
+                cell_of[b] = ca;
+                block_at[ca] = b;
+                block_at[cb] = a;
+                for (const auto &[w, lw] : adj[a]) {
+                    add_directed(a, w, lw);
+                    add_directed(w, a, lw);
+                }
+                for (const auto &[w, lw] : adj[b]) {
+                    if (w == a) { continue; }
+                    add_directed(b, w, lw);
+                    add_directed(w, b, lw);
+                }
+            };
+
+            const f64 max_allowed_hop_cost = hop_cost * 1.02;
+            HotLink cur = eval_max_link();
+            bool any_changed = false;
+
+            std::vector<f64> contrib(k, 0.0);
+            std::vector<partition_t> hot_blocks;
+            hot_blocks.reserve(k);
+
+            constexpr int MAX_PASSES = 30;
+            constexpr size_t TOP_HOT = 8;
+            for (int pass = 0; pass < MAX_PASSES; ++pass) {
+                std::fill(contrib.begin(), contrib.end(), 0.0);
+                for (partition_t u = 0; u < k; ++u) {
+                    const int64_t cu = static_cast<int64_t>(cell_of[u]);
+                    const int64_t x0 = cu % W, y0 = cu / W;
+                    for (const auto &[v, lw] : adj[u]) {
+                        const int64_t cv = static_cast<int64_t>(cell_of[v]);
+                        const int64_t x1 = cv % W, y1 = cv / W;
+                        bool hits = false;
+                        if (cur.dir == 0) { hits = (y0 == cur.y && x0 <= cur.x && x1 > cur.x); }
+                        else if (cur.dir == 1) { hits = (y0 == cur.y && x1 <= cur.x && x0 > cur.x); }
+                        else if (cur.dir == 2) { hits = (x1 == cur.x && y0 <= cur.y && y1 > cur.y); }
+                        else { hits = (x1 == cur.x && y1 <= cur.y && y0 > cur.y); }
+                        if (hits) {
+                            contrib[u] += lw;
+                            contrib[v] += lw;
+                        }
+                    }
+                }
+                hot_blocks.clear();
+                for (partition_t u = 0; u < k; ++u) {
+                    if (contrib[u] > 0.0) { hot_blocks.push_back(u); }
+                }
+                if (hot_blocks.empty()) { break; }
+                const size_t n_hot = std::min(hot_blocks.size(), TOP_HOT);
+                std::partial_sort(hot_blocks.begin(), hot_blocks.begin() + n_hot, hot_blocks.end(),
+                                  [&](const partition_t a, const partition_t b) { return contrib[a] > contrib[b]; });
+
+                partition_t best_a = NO_ID, best_b = NO_ID;
+                HotLink best_hl = cur;
+                f64 best_hc = hop_cost;
+
+                for (size_t hi = 0; hi < n_hot; ++hi) {
+                    const partition_t a = hot_blocks[hi];
+                    for (partition_t c = 0; c < k; ++c) {
+                        const partition_t b = block_at[c];
+                        if (b == a) { continue; }
+                        apply_swap(a, b);
+                        if (hop_cost <= max_allowed_hop_cost) {
+                            const HotLink cand = eval_max_link();
+                            if (cand.load < best_hl.load - 1e-6 ||
+                                (std::abs(cand.load - best_hl.load) <= 1e-6 && hop_cost < best_hc - 1e-6)) {
+                                best_hl = cand;
+                                best_hc = hop_cost;
+                                best_a = a;
+                                best_b = b;
+                            }
+                        }
+                        apply_swap(a, b); // revert
+                    }
+                }
+
+                if (best_a == NO_ID) { break; }
+                apply_swap(best_a, best_b);
+                cur = best_hl;
+                any_changed = true;
+            }
+
+            if (any_changed) {
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    p_manager.partition[u] = cell_of[p_manager.partition[u]];
+                }
+                std::vector<weight_t> new_bw(k, 0);
+                for (partition_t b = 0; b < k; ++b) {
+                    new_bw[cell_of[b]] = p_manager.bweights[b];
+                }
+                for (partition_t b = 0; b < k; ++b) {
+                    p_manager.bweights[b] = new_bw[b];
+                }
+            }
+        }
+
         // One line per refinement step with --level-stats: what the step did to the mapping, for the analysis of the levels.
         void print_step(const char *what) {
             if (ac.level_stats) { print_level_stats(what, true); }
@@ -822,7 +1043,11 @@ namespace HeiProMap {
                 weight[p_manager[u]] += static_cast<f64>(g.v_weight(u));
             }
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            const int64_t H = static_cast<int64_t>(k) / W;
+            std::vector<f64> link_e(k, 0.0), link_w(k, 0.0), link_s(k, 0.0), link_n(k, 0.0);
             std::vector<partition_t> seen(k, NO_ID);
+            std::vector<f64> pair_w(k, 0.0);
+            std::vector<partition_t> pair_list;
             std::vector<f64> degrees(k, 0.0), loads(k, 0.0);
             f64 messages = 0.0, hops = 0.0, cut = 0.0, cut_hops = 0.0, far = 0.0, longest = 0.0;
             size_t empty = 0;
@@ -830,24 +1055,39 @@ namespace HeiProMap {
             for (partition_t x = 0; x < k; ++x) {
                 if (blocks[x].empty()) { ++empty; }
                 size_t degree = 0;
+                pair_list.clear();
+                const int64_t x0 = static_cast<int64_t>(x) % W, y0 = static_cast<int64_t>(x) / W;
                 for (const vertex_t u: blocks[x]) {
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                         const partition_t y = p_manager[g.edges_v[j]];
                         if (y == x) { continue; }
-                        const int64_t dx = static_cast<int64_t>(x) % W - static_cast<int64_t>(y) % W;
-                        const int64_t dy = static_cast<int64_t>(x) / W - static_cast<int64_t>(y) / W;
+                        const int64_t x1 = static_cast<int64_t>(y) % W, y1 = static_cast<int64_t>(y) / W;
+                        const int64_t dx = x0 - x1, dy = y0 - y1;
                         const f64 d = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
-                        cut += 0.5 * static_cast<f64>(g.edge_w(j));
-                        cut_hops += 0.5 * static_cast<f64>(g.edge_w(j)) * d;
+                        const f64 ew = static_cast<f64>(g.edge_w(j));
+                        cut += 0.5 * ew;
+                        cut_hops += 0.5 * ew * d;
                         if (seen[y] != x) {
                             seen[y] = x;
+                            pair_w[y] = ew;
+                            pair_list.push_back(y);
                             ++degree;
                             messages += 0.5;
                             hops += 0.5 * d;
                             if (d > 1.0) { far += 0.5; }
                             longest = std::max(longest, d);
+                        } else {
+                            pair_w[y] += ew;
                         }
                     }
+                }
+                for (const partition_t y : pair_list) {
+                    const int64_t x1 = static_cast<int64_t>(y) % W, y1 = static_cast<int64_t>(y) / W;
+                    const f64 lw = ac.alpha_link + ac.beta_link * pair_w[y];
+                    if (x1 > x0) { link_e[y0 * W + x0] += lw; link_e[y0 * W + x1] -= lw; }
+                    else if (x0 > x1) { link_w[y0 * W + x1] += lw; link_w[y0 * W + x0] -= lw; }
+                    if (y1 > y0) { link_s[y0 * W + x1] += lw; link_s[y1 * W + x1] -= lw; }
+                    else if (y0 > y1) { link_n[y1 * W + x1] += lw; link_n[y0 * W + x1] -= lw; }
                 }
                 degrees[x] = static_cast<f64>(degree);
                 loads[x] = tracker.load(x, degree);
@@ -855,6 +1095,25 @@ namespace HeiProMap {
                 rr += static_cast<f64>(tracker.receive_regions(x));
                 sv += static_cast<f64>(tracker.send_values(x));
                 rv += static_cast<f64>(tracker.receive_values(x));
+            }
+            f64 max_link = 0.0;
+            for (int64_t y = 0; y < H; ++y) {
+                f64 ae = 0.0, aw = 0.0;
+                for (int64_t x = 0; x < W; ++x) {
+                    ae += link_e[y * W + x];
+                    aw += link_w[y * W + x];
+                    if (ae > max_link) max_link = ae;
+                    if (aw > max_link) max_link = aw;
+                }
+            }
+            for (int64_t x = 0; x < W; ++x) {
+                f64 as = 0.0, an = 0.0;
+                for (int64_t y = 0; y < H; ++y) {
+                    as += link_s[y * W + x];
+                    an += link_n[y * W + x];
+                    if (as > max_link) max_link = as;
+                    if (an > max_link) max_link = an;
+                }
             }
             const auto stat = [&](std::vector<f64> v, f64 &mean, f64 &p99, f64 &max) {
                 mean = 0.0;
@@ -872,10 +1131,10 @@ namespace HeiProMap {
             const f64 cost = SpectralTracker::message_cost(g, p_manager.partition, d_oracle, ac.alpha_end(), ac.beta_end(),
                                                            ac.alpha_link, ac.beta_link);
             if (brief) {
-                std::cout << "[step] " << std::setw(12) << what << ": weight max/mean=" << wx / wm << " degree=" << dm
-                          << " messages=" << messages << " hops=" << (messages > 0 ? hops / messages : 0.0)
-                          << " longest=" << longest << " cost=" << cost << " sendreg=" << sr / kk << " recvreg=" << rr / kk
-                          << " sendval=" << sv / kk << " recvval=" << rv / kk << " load mean/max=" << lm << "/" << lx
+                std::cout << "[step] " << std::setw(12) << what << ": k=" << k
+                          << " msgs=" << messages << " hops=" << (messages > 0 ? hops / messages : 0.0)
+                          << " cut_hops=" << cut_hops << " longest=" << longest << " cost=" << cost
+                          << " max_load=" << lx << " max_link=" << max_link
                           << std::endl;
                 return;
             }
@@ -2614,11 +2873,25 @@ namespace HeiProMap {
 
             if (ac.waver_swap_refinement_config.enabled) {
                 auto sp_local = get_time_point();
-                const WaverSwapRefinementConfiguration &swaps = ac.waver_swap_refinement_config;
+                WaverSwapRefinementConfiguration swaps = ac.waver_swap_refinement_config;
+                // On coarse topology levels (k <= 1000), use full-grid / larger-radius swaps (< 10 ms total)
+                // to unfold any coarse-level spectral twist before splitting to finer levels.
+                if (ac.k <= 100) {
+                    const u64 W = d_oracle.current_W();
+                    const u64 H = (W > 0) ? (ac.k / W) : ac.k;
+                    swaps.radius = std::max(swaps.radius, W + H);
+                    swaps.max_rounds = std::max(swaps.max_rounds, u64{10});
+                } else if (ac.k <= 1000) {
+                    swaps.radius = std::max(swaps.radius, u64{8});
+                    swaps.max_rounds = std::max(swaps.max_rounds, u64{5});
+                }
                 // all PEs, then all sender groups, then all vertices; the swap of PEs leaves the boundary stale
                 if (swaps.max_pe_swaps > 0) {
                     WaverSwapRefinement::swap_refine(graphs.back(), p_manager, d_oracle, swaps, ac.alpha_end(), ac.beta_end(),
                                                      ac.alpha_link, ac.beta_link, &m_pool());
+                    if (ac.k <= 1000 && d_oracle.current_W() > 1) {
+                        coarse_maxlink_swap_refine();
+                    }
                     if (swaps.max_group_swaps > 0 || swaps.max_vertex_swaps > 0) { recompute_datastructures(); }
                 }
                 if (swaps.max_group_swaps > 0) {
