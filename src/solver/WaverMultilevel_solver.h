@@ -1245,7 +1245,7 @@ namespace HeiProMap {
             std::vector<partition_t> seen(k, NO_ID);
             std::vector<f64> pair_w(k, 0.0);
             std::vector<partition_t> pair_list;
-            std::vector<f64> degrees(k, 0.0), loads(k, 0.0);
+            std::vector<f64> degrees(k, 0.0), loads(k, 0.0), max_dist_of(k, 0.0);
             f64 messages = 0.0, hops = 0.0, cut = 0.0, cut_hops = 0.0, far = 0.0, longest = 0.0;
             size_t empty = 0;
             f64 sr = 0, rr = 0, sv = 0, rv = 0;
@@ -1273,6 +1273,7 @@ namespace HeiProMap {
                             hops += 0.5 * d;
                             if (d > 1.0) { far += 0.5; }
                             longest = std::max(longest, d);
+                            if (d > max_dist_of[x]) { max_dist_of[x] = d; }
                         } else {
                             pair_w[y] += ew;
                         }
@@ -1325,6 +1326,22 @@ namespace HeiProMap {
             stat(loads, lm, lp, lx);
             stat(weight, wm, wp, wx);
             const f64 kk = static_cast<f64>(k);
+            // Compute d_tail_busy (max hop distance leaving the top 5% busiest PEs) and M_hat
+            f64 d_tail_busy = 0.0;
+            {
+                std::vector<f64> sorted_loads = loads;
+                const size_t p95_idx = std::min(sorted_loads.size() - 1,
+                                                static_cast<size_t>(0.95 * static_cast<f64>(sorted_loads.size())));
+                std::nth_element(sorted_loads.begin(), sorted_loads.begin() + p95_idx, sorted_loads.end());
+                const f64 p95_load = sorted_loads[p95_idx];
+                for (partition_t x = 0; x < k; ++x) {
+                    if (loads[x] >= p95_load && max_dist_of[x] > d_tail_busy) {
+                        d_tail_busy = max_dist_of[x];
+                    }
+                }
+            }
+            const f64 link_ratio = (lx > 0.0) ? (max_link / lx) : 0.0;
+            const f64 m_hat = std::max(lx, max_link) + 3.5 * d_tail_busy;
             const f64 cost = SpectralTracker::message_cost(g, p_manager.partition, d_oracle, ac.alpha_end(), ac.beta_end(),
                                                            ac.alpha_link, ac.beta_link);
             if (brief) {
@@ -1332,6 +1349,8 @@ namespace HeiProMap {
                           << " msgs=" << messages << " hops=" << (messages > 0 ? hops / messages : 0.0)
                           << " cut_hops=" << cut_hops << " longest=" << longest << " cost=" << cost
                           << " max_load=" << lx << " max_link=" << max_link
+                          << " link/eng=" << link_ratio << " d_tail_busy=" << d_tail_busy
+                          << " M_hat=" << m_hat
                           << std::endl;
                 return;
             }
