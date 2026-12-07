@@ -40,7 +40,7 @@ namespace HeiProMap {
         u64 swap_tries = 4;     // neighbors in the target block a vertex may be swapped with if the block is full
         f64 swap_top = 1.0;     // a swap into a full block is only tried for the share of (vertex, block) pairs whose single
                                 // move raises the objective least (1: all); the cutoff is sampled at the start of a round
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         u64 threads = 1;
         bool verbose = false;
     };

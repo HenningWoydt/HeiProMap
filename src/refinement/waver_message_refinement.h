@@ -58,7 +58,7 @@ namespace HeiProMap {
         bool enabled = false;
         u64 max_iters = 5000;
         u64 threads = 1;
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff: stops serial commit when remaining theoretical gain < 30%
+        f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         bool verbose = false; // print the statistics of every iteration
 
         explicit WaverMessageRefinementConfiguration(std::string n) : name(std::move(n)) {

@@ -57,7 +57,7 @@ namespace HeiProMap {
         u64 max_rounds = 3;       // rounds over all quotient edges; stops earlier once a round commits no move
         f64 min_round_gain = 0.0; // stop when a round gains less than this share of the gain of the first round (0: off)
         f64 min_gain = 1e-6;      // a scatter must improve the cost by more than this
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         bool finest_topology = false; // run scatter refinement only on the finest topology level (depth == 0)
         bool post_chain_only = false; // run scatter only after chain/split, omitting the pre-chain pass
         u64 threads = 1;

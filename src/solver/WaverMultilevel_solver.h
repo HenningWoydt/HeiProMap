@@ -3050,8 +3050,10 @@ namespace HeiProMap {
 
             if (ac.waver_busy_refinement_config.enabled) {
                 auto sp_local = get_time_point();
+                WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
+                if (busy_cfg.max_rounds >= 2) { busy_cfg.max_rounds = std::max(busy_cfg.max_rounds, u64{4}); }
                 WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                            ac.waver_busy_refinement_config,
+                                            busy_cfg,
                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                             &m_pool(), max_n);
                 // On the finest graph level, run a two-stage focused tail-polishing pass:

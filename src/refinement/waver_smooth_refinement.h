@@ -32,7 +32,7 @@ namespace HeiProMap {
         u64 max_rounds = 5;       // sweeps over the boundary vertices; stops earlier once a sweep moves nothing
         f64 hop_weight = 1.0;     // cost of one hop of one cut edge, next to the engine load weights
         f64 min_gain = 1e-6;      // a move must lower the cost by more than this
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         WaverRegionLoad::Weights costs; // the engine cost model of the load terms
         u64 threads = 1;
         bool verbose = false;

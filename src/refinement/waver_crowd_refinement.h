@@ -28,7 +28,7 @@ namespace HeiProMap {
         u64 max_rounds = 5;      // rounds; stops earlier once a round commits no move
         f64 top_fraction = 0.2;  // the share of messages, most crowded first, that is worked on in a round
         f64 min_gain = 0.5;      // a move must lower the overlap sum by more than this
-        f64 gain_cutoff_fraction = 0.30; // default 30% cutoff on prefix sum of theoretical gain
+        f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         u64 threads = 1;
         bool verbose = false;
     };
