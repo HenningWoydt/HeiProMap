@@ -1221,6 +1221,88 @@ namespace HeiProMap {
                 }
                 if (moved == 0) { break; }
             }
+
+            // Stage 2: Connected-component island relocation (up to 16 vertices).
+            // Relocates small disconnected islands inside `pu` as a unit to their far neighbor
+            // (or a radius-3 grid neighbor with room) when doing so strictly reduces max hop distance.
+            std::vector<vertex_t> comp;
+            comp.reserve(17);
+            for (const auto &[orig_d, seed_u] : cands) {
+                const partition_t pu = p_manager.partition[seed_u];
+                int64_t cur_max_d = 0;
+                partition_t far_b = NO_ID;
+                for (size_t j = g.neighborhoods[seed_u]; j < g.neighborhoods[seed_u + 1]; ++j) {
+                    const partition_t pv = p_manager.partition[g.edges_v[j]];
+                    if (pv != pu) {
+                        const int64_t d = grid_dist(pu, pv);
+                        if (d > cur_max_d) { cur_max_d = d; far_b = pv; }
+                    }
+                }
+                if (cur_max_d < min_dist || far_b == NO_ID) { continue; }
+
+                // Bounded BFS inside `pu` to check if `seed_u` is in a disconnected island <= 16 vertices
+                comp.clear();
+                comp.push_back(seed_u);
+                bool too_big = false;
+                for (size_t qi = 0; qi < comp.size(); ++qi) {
+                    const vertex_t u = comp[qi];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        if (p_manager.partition[v] != pu) { continue; }
+                        if (std::find(comp.begin(), comp.end(), v) == comp.end()) {
+                            if (comp.size() >= 16) { too_big = true; break; }
+                            comp.push_back(v);
+                        }
+                    }
+                    if (too_big) { break; }
+                }
+                if (too_big || comp.size() <= 1) { continue; }
+
+                weight_t gw = 0;
+                for (const vertex_t u : comp) { gw += g.v_weight(u); }
+                if (p_manager.bweights[pu] - gw < p_manager.get_lmin(pu)) { continue; }
+
+                auto eval_comp_max_d = [&](const partition_t t) -> int64_t {
+                    int64_t md = 0;
+                    for (const vertex_t u : comp) {
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const vertex_t v = g.edges_v[j];
+                            const partition_t pv = p_manager.partition[v];
+                            if (pv == pu || pv == t) { continue; } // pu edges are internal to comp
+                            const int64_t d = grid_dist(t, pv);
+                            if (d > md) { md = d; }
+                        }
+                    }
+                    return md;
+                };
+
+                const int64_t comp_cur_md = eval_comp_max_d(pu);
+                if (comp_cur_md < min_dist) { continue; }
+
+                partition_t best_t = NO_ID;
+                int64_t best_md = comp_cur_md;
+                const int64_t bx = static_cast<int64_t>(far_b) % W;
+                const int64_t by = static_cast<int64_t>(far_b) / W;
+                const int64_t y_lo = std::max<int64_t>(0, by - 3), y_hi = std::min<int64_t>(H - 1, by + 3);
+                const int64_t x_lo = std::max<int64_t>(0, bx - 3), x_hi = std::min<int64_t>(W - 1, bx + 3);
+                for (int64_t ny = y_lo; ny <= y_hi; ++ny) {
+                    for (int64_t nx = x_lo; nx <= x_hi; ++nx) {
+                        const partition_t t = static_cast<partition_t>(ny * W + nx);
+                        if (t == pu) { continue; }
+                        if (p_manager.bweights[t] + gw > p_manager.get_lmax(t)) { continue; }
+                        const int64_t md = eval_comp_max_d(t);
+                        if (md < best_md) {
+                            best_md = md;
+                            best_t = t;
+                        }
+                    }
+                }
+                if (best_t != NO_ID) {
+                    for (const vertex_t u : comp) { p_manager.partition[u] = best_t; }
+                    p_manager.bweights[pu] -= gw;
+                    p_manager.bweights[best_t] += gw;
+                }
+            }
         }
 
         // One line per refinement step with --level-stats: what the step did to the mapping, for the analysis of the levels.
