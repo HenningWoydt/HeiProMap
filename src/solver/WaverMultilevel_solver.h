@@ -201,17 +201,39 @@ namespace HeiProMap {
             if (!ac.dump_hierarchy.empty()) { dump_hierarchy(); }
             if (ac.kway_start) {
                 print_level("k-way partition, mapped");
+                finish_initial_partition();
             } else {
-                greedy_partitioning();
-                print_level("greedy partition");
-                spectral_placement();
-                print_level("initial partition (greedy / spectral)");
-                if (ac.initial_dreamplace) {
-                    dreamplace_placement();
-                    print_level("initial partition (+ dreamplace)");
+                // Multi-start selection at the coarsest level (< 0.2 s total):
+                // run 5 trials with distinct seeds and keep the partition with lowest M_hat.
+                constexpr int N_STARTS = 5;
+                const u64 orig_seed = ac.seed;
+                f64 best_m_hat = std::numeric_limits<f64>::max();
+                std::vector<partition_t> best_part;
+                for (int trial = 0; trial < N_STARTS; ++trial) {
+                    ac.seed = orig_seed + static_cast<u64>(trial);
+                    greedy_partitioning();
+                    if (trial == 0) { print_level("greedy partition"); }
+                    spectral_placement();
+                    if (trial == 0) { print_level("initial partition (greedy / spectral)"); }
+                    if (ac.initial_dreamplace) {
+                        dreamplace_placement();
+                        if (trial == 0) { print_level("initial partition (+ dreamplace)"); }
+                    }
+                    finish_initial_partition();
+                    const f64 mh = compute_m_hat();
+                    if (mh < best_m_hat) {
+                        best_m_hat = mh;
+                        best_part.assign(p_manager.partition.begin(),
+                                         p_manager.partition.begin() + graphs.back().n);
+                    }
                 }
+                ac.seed = orig_seed;
+                for (vertex_t u = 0; u < graphs.back().n; ++u) {
+                    p_manager.partition[u] = best_part[u];
+                }
+                p_manager.recalculate_weights(graphs.back());
+                recompute_datastructures();
             }
-            finish_initial_partition();
             print_level("coarsest level refined");
 
             while (uncoarsen_one_level()) { settle_level(); }
@@ -1303,6 +1325,91 @@ namespace HeiProMap {
                     p_manager.bweights[best_t] += gw;
                 }
             }
+        }
+
+        // Fast makespan surrogate M_hat = max(max_load, max_link) + 3.5 * d_tail_busy for coarse multi-start selection.
+        f64 compute_m_hat() {
+            const graph_t &g = graphs.back();
+            const partition_t k = ac.k;
+            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            if (W <= 0 || k == 0 || static_cast<int64_t>(k) % W != 0) { return 0.0; }
+            const int64_t H = static_cast<int64_t>(k) / W;
+
+            WaverRegionLoad tracker;
+            tracker.initialize(g, p_manager, k, ac.engine_costs, &m_pool(), max_n);
+            std::vector<std::vector<vertex_t>> blocks(k);
+            for (vertex_t u = 0; u < g.n; ++u) { blocks[p_manager[u]].push_back(u); }
+
+            std::vector<f64> link_e(k, 0.0), link_w(k, 0.0), link_s(k, 0.0), link_n(k, 0.0);
+            std::vector<partition_t> seen(k, NO_ID);
+            std::vector<f64> pair_w(k, 0.0), loads(k, 0.0), max_dist_of(k, 0.0);
+            std::vector<partition_t> pair_list;
+            f64 max_load = 0.0;
+
+            for (partition_t x = 0; x < k; ++x) {
+                size_t degree = 0;
+                pair_list.clear();
+                const int64_t x0 = static_cast<int64_t>(x) % W, y0 = static_cast<int64_t>(x) / W;
+                for (const vertex_t u : blocks[x]) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t y = p_manager[g.edges_v[j]];
+                        if (y == x) { continue; }
+                        const f64 ew = static_cast<f64>(g.edge_w(j));
+                        if (seen[y] != x) {
+                            seen[y] = x;
+                            pair_w[y] = ew;
+                            pair_list.push_back(y);
+                            ++degree;
+                            const int64_t x1 = static_cast<int64_t>(y) % W, y1 = static_cast<int64_t>(y) / W;
+                            const f64 d = static_cast<f64>(std::abs(x0 - x1) + std::abs(y0 - y1));
+                            if (d > max_dist_of[x]) { max_dist_of[x] = d; }
+                        } else {
+                            pair_w[y] += ew;
+                        }
+                    }
+                }
+                for (const partition_t y : pair_list) {
+                    const int64_t x1 = static_cast<int64_t>(y) % W, y1 = static_cast<int64_t>(y) / W;
+                    const f64 lw = ac.alpha_link + ac.beta_link * pair_w[y];
+                    if (x1 > x0) { link_e[y0 * W + x0] += lw; link_e[y0 * W + x1] -= lw; }
+                    else if (x0 > x1) { link_w[y0 * W + x1] += lw; link_w[y0 * W + x0] -= lw; }
+                    if (y1 > y0) { link_s[y0 * W + x1] += lw; link_s[y1 * W + x1] -= lw; }
+                    else if (y0 > y1) { link_n[y1 * W + x1] += lw; link_n[y0 * W + x1] -= lw; }
+                }
+                loads[x] = tracker.load(x, degree);
+                if (loads[x] > max_load) { max_load = loads[x]; }
+            }
+            f64 max_link = 0.0;
+            for (int64_t y = 0; y < H; ++y) {
+                f64 ae = 0.0, aw = 0.0;
+                for (int64_t x = 0; x < W; ++x) {
+                    ae += link_e[y * W + x];
+                    aw += link_w[y * W + x];
+                    if (ae > max_link) { max_link = ae; }
+                    if (aw > max_link) { max_link = aw; }
+                }
+            }
+            for (int64_t x = 0; x < W; ++x) {
+                f64 as = 0.0, an = 0.0;
+                for (int64_t y = 0; y < H; ++y) {
+                    as += link_s[y * W + x];
+                    an += link_n[y * W + x];
+                    if (as > max_link) { max_link = as; }
+                    if (an > max_link) { max_link = an; }
+                }
+            }
+            std::vector<f64> sorted_loads = loads;
+            const size_t p95_idx = std::min(sorted_loads.size() - 1,
+                                            static_cast<size_t>(0.95 * static_cast<f64>(sorted_loads.size())));
+            std::nth_element(sorted_loads.begin(), sorted_loads.begin() + p95_idx, sorted_loads.end());
+            const f64 p95_load = sorted_loads[p95_idx];
+            f64 d_tail_busy = 0.0;
+            for (partition_t x = 0; x < k; ++x) {
+                if (loads[x] >= p95_load && max_dist_of[x] > d_tail_busy) {
+                    d_tail_busy = max_dist_of[x];
+                }
+            }
+            return std::max(max_load, max_link) + 3.5 * d_tail_busy;
         }
 
         // One line per refinement step with --level-stats: what the step did to the mapping, for the analysis of the levels.
