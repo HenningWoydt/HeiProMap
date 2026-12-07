@@ -3067,6 +3067,16 @@ namespace HeiProMap {
                 print_step("cycle");
             }
 
+            if (ac.waver_crowd_refinement_config.enabled) {
+                auto sp_local = get_time_point();
+                WaverCrowdRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
+                                             ac.waver_crowd_refinement_config,
+                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                             &m_pool());
+                timings.crowd_refine_ms += get_milli_seconds(sp_local, get_time_point());
+                print_step("crowd");
+            }
+
             if (ac.waver_busy_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
@@ -3103,16 +3113,6 @@ namespace HeiProMap {
                 }
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("busy");
-            }
-
-            if (ac.waver_crowd_refinement_config.enabled) {
-                auto sp_local = get_time_point();
-                WaverCrowdRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                             ac.waver_crowd_refinement_config,
-                                             ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                             &m_pool());
-                timings.crowd_refine_ms += get_milli_seconds(sp_local, get_time_point());
-                print_step("crowd");
             }
 
             if (ac.waver_swap_refinement_config.enabled) {
