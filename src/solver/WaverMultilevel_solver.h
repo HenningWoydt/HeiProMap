@@ -853,11 +853,11 @@ namespace HeiProMap {
             std::iota(cell_of.begin(), cell_of.end(), partition_t{0});
             std::iota(block_at.begin(), block_at.end(), partition_t{0});
 
-            // 2b. Global seam-unfolding flips (horizontal/vertical suffix flips and single-row/col flips).
-            // A mirrored half-grid or row traps single-block swaps in a local minimum; testing all
-            // suffix and single-row/col flips takes < 1 ms and unfolds seams like y = 300 / y = 900.
+            // 2b. Global seam-unfolding flips (horizontal/vertical suffix flips and single-row/col flips)
+            // for coarse grids (k <= 1000). A mirrored half-grid or row traps single-block swaps in a
+            // local minimum; testing all suffix and single-row/col flips takes < 1 ms.
             bool any_changed = false;
-            {
+            if (k <= 1000) {
                 auto eval_hop_cost_only = [&]() -> f64 {
                     f64 hc = 0.0;
                     for (partition_t u = 0; u < k; ++u) {
@@ -1011,14 +1011,14 @@ namespace HeiProMap {
                 }
             };
 
-            const f64 max_allowed_hop_cost = hop_cost * 1.02;
+            const f64 max_allowed_hop_cost = hop_cost * (k <= 1000 ? 1.05 : 1.03);
             HotLink cur = eval_max_link();
 
             std::vector<f64> contrib(k, 0.0);
             std::vector<partition_t> hot_blocks;
             hot_blocks.reserve(k);
 
-            constexpr int MAX_PASSES = 30;
+            const int MAX_PASSES = (k <= 1000) ? 100 : 40;
             constexpr size_t TOP_HOT = 8;
             for (int pass = 0; pass < MAX_PASSES; ++pass) {
                 std::fill(contrib.begin(), contrib.end(), 0.0);
@@ -1054,21 +1054,29 @@ namespace HeiProMap {
 
                 for (size_t hi = 0; hi < n_hot; ++hi) {
                     const partition_t a = hot_blocks[hi];
-                    for (partition_t c = 0; c < k; ++c) {
-                        const partition_t b = block_at[c];
-                        if (b == a) { continue; }
-                        apply_swap(a, b);
-                        if (hop_cost <= max_allowed_hop_cost) {
-                            const HotLink cand = eval_max_link();
-                            if (cand.load < best_hl.load - 1e-6 ||
-                                (std::abs(cand.load - best_hl.load) <= 1e-6 && hop_cost < best_hc - 1e-6)) {
-                                best_hl = cand;
-                                best_hc = hop_cost;
-                                best_a = a;
-                                best_b = b;
+                    const int64_t ca = static_cast<int64_t>(cell_of[a]);
+                    const int64_t ax = ca % W, ay = ca / W;
+                    const int64_t rad = (k <= 1000) ? std::max(W, H) : int64_t{6};
+                    const int64_t x_lo = std::max<int64_t>(0, ax - rad), x_hi = std::min<int64_t>(W - 1, ax + rad);
+                    const int64_t y_lo = std::max<int64_t>(0, ay - rad), y_hi = std::min<int64_t>(H - 1, ay + rad);
+                    for (int64_t cy = y_lo; cy <= y_hi; ++cy) {
+                        for (int64_t cx = x_lo; cx <= x_hi; ++cx) {
+                            const partition_t c = static_cast<partition_t>(cy * W + cx);
+                            const partition_t b = block_at[c];
+                            if (b == a) { continue; }
+                            apply_swap(a, b);
+                            if (hop_cost <= max_allowed_hop_cost) {
+                                const HotLink cand = eval_max_link();
+                                if (cand.load < best_hl.load - 1e-6 ||
+                                    (std::abs(cand.load - best_hl.load) <= 1e-6 && hop_cost < best_hc - 1e-6)) {
+                                    best_hl = cand;
+                                    best_hc = hop_cost;
+                                    best_a = a;
+                                    best_b = b;
+                                }
                             }
+                            apply_swap(a, b); // revert
                         }
-                        apply_swap(a, b); // revert
                     }
                 }
 
@@ -3104,7 +3112,7 @@ namespace HeiProMap {
                 if (swaps.max_pe_swaps > 0) {
                     WaverSwapRefinement::swap_refine(graphs.back(), p_manager, d_oracle, swaps, ac.alpha_end(), ac.beta_end(),
                                                      ac.alpha_link, ac.beta_link, &m_pool());
-                    if (ac.k <= 1000 && d_oracle.current_W() > 1) {
+                    if (ac.k <= 20000 && d_oracle.current_W() > 1) {
                         coarse_maxlink_swap_refine();
                     }
                     if (swaps.max_group_swaps > 0 || swaps.max_vertex_swaps > 0) { recompute_datastructures(); }
