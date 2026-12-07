@@ -853,6 +853,73 @@ namespace HeiProMap {
             std::iota(cell_of.begin(), cell_of.end(), partition_t{0});
             std::iota(block_at.begin(), block_at.end(), partition_t{0});
 
+            // 2b. Global seam-unfolding flips (horizontal/vertical suffix flips and single-row/col flips).
+            // A mirrored half-grid or row traps single-block swaps in a local minimum; testing all
+            // suffix and single-row/col flips takes < 1 ms and unfolds seams like y = 300 / y = 900.
+            bool any_changed = false;
+            {
+                auto eval_hop_cost_only = [&]() -> f64 {
+                    f64 hc = 0.0;
+                    for (partition_t u = 0; u < k; ++u) {
+                        const int64_t cu = static_cast<int64_t>(cell_of[u]);
+                        const int64_t x0 = cu % W, y0 = cu / W;
+                        for (const auto &[v, lw] : adj[u]) {
+                            const int64_t cv = static_cast<int64_t>(cell_of[v]);
+                            hc += lw * static_cast<f64>(std::abs(x0 - (cv % W)) + std::abs(y0 - (cv / W)));
+                        }
+                    }
+                    return hc;
+                };
+                f64 cur_hc = eval_hop_cost_only();
+                for (int round = 0; round < 5; ++round) {
+                    bool improved = false;
+                    auto try_flip = [&](auto flip_fn) {
+                        for (partition_t u = 0; u < k; ++u) { cell_of[u] = flip_fn(cell_of[u]); }
+                        const f64 cand_hc = eval_hop_cost_only();
+                        if (cand_hc < cur_hc - 1e-6) {
+                            cur_hc = cand_hc;
+                            improved = true;
+                            any_changed = true;
+                        } else {
+                            // involutory flip: apply again to revert
+                            for (partition_t u = 0; u < k; ++u) { cell_of[u] = flip_fn(cell_of[u]); }
+                        }
+                    };
+                    // Horizontal suffix flips (flip all rows y >= y_cut left-to-right)
+                    for (int64_t y_cut = 1; y_cut < H; ++y_cut) {
+                        try_flip([&](partition_t c) -> partition_t {
+                            const int64_t x = static_cast<int64_t>(c) % W, y = static_cast<int64_t>(c) / W;
+                            return (y >= y_cut) ? static_cast<partition_t>(y * W + (W - 1 - x)) : c;
+                        });
+                    }
+                    // Vertical suffix flips (flip all cols x >= x_cut top-to-bottom)
+                    for (int64_t x_cut = 1; x_cut < W; ++x_cut) {
+                        try_flip([&](partition_t c) -> partition_t {
+                            const int64_t x = static_cast<int64_t>(c) % W, y = static_cast<int64_t>(c) / W;
+                            return (x >= x_cut) ? static_cast<partition_t>((H - 1 - y) * W + x) : c;
+                        });
+                    }
+                    // Single-row horizontal flips
+                    for (int64_t yr = 0; yr < H; ++yr) {
+                        try_flip([&](partition_t c) -> partition_t {
+                            const int64_t x = static_cast<int64_t>(c) % W, y = static_cast<int64_t>(c) / W;
+                            return (y == yr) ? static_cast<partition_t>(y * W + (W - 1 - x)) : c;
+                        });
+                    }
+                    // Single-col vertical flips
+                    for (int64_t xc = 0; xc < W; ++xc) {
+                        try_flip([&](partition_t c) -> partition_t {
+                            const int64_t x = static_cast<int64_t>(c) % W, y = static_cast<int64_t>(c) / W;
+                            return (x == xc) ? static_cast<partition_t>((H - 1 - y) * W + x) : c;
+                        });
+                    }
+                    if (!improved) { break; }
+                }
+                if (any_changed) {
+                    for (partition_t u = 0; u < k; ++u) { block_at[cell_of[u]] = u; }
+                }
+            }
+
             std::vector<f64> diff_e(k, 0.0), diff_w(k, 0.0); // row-major: y * W + x
             std::vector<f64> diff_s(k, 0.0), diff_n(k, 0.0); // col-major: x * H + y
             f64 hop_cost = 0.0;
@@ -946,7 +1013,6 @@ namespace HeiProMap {
 
             const f64 max_allowed_hop_cost = hop_cost * 1.02;
             HotLink cur = eval_max_link();
-            bool any_changed = false;
 
             std::vector<f64> contrib(k, 0.0);
             std::vector<partition_t> hot_blocks;
