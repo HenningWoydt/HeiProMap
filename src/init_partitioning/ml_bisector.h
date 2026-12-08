@@ -266,6 +266,56 @@ namespace HeiProMap {
             return (idx_t) mapping.get_coarse_n();
         }
 
+        // the contraction of coarsen() for many threads: same coarse graph (edges in the order they are first seen)
+        static void contract_parallel(const LG &f, const std::vector<idx_t> &map, const std::vector<idx_t> &first,
+                                      const std::vector<idx_t> &second, const idx_t nc, const u64 threads, LG &c) {
+            std::vector<size_t> over(nc + 1, 0);
+            for (idx_t cv = 0; cv < nc; ++cv) {
+                size_t d = f.xadj[first[cv] + 1] - f.xadj[first[cv]];
+                if (second[cv] != NONE) { d += f.xadj[second[cv] + 1] - f.xadj[second[cv]]; }
+                over[cv + 1] = over[cv] + d;
+            }
+            std::vector<idx_t> tadj(over[nc]);
+            std::vector<s64> tew(over[nc]);
+            std::vector<size_t> size(nc, 0);
+            c.vw.assign(nc, 0);
+            #pragma omp parallel num_threads(threads)
+            {
+                std::vector<size_t> pos(nc, NOEDGE); // a thread visits its coarse vertices in increasing order
+                #pragma omp for schedule(dynamic, 256)
+                for (idx_t cv = 0; cv < nc; ++cv) {
+                    const size_t start = over[cv];
+                    size_t w = start;
+                    for (const idx_t u : {first[cv], second[cv]}) {
+                        if (u == NONE) { continue; }
+                        c.vw[cv] += f.vw[u];
+                        for (size_t e = f.xadj[u]; e < f.xadj[u + 1]; ++e) {
+                            const idx_t cw = map[f.adj[e]];
+                            if (cw == cv) { continue; }
+                            if (pos[cw] == NOEDGE || pos[cw] < start) {
+                                pos[cw] = w;
+                                tadj[w] = cw;
+                                tew[w] = f.ew[e];
+                                ++w;
+                            } else {
+                                tew[pos[cw]] += f.ew[e];
+                            }
+                        }
+                    }
+                    size[cv] = w - start;
+                }
+            }
+            c.xadj.assign(nc + 1, 0);
+            for (idx_t cv = 0; cv < nc; ++cv) { c.xadj[cv + 1] = c.xadj[cv] + size[cv]; }
+            c.adj.resize(c.xadj[nc]);
+            c.ew.resize(c.xadj[nc]);
+            #pragma omp parallel for num_threads(threads) schedule(dynamic, 256)
+            for (idx_t cv = 0; cv < nc; ++cv) {
+                std::copy(tadj.begin() + over[cv], tadj.begin() + over[cv] + size[cv], c.adj.begin() + c.xadj[cv]);
+                std::copy(tew.begin() + over[cv], tew.begin() + over[cv] + size[cv], c.ew.begin() + c.xadj[cv]);
+            }
+        }
+
         LG coarsen(const LG &f, std::vector<idx_t> &map, const s64 max_vw, const u64 match_threads = 1) {
             idx_t nc = 0;
             if (match_threads > 1 && f.n >= PAR_MATCH_MIN_N) {
@@ -285,6 +335,10 @@ namespace HeiProMap {
             }
             LG c;
             c.n = nc;
+            if (match_threads > 1 && f.n >= PAR_MATCH_MIN_N) {
+                contract_parallel(f, map, first, second, nc, match_threads, c);
+                return c;
+            }
             c.xadj.assign(nc + 1, 0);
             c.vw.assign(nc, 0);
             c.adj.reserve(m / 2 + 16);
@@ -626,6 +680,31 @@ namespace HeiProMap {
                 l.n = (idx_t) cnt;
                 l.xadj.assign(cnt + 1, 0);
                 l.vw.resize(cnt);
+                if (match_threads > 1 && cnt >= PAR_MATCH_MIN_N) {
+                    #pragma omp parallel for num_threads(match_threads) schedule(static)
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const vertex_t u = verts[i];
+                        size_t d = 0;
+                        for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
+                            const int j = loc[g.edges_v[e]];
+                            d += (j >= 0 && (size_t) j != i);
+                        }
+                        l.vw[i] = g.v_weight(u);
+                        l.xadj[i + 1] = d;
+                    }
+                    for (size_t i = 0; i < cnt; ++i) { l.xadj[i + 1] += l.xadj[i]; }
+                    l.adj.resize(l.xadj[cnt]);
+                    l.ew.resize(l.xadj[cnt]);
+                    #pragma omp parallel for num_threads(match_threads) schedule(static)
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const vertex_t u = verts[i];
+                        size_t w = l.xadj[i];
+                        for (size_t e = g.neighborhoods[u]; e < g.neighborhoods[u + 1]; ++e) {
+                            const int j = loc[g.edges_v[e]];
+                            if (j >= 0 && (size_t) j != i) { l.adj[w] = (idx_t) j; l.ew[w] = g.edge_w(e); ++w; }
+                        }
+                    }
+                } else
                 for (size_t i = 0; i < cnt; ++i) {
                     const vertex_t u = verts[i];
                     l.vw[i] = g.v_weight(u);
