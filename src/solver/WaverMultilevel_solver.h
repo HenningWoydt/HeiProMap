@@ -1327,6 +1327,181 @@ namespace HeiProMap {
             }
         }
 
+        // Finest-level targeted busy-PE long-message block swap (< 1 s).
+        // For PEs in the top 5% busiest that still have a message >= 400 hops, tries swapping
+        // either endpoint block into a radius-2 window around the other endpoint whenever total
+        // hop cost strictly drops and no longer message is created (engine loads are invariant).
+        void targeted_busy_long_swap() {
+            const graph_t &g = graphs.back();
+            const partition_t k = ac.k;
+            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            if (W <= 1 || k <= 1 || static_cast<int64_t>(k) % W != 0) { return; }
+            const int64_t H = static_cast<int64_t>(k) / W;
+            const int64_t min_dist = 400;
+
+            WaverRegionLoad tracker;
+            tracker.initialize(g, p_manager, k, ac.engine_costs, &m_pool(), max_n);
+
+            // Build block -> vertices CSR + quotient rows in parallel
+            const int n_threads = std::max(1, omp_get_max_threads());
+            std::vector<size_t> blk_off(k + 1, 0);
+            std::vector<vertex_t> blk_verts(g.n);
+            {
+                std::vector<std::vector<size_t>> tcnt(n_threads, std::vector<size_t>(k, 0));
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    auto &lc = tcnt[omp_get_thread_num()];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) { ++lc[p_manager.partition[u]]; }
+                }
+                size_t run = 0;
+                for (partition_t b = 0; b < k; ++b) {
+                    blk_off[b] = run;
+                    for (int t = 0; t < n_threads; ++t) {
+                        const size_t c = tcnt[t][b];
+                        tcnt[t][b] = run;
+                        run += c;
+                    }
+                }
+                blk_off[k] = run;
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    auto &lo = tcnt[omp_get_thread_num()];
+                    #pragma omp for schedule(static)
+                    for (vertex_t u = 0; u < g.n; ++u) { blk_verts[lo[p_manager.partition[u]]++] = u; }
+                }
+            }
+
+            std::vector<std::vector<std::pair<partition_t, f64>>> rows(k);
+            std::vector<f64> loads(k, 0.0);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<f64> acc(k, 0.0);
+                std::vector<partition_t> dirty;
+                #pragma omp for schedule(dynamic, 64)
+                for (partition_t b = 0; b < k; ++b) {
+                    dirty.clear();
+                    for (size_t idx = blk_off[b]; idx < blk_off[b + 1]; ++idx) {
+                        const vertex_t u = blk_verts[idx];
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const partition_t nb = p_manager.partition[g.edges_v[j]];
+                            if (nb == b) { continue; }
+                            if (acc[nb] == 0.0) { dirty.push_back(nb); }
+                            acc[nb] += static_cast<f64>(g.edge_w(j));
+                        }
+                    }
+                    rows[b].reserve(dirty.size());
+                    for (const partition_t nb : dirty) {
+                        rows[b].emplace_back(nb, ac.alpha_link + ac.beta_link * acc[nb]);
+                        acc[nb] = 0.0;
+                    }
+                    loads[b] = tracker.load(b, rows[b].size());
+                }
+            }
+
+            std::vector<f64> sorted_loads = loads;
+            const size_t p95_idx = std::min(sorted_loads.size() - 1,
+                                            static_cast<size_t>(0.95 * static_cast<f64>(sorted_loads.size())));
+            std::nth_element(sorted_loads.begin(), sorted_loads.begin() + p95_idx, sorted_loads.end());
+            const f64 p95_load = sorted_loads[p95_idx];
+
+            std::vector<partition_t> cell_of(k), block_at(k);
+            std::iota(cell_of.begin(), cell_of.end(), partition_t{0});
+            std::iota(block_at.begin(), block_at.end(), partition_t{0});
+
+            auto grid_dist = [&](const partition_t c1, const partition_t c2) -> int64_t {
+                const int64_t x1 = static_cast<int64_t>(c1) % W, y1 = static_cast<int64_t>(c1) / W;
+                const int64_t x2 = static_cast<int64_t>(c2) % W, y2 = static_cast<int64_t>(c2) / W;
+                return std::abs(x1 - x2) + std::abs(y1 - y2);
+            };
+
+            struct LongPair { int64_t dist; partition_t a, b; };
+            std::vector<LongPair> pairs;
+            for (partition_t a = 0; a < k; ++a) {
+                if (loads[a] < p95_load) { continue; }
+                for (const auto &[b, lw] : rows[a]) {
+                    const int64_t d = grid_dist(cell_of[a], cell_of[b]);
+                    if (d >= min_dist) { pairs.push_back({d, a, b}); }
+                }
+            }
+            if (pairs.empty()) { return; }
+            std::sort(pairs.begin(), pairs.end(), [](const LongPair &x, const LongPair &y) { return x.dist > y.dist; });
+            if (pairs.size() > 200) { pairs.resize(200); }
+
+            bool any_swapped = false;
+            auto swap_delta = [&](const partition_t u, const partition_t v, int64_t &max_d_after) -> f64 {
+                const partition_t cu = cell_of[u], cv = cell_of[v];
+                f64 delta = 0.0;
+                max_d_after = 0;
+                for (const auto &[w, lw] : rows[u]) {
+                    if (w == v) { continue; }
+                    const int64_t d_old = grid_dist(cu, cell_of[w]);
+                    const int64_t d_new = grid_dist(cv, cell_of[w]);
+                    delta += lw * static_cast<f64>(d_new - d_old);
+                    if (d_new > max_d_after) { max_d_after = d_new; }
+                }
+                for (const auto &[w, lw] : rows[v]) {
+                    if (w == u) { continue; }
+                    const int64_t d_old = grid_dist(cv, cell_of[w]);
+                    const int64_t d_new = grid_dist(cu, cell_of[w]);
+                    delta += lw * static_cast<f64>(d_new - d_old);
+                    if (d_new > max_d_after) { max_d_after = d_new; }
+                }
+                return delta;
+            };
+
+            for (const auto &lp : pairs) {
+                const int64_t cur_d = grid_dist(cell_of[lp.a], cell_of[lp.b]);
+                if (cur_d < min_dist) { continue; }
+
+                partition_t best_u = NO_ID, best_v = NO_ID;
+                f64 best_delta = -1e-6;
+
+                auto try_window = [&](const partition_t mover, const partition_t anchor) {
+                    const partition_t ca = cell_of[anchor];
+                    const int64_t ax = static_cast<int64_t>(ca) % W, ay = static_cast<int64_t>(ca) / W;
+                    const int64_t y_lo = std::max<int64_t>(0, ay - 2), y_hi = std::min<int64_t>(H - 1, ay + 2);
+                    const int64_t x_lo = std::max<int64_t>(0, ax - 2), x_hi = std::min<int64_t>(W - 1, ax + 2);
+                    for (int64_t ny = y_lo; ny <= y_hi; ++ny) {
+                        for (int64_t nx = x_lo; nx <= x_hi; ++nx) {
+                            const partition_t c = static_cast<partition_t>(ny * W + nx);
+                            const partition_t other = block_at[c];
+                            if (other == mover || other == anchor) { continue; }
+                            int64_t md_after = 0;
+                            const f64 d = swap_delta(mover, other, md_after);
+                            if (d < best_delta && md_after < cur_d) {
+                                best_delta = d;
+                                best_u = mover;
+                                best_v = other;
+                            }
+                        }
+                    }
+                };
+
+                try_window(lp.b, lp.a);
+                try_window(lp.a, lp.b);
+
+                if (best_u != NO_ID) {
+                    const partition_t cu = cell_of[best_u], cv = cell_of[best_v];
+                    cell_of[best_u] = cv;
+                    cell_of[best_v] = cu;
+                    block_at[cv] = best_u;
+                    block_at[cu] = best_v;
+                    any_swapped = true;
+                }
+            }
+
+            if (any_swapped) {
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    p_manager.partition[u] = cell_of[p_manager.partition[u]];
+                }
+                std::vector<weight_t> new_bw(k, 0);
+                for (partition_t b = 0; b < k; ++b) { new_bw[cell_of[b]] = p_manager.bweights[b]; }
+                for (partition_t b = 0; b < k; ++b) { p_manager.bweights[b] = new_bw[b]; }
+            }
+        }
+
         // Fast makespan surrogate M_hat = max(max_load, max_link) + 3.5 * d_tail_busy for coarse multi-start selection.
         f64 compute_m_hat() {
             const graph_t &g = graphs.back();
@@ -3349,6 +3524,7 @@ namespace HeiProMap {
 
             if (graphs.size() == 1 && d_oracle.current_W() > 1) {
                 eliminate_long_messages();
+                targeted_busy_long_swap();
             }
 
             if (ac.waver_long_message_refinement_config.enabled) {
