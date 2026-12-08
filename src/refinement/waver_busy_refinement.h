@@ -74,6 +74,8 @@ namespace HeiProMap {
                 if (busy.exact) { tracker.initialize(t_g, t_pm, this->k, busy.costs, pool, capacity); }
             }
 
+            void set_config(const WaverBusyRefinementConfiguration &t_busy) { busy = t_busy; }
+
             struct SpecBusyMove {
                 partition_t a = NO_ID;
                 partition_t best_c = NO_ID;
@@ -421,7 +423,7 @@ namespace HeiProMap {
             }
 
         private:
-            const WaverBusyRefinementConfiguration &busy;
+            WaverBusyRefinementConfiguration busy;
             WaverRegionLoad tracker;
             std::vector<char> in_set_mark;
             std::vector<typename WaverMessageRefinement::QuotientRows::RowSnapshot> snapshot_buf;
@@ -625,6 +627,23 @@ namespace HeiProMap {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine");
             BusyEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
                                         alpha_end, beta_end, alpha_link, beta_link, pool, capacity).run();
+        }
+
+        template<typename DistanceOracleT>
+        static void refine_multi(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
+                                 const DistanceOracleT &d_oracle,
+                                 const std::vector<WaverBusyRefinementConfiguration> &configs,
+                                 const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
+                                 MemoryPool *pool = nullptr, const size_t capacity = 0) {
+            if (configs.empty()) { return; }
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine_multi");
+            BusyEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, configs[0],
+                                               alpha_end, beta_end, alpha_link, beta_link, pool, capacity);
+            engine.run();
+            for (size_t i = 1; i < configs.size(); ++i) {
+                engine.set_config(configs[i]);
+                engine.run();
+            }
         }
     };
 } // namespace HeiProMap

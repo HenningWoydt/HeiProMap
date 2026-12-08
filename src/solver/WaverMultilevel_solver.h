@@ -3453,23 +3453,17 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
                 if (busy_cfg.max_rounds >= 2) { busy_cfg.max_rounds = std::max(busy_cfg.max_rounds, u64{4}); }
-                WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                            busy_cfg,
-                                            ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                            &m_pool(), max_n);
-                // On the finest graph level, run a two-stage focused tail-polishing pass:
-                // (1) top 1% busiest PEs (wide, parallel) to pull down the busy cluster and break long engine chains,
-                // (2) top 0.1% busiest PEs (wide + chain-ejection, steeper p-norm) to crush the peak max_engine.
                 if (graphs.size() == 1) {
+                    // On the finest graph level, run all three stages on a single BusyEngine
+                    // (reusing WaverRegionLoad and quotient graph without rebuilding them):
+                    // (0) main busy pass,
+                    // (1) top 1% busiest PEs (wide, parallel) to pull down the busy cluster,
+                    // (2) top 0.1% busiest PEs (wide + chain-ejection, steeper p-norm) to crush peak max_engine.
                     WaverBusyRefinementConfiguration cluster_cfg = ac.waver_busy_refinement_config;
                     cluster_cfg.top_fraction = std::min(cluster_cfg.top_fraction, 0.01);
                     cluster_cfg.max_rounds = std::max(cluster_cfg.max_rounds, u64{4});
                     cluster_cfg.wide = true;
                     cluster_cfg.chain = false;
-                    WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                                cluster_cfg,
-                                                ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                                &m_pool(), max_n);
 
                     WaverBusyRefinementConfiguration tail_cfg = ac.waver_busy_refinement_config;
                     tail_cfg.top_fraction = std::min(tail_cfg.top_fraction, 0.001);
@@ -3478,8 +3472,14 @@ namespace HeiProMap {
                     tail_cfg.power = std::max(tail_cfg.power, 12.0);
                     tail_cfg.wide = true;
                     tail_cfg.chain = true;
+
+                    WaverBusyRefinement::refine_multi(graphs.back(), p_manager, bv_manager, d_oracle,
+                                                      {busy_cfg, cluster_cfg, tail_cfg},
+                                                      ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
+                                                      &m_pool(), max_n);
+                } else {
                     WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
-                                                tail_cfg,
+                                                busy_cfg,
                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                 &m_pool(), max_n);
                 }
