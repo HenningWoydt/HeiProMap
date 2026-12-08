@@ -83,7 +83,9 @@ namespace HeiProMap {
         std::vector<vertex_t> m_active;
         std::vector<vertex_t> m_candidates, m_moves, m_scratch;
         std::vector<std::vector<vertex_t> > m_chunks;
-        std::vector<std::pair<f64, vertex_t> > m_order;
+        std::vector<u32> m_rb_bucket, m_rb_dest;
+        std::vector<weight_t> m_rb_local, m_rb_hist;
+        weight_t m_rb_opt = 0;
 
         u64 tie_hash(const vertex_t u, const u32 b) const {
             u64 x = (static_cast<u64>(u) * 0x9E3779B97F4A7C15ULL) ^ (static_cast<u64>(b) + m_seed);
@@ -255,29 +257,60 @@ namespace HeiProMap {
             m_active.swap(m_scratch);
         }
 
-        // fills m_moves, m_dest with moves out of the overloaded blocks
+        static constexpr u32 RB_BUCKETS = 50, RB_MID = 25;
+
+        // GPU-HeiPa's ProMap_gain_bucket: log_1.5 buckets of the loss per unit weight; 0: gain > 0, 1: gain == 0
+        static u32 gain_bucket(const weight_t gx, const weight_t vw) {
+            if (gx > 0) return 0;
+            if (gx == 0) return 1;
+            const float gm = static_cast<float>(-gx) / static_cast<float>(std::max<weight_t>(vw, 1));
+            constexpr float INV_LOG2_1P5 = 1.0f / 0.5849625007211562f;
+            constexpr float EPS = 1e-6f;
+            int bk = RB_MID;
+            if (gm < 1.0f) {
+                bk -= static_cast<int>(std::ceil(-std::log2(gm) * INV_LOG2_1P5 - EPS));
+                if (bk < 2) bk = 2;
+            } else {
+                bk += static_cast<int>(std::ceil(std::log2(gm) * INV_LOG2_1P5 - EPS));
+                if (bk > static_cast<int>(RB_BUCKETS) - 1) bk = RB_BUCKETS - 1;
+            }
+            return static_cast<u32>(bk);
+        }
+
+        // Port of GPU-HeiPa's ProMap_rebalance_strong, no sorting: the candidates of an overloaded block are ranked by
+        // histogram buckets of their loss (prefix sums over the buckets), the lowest ranks are evicted until the excess
+        // is gone, and the evicted weight is laid out over the free space of the other blocks in block order.
+        // weak variant (GPU-HeiPa ProMap_rebalance_weak, used for the first rebalancing round): the destination is the best
+        // adjacent block with room (else an underloaded block), all candidates are ranked and evicted the same way.
+        // The ranks do not depend on the number of threads.
         template<typename DistanceOracleT>
-        void select_rebalance(const graph_t &g, const p_manager_t &p_manager, DistanceOracleT &d_oracle) {
+        void select_rebalance(const graph_t &g, const p_manager_t &p_manager, DistanceOracleT &d_oracle, const bool weak) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "Jet", "rebalance");
             const vertex_t n = g.n;
-            std::vector<weight_t> room(m_k, 0);
+            const size_t k = m_k;
+            const size_t NB = static_cast<size_t>(k) * RB_BUCKETS;
+            std::vector<weight_t> excess(k, 0), border(k, 0), cap(k, 0), lmaxv(k, 0), tops(k, 0);
             std::vector<u32> under;
-            for (u32 b = 0; b < m_k; ++b) {
-                const weight_t lmax = p_manager.lmax[b];
-                const weight_t limit = std::max<weight_t>(static_cast<weight_t>(0.99 * static_cast<f64>(lmax)), lmax - 100);
-                if (m_bweight[b] < limit) { room[b] = limit - m_bweight[b]; under.push_back(b); }
+            weight_t max_cap = 0;
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "1_setup");
+            weight_t total = 0;
+            for (u32 b = 0; b < k; ++b) total += m_bweight[b];
+            const weight_t opt = (total + static_cast<weight_t>(k) - 1) / static_cast<weight_t>(k);
+            for (u32 b = 0; b < k; ++b) {
+                lmaxv[b] = p_manager.lmax[b];
+                excess[b] = std::max<weight_t>(0, m_bweight[b] - lmaxv[b]);
+                const weight_t top = weak ? std::max<weight_t>(static_cast<weight_t>(0.99 * static_cast<f64>(lmaxv[b])), lmaxv[b] - 100)
+                                          : std::max<weight_t>(opt + 1, static_cast<weight_t>(0.99 * static_cast<f64>(lmaxv[b])));
+                tops[b] = top;
+                if (weak && m_bweight[b] < top) under.push_back(b);
+                cap[b] = std::max<weight_t>(0, top - m_bweight[b]);
+                max_cap = std::max(max_cap, cap[b]);
             }
-            // nearest blocks with room, per overloaded block
-            std::vector<std::vector<u32> > near(m_k);
-            for (u32 p = 0; p < m_k; ++p) {
-                if (m_bweight[p] <= p_manager.lmax[p]) continue;
-                weight_t dmin = std::numeric_limits<weight_t>::max();
-                for (const u32 b: under) dmin = std::min<weight_t>(dmin, d_oracle.get(p, b));
-                for (const u32 b: under) if (d_oracle.get(p, b) == dmin) near[p].push_back(b);
+            m_rb_opt = opt;
             }
-            // border vertices of the overloaded blocks; every vertex of a block only if its border weighs too little
-            std::vector<weight_t> excess(m_k, 0), border(m_k, 0);
-            for (u32 b = 0; b < m_k; ++b) excess[b] = std::max<weight_t>(0, m_bweight[b] - p_manager.lmax[b]);
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "2_border_candidates");
             filter(m_active.size(), [&](const size_t i) { return m_active[i]; }, m_candidates, [&](const vertex_t u) { return excess[m_part[u]] > 0 && !is_inner(g, u); });
             const size_t n_border = m_candidates.size();
             weight_t *border_ptr = border.data();
@@ -287,50 +320,142 @@ namespace HeiProMap {
                 border_ptr[m_part[u]] += g.uniform_v_weights ? 1 : g.v_weight(u);
             }
             bool short_of_weight = false;
-            for (u32 b = 0; b < m_k; ++b) short_of_weight |= excess[b] > 0 && border[b] < 2 * excess[b];
+            for (u32 b = 0; b < k; ++b) short_of_weight |= excess[b] > 0 && border[b] < 2 * excess[b];
             if (short_of_weight) filter(n, [](const size_t i) { return static_cast<vertex_t>(i); }, m_candidates, [&](const vertex_t u) { return excess[m_part[u]] > 0; });
+            }
 
             const size_t nc = m_candidates.size();
-            m_order.resize(nc);
-            #pragma omp parallel num_threads(m_threads)
+            const u64 T = nc >= PARALLEL_MIN ? m_threads : 1;
+            const size_t chunk = (nc + T - 1) / std::max<u64>(T, 1);
+            const weight_t opt = m_rb_opt;
+            m_rb_bucket.resize(nc);
+            m_rb_dest.resize(nc);
+            m_rb_local.resize(nc);
+            m_rb_hist.assign(static_cast<size_t>(T) * NB, 0);
+            auto for_chunks = [&](auto &&body) {
+                #pragma omp parallel num_threads(T)
+                for (size_t t = omp_get_thread_num(); t < T; t += omp_get_num_threads()) body(t, t * chunk, std::min(nc, (t + 1) * chunk));
+            };
             {
-            Conn conn(m_k);
-            #pragma omp for schedule(dynamic, 256)
-            for (size_t c = 0; c < nc; ++c) {
-                const vertex_t u = m_candidates[c];
-                const u32 own = m_part[u];
-                connect(g, u, conn);
-                const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
-                const weight_t own_cost = cost_in(conn, own, d_oracle);
-                u32 best = own;
-                weight_t best_delta = std::numeric_limits<weight_t>::min();
-                for (u32 i = 0; i < conn.size; ++i) {
-                    const u32 b = conn.ids[i];
-                    if (b == own || room[b] < uw) continue;
-                    const weight_t delta = own_cost - cost_in(conn, b, d_oracle);
-                    if (delta > best_delta) { best_delta = delta; best = b; }
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "3_score");
+            for_chunks([&](const size_t t, const size_t lo, const size_t hi) {
+                Conn conn(m_k);
+                weight_t *hist = m_rb_hist.data() + t * NB;
+                for (size_t c = lo; c < hi; ++c) {
+                    const vertex_t u = m_candidates[c];
+                    const u32 own = m_part[u];
+                    const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
+                    m_dest[u] = own;
+                    m_rb_bucket[c] = NO_PART;
+                    weight_t gain_for_bucket, weight_for_bucket;
+                    if (weak) {
+                        if (excess[own] <= 0 || under.empty() || static_cast<f64>(uw) >= 1.5 * static_cast<f64>(m_bweight[own] - opt)) continue;
+                        connect(g, u, conn);
+                        const weight_t own_cost = cost_in(conn, own, d_oracle);
+                        u32 best = own;
+                        weight_t best_delta = std::numeric_limits<weight_t>::min();
+                        for (u32 i = 0; i < conn.size; ++i) {
+                            const u32 b = conn.ids[i];
+                            if (b == own || m_bweight[b] >= tops[b]) continue;
+                            const weight_t delta = own_cost - cost_in(conn, b, d_oracle);
+                            if (delta > best_delta) { best_delta = delta; best = b; }
+                        }
+                        if (best == own) {
+                            best = under[u % under.size()];
+                            best_delta = own_cost - cost_in(conn, best, d_oracle);
+                        }
+                        m_rb_dest[c] = best;
+                        gain_for_bucket = best_delta;
+                        weight_for_bucket = uw;
+                    } else {
+                        if (uw > 2 * max_cap || uw >= 2 * (m_bweight[own] - opt)) continue;
+                        connect(g, u, conn);
+                        gain_for_bucket = -cost_in(conn, own, d_oracle);
+                        weight_for_bucket = std::min<weight_t>(uw, m_bweight[own] - lmaxv[own]);
+                    }
+                    const size_t bk = static_cast<size_t>(own) * RB_BUCKETS + gain_bucket(gain_for_bucket, weight_for_bucket);
+                    m_rb_bucket[c] = static_cast<u32>(bk);
+                    m_rb_local[c] = hist[bk];
+                    hist[bk] += uw;
                 }
-                if (best == own && !near[own].empty()) {
-                    best = near[own][u % near[own].size()];
-                    best_delta = own_cost - cost_in(conn, best, d_oracle);
+            });
+            }
+            std::vector<weight_t> base(NB, 0), block_total(k, 0), straddle(k, 0), evict_total(k, 0);
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "4_prefix");
+            // per bucket: offsets of the thread chunks; per block: exclusive prefix over its buckets
+            #pragma omp parallel for num_threads(m_threads) schedule(static) if (NB * T >= PARALLEL_MIN)
+            for (size_t p = 0; p < k; ++p) {
+                weight_t run_block = 0;
+                for (size_t i = p * RB_BUCKETS; i < (p + 1) * RB_BUCKETS; ++i) {
+                    weight_t run = 0;
+                    for (size_t t = 0; t < T; ++t) {
+                        const weight_t x = m_rb_hist[t * NB + i];
+                        m_rb_hist[t * NB + i] = run;
+                        run += x;
+                    }
+                    base[i] = run_block;
+                    run_block += run;
                 }
-                m_dest[u] = best;
-                m_order[c] = {best == own ? std::numeric_limits<f64>::max() : -static_cast<f64>(best_delta) / static_cast<f64>(std::max<weight_t>(uw, 1)), u};
+                block_total[p] = run_block;
             }
             }
-            // all entries differ in u, so the order does not depend on the number of threads
-            if (m_threads == 1 || nc < PARALLEL_MIN) std::sort(m_order.begin(), m_order.end());
-            else __gnu_parallel::sort(m_order.begin(), m_order.end(), __gnu_parallel::multiway_mergesort_tag(static_cast<__gnu_parallel::_ThreadIndex>(m_threads)));
-
-            m_moves.clear();
-            for (const auto &[loss, u]: m_order) {
-                const u32 own = m_part[u], to = m_dest[u];
-                const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
-                if (to == own || excess[own] <= 0 || room[to] < uw) continue;
-                excess[own] -= uw;
-                room[to] -= uw;
-                m_moves.push_back(u);
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "5_evict");
+            // rank of u within its block = base + chunk offset + local; evicted below the excess
+            for_chunks([&](const size_t t, const size_t lo, const size_t hi) {
+                const weight_t *hist = m_rb_hist.data() + t * NB;
+                for (size_t c = lo; c < hi; ++c) {
+                    const vertex_t u = m_candidates[c];
+                    m_in_moves[u] = 0;
+                    if (m_rb_bucket[c] == NO_PART) continue;
+                    const u32 own = m_part[u];
+                    const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
+                    const weight_t score = base[m_rb_bucket[c]] + hist[m_rb_bucket[c]] + m_rb_local[c];
+                    const weight_t limit = m_bweight[own] - lmaxv[own];
+                    if (score < limit) {
+                        m_rb_local[c] = score;
+                        m_in_moves[u] = 1; // evicted (reused as a flag, cleared below)
+                        if (weak) m_dest[u] = m_rb_dest[c];
+                        if (score + uw >= limit) straddle[own] = score + uw;
+                    }
+                }
+            });
             }
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "6_cookie_cutter");
+            std::vector<weight_t> block_start(k, 0), evict_start(k + 1, 0);
+            weight_t run = 0, run_cap = 0;
+            for (u32 p = 0; p < k; ++p) {
+                const weight_t e = straddle[p] > 0 ? straddle[p] : block_total[p];
+                block_start[p] = run;
+                run += e;
+                evict_start[p] = run_cap;
+                run_cap += cap[p];
+            }
+            evict_start[k] = run_cap;
+            weight_t tail = run;
+            // destination: the chunk of free space holding the evicted weight's position; a vertex that straddles
+            // a chunk border mostly outside is moved to the end of the evicted weight and tried again
+            if (!weak) for_chunks([&](const size_t, const size_t lo, const size_t hi) {
+                for (size_t c = lo; c < hi; ++c) {
+                    const vertex_t u = m_candidates[c];
+                    if (!m_in_moves[u]) continue;
+                    const u32 own = m_part[u];
+                    const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
+                    weight_t pos = block_start[own] + m_rb_local[c];
+                    for (;;) {
+                        const size_t id = static_cast<size_t>(std::upper_bound(evict_start.begin(), evict_start.end(), pos) - evict_start.begin()) - 1;
+                        if (id >= k) break;
+                        if (uw / 2 <= evict_start[id + 1] - pos) { m_dest[u] = static_cast<u32>(id); break; }
+                        pos = __atomic_fetch_add(&tail, uw, __ATOMIC_RELAXED);
+                    }
+                }
+            });
+            }
+            filter(nc, [&](const size_t i) { return m_candidates[i]; }, m_moves, [&](const vertex_t u) { return m_dest[u] != m_part[u]; });
+            #pragma omp parallel for num_threads(m_threads) schedule(static) if (nc >= PARALLEL_MIN)
+            for (size_t c = 0; c < nc; ++c) m_in_moves[m_candidates[c]] = 0;
         }
 
         // applies m_moves and returns the change of the communication cost
@@ -338,6 +463,8 @@ namespace HeiProMap {
         weight_t perform_moves(const graph_t &g, DistanceOracleT &d_oracle) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "Jet", "perform_moves");
             const size_t nm = m_moves.size();
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetPm", "1_apply_serial");
             for (const vertex_t u: m_moves) {
                 const weight_t uw = g.uniform_v_weights ? 1 : g.v_weight(u);
                 m_old[u] = m_part[u];
@@ -348,7 +475,9 @@ namespace HeiProMap {
                 m_in_moves[u] = 1;
                 if (!m_is_active[u]) { m_is_active[u] = 1; m_active.push_back(u); }
             }
+            }
             weight_t delta = 0;
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetPm", "2_delta_wake_parallel");
             std::vector<std::vector<vertex_t> > woken(m_threads);
             #pragma omp parallel for num_threads(m_threads) schedule(dynamic, 256) reduction(+ : delta)
             for (size_t c = 0; c < nm; ++c) {
@@ -411,11 +540,11 @@ namespace HeiProMap {
             // costs are relative to the input partition
             weight_t cost = 0, best_cost = 0;
             weight_t over = overload(p_manager), best_over = over;
-            u32 iteration = 0, empty_rounds = 0;
+            u32 iteration = 0, empty_rounds = 0, balance_rounds = 0;
             while (iteration < MAX_ITERATIONS) {
                 ++iteration;
-                if (over <= 0) select_lp(g, d_oracle);
-                else select_rebalance(g, p_manager, d_oracle);
+                if (over <= 0) { balance_rounds = 0; select_lp(g, d_oracle); }
+                else select_rebalance(g, p_manager, d_oracle, ++balance_rounds == 1);
                 if (m_moves.empty()) {
                     if (over <= 0) break;
                     if (++empty_rounds > 2) break; // no vertex fits anywhere
@@ -434,7 +563,10 @@ namespace HeiProMap {
                 } else if (static_cast<f64>(best_cost - cost) > (1.0 - PHI) * static_cast<f64>(std::max<weight_t>(std::abs(best_cost), 1))) {
                     iteration = 0;
                 }
+                {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "JetRefine", "copy_best");
                 copy_array(m_part, m_best, n);
+                }
                 best_cost = cost;
                 best_over = over;
             }

@@ -503,8 +503,18 @@ namespace HeiProMap {
         static inline u64 conn_bit(const partition_t id) { return u64(1) << (id & 63); }
         static inline size_t conn_word(const partition_t id) { return (id >> 6) & (CONN_WORDS - 1); }
 
+        // every vertex is on the boundary of its own block only, so the blocks write disjoint masks
         void build_conn_masks(const graph_t &g, const bv_manager_t &bv_manager, const p_manager_t &p_manager) {
-            std::memset(m_conn_mask.get_ptr(), 0, m_n * CONN_WORDS * sizeof(u64));
+            HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleQGRefinement", "build_conn_masks");
+            constexpr size_t CHUNK = 1 << 16;
+            const size_t words = static_cast<size_t>(m_n) * CONN_WORDS;
+            u64 *base = m_conn_mask.get_ptr();
+            #pragma omp parallel for num_threads(m_threads) schedule(static) if (m_threads > 1 && words >= 4 * CHUNK)
+            for (size_t c = 0; c < (words + CHUNK - 1) / CHUNK; ++c) {
+                const size_t b = c * CHUNK, e = std::min(words, b + CHUNK);
+                std::memset(base + b, 0, (e - b) * sizeof(u64));
+            }
+            #pragma omp parallel for num_threads(m_threads) schedule(dynamic, 4) if (m_threads > 1)
             for (partition_t b = 0; b < m_k; ++b) {
                 for (const vertex_t x : bv_manager.boundary(b)) {
                     u64 *mask = &m_conn_mask[x * CONN_WORDS];
