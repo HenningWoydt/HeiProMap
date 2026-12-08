@@ -68,6 +68,9 @@ namespace HeiProMap {
         f64 sa_refine_ms = 0.0;
         f64 corner_refine_ms = 0.0;
         f64 link_refine_ms = 0.0;
+        f64 coarse_maxlink_ms = 0.0;
+        f64 outlier_elim_ms = 0.0;
+        f64 busy_long_swap_ms = 0.0;
         f64 misc_ms = 0.0;
 
         f64 total_ms() const {
@@ -169,6 +172,9 @@ namespace HeiProMap {
         time_row("  Sim. Annealing", t.sa_refine_ms);
         time_row("  Corner (final)", t.corner_refine_ms);
         time_row("  Link Congestion", t.link_refine_ms);
+        time_row("  Coarse MaxLink", t.coarse_maxlink_ms);
+        time_row("  Outlier Elim.", t.outlier_elim_ms);
+        time_row("  Busy Long Swap", t.busy_long_swap_ms);
         time_row("Misc (setup, rebuilds, other)", t.misc_ms);
         time_row("ALL", t.total_ms());
         os << std::flush;

@@ -3506,7 +3506,9 @@ namespace HeiProMap {
                     WaverSwapRefinement::swap_refine(graphs.back(), p_manager, d_oracle, swaps, ac.alpha_end(), ac.beta_end(),
                                                      ac.alpha_link, ac.beta_link, &m_pool());
                     if (ac.k <= 20000 && d_oracle.current_W() > 1) {
+                        auto sp_cm = get_time_point();
                         coarse_maxlink_swap_refine();
+                        timings.coarse_maxlink_ms += get_milli_seconds(sp_cm, get_time_point());
                     }
                     if (swaps.max_group_swaps > 0 || swaps.max_vertex_swaps > 0) { recompute_datastructures(); }
                 }
@@ -3531,8 +3533,13 @@ namespace HeiProMap {
             }
 
             if (graphs.size() == 1 && d_oracle.current_W() > 1) {
+                auto sp_oe = get_time_point();
                 eliminate_long_messages();
+                timings.outlier_elim_ms += get_milli_seconds(sp_oe, get_time_point());
+
+                auto sp_bls = get_time_point();
                 targeted_busy_long_swap();
+                timings.busy_long_swap_ms += get_milli_seconds(sp_bls, get_time_point());
             }
 
             if (ac.waver_long_message_refinement_config.enabled) {
