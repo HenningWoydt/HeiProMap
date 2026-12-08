@@ -2841,16 +2841,7 @@ namespace HeiProMap {
 
         // Rebuilds the boundary vertices from the current partition.
         void recompute_datastructures() {
-            const auto &g_cur = graphs.back();
-            bv_manager.reset(g_cur.n);
-            for (vertex_t u = 0; u < g_cur.n; ++u) {
-                const partition_t u_id = p_manager[u];
-                size_t n_different = 0;
-                for (size_t i = g_cur.neighborhoods[u]; i < g_cur.neighborhoods[u + 1]; ++i) {
-                    n_different += (u_id != p_manager[g_cur.edges_v[i]]);
-                }
-                bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
-            }
+            bv_manager.compute_from_scratch(graphs.back(), p_manager, ac.threads);
             structures_fresh = true;
         }
 

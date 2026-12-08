@@ -514,6 +514,7 @@ namespace HeiProMap {
                 const bool has_extra = !extra_off.empty();
 
                 // Phase 1: Parallel speculative exploration across all k blocks
+                const u32 prev_block_stamp = current_block_stamp - 1;
                 const auto t_p1_start = clock::now();
                 {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase1");
@@ -526,6 +527,7 @@ namespace HeiProMap {
                     const size_t e_end = has_extra ? extra_off[a + 1] : 0;
                     if (beg == end && e_beg == e_end) continue;
 
+                    const bool a_touched = (round == 0) || (block_touched_stamp[a] == prev_block_stamp);
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
                     int64_t ax, ay;
@@ -544,18 +546,22 @@ namespace HeiProMap {
                         sc.around.clear();
                         int64_t to_a = 0;
                         int64_t max_foreign_room = 0;
+                        bool any_touched = a_touched;
                         for (const auto &[c, cnt] : tracker.connections(u)) {
                             const int64_t icnt = static_cast<int64_t>(cnt);
                             if (c == a) {
                                 to_a = icnt;
                             } else {
+                                if (!any_touched && block_touched_stamp[c] == prev_block_stamp) {
+                                    any_touched = true;
+                                }
                                 if (p_manager.bweights[c] + w <= p_manager.lmax[c] && icnt > max_foreign_room) {
                                     max_foreign_room = icnt;
                                 }
                                 sc.around.push_back({c, icnt, 0, 0, 0, 0.0});
                             }
                         }
-                        if (max_foreign_room == 0) continue;
+                        if (!any_touched || max_foreign_room == 0) continue;
 
                         // Fast pruning: a vertex whose connection to its own block overwhelmingly exceeds
                         // any candidate block with room (by more than the total degree can overcome in cut savings) cannot profit
