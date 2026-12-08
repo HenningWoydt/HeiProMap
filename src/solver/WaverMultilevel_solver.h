@@ -220,7 +220,9 @@ namespace HeiProMap {
                         if (trial == 0) { print_level("initial partition (+ dreamplace)"); }
                     }
                     finish_initial_partition();
-                    const f64 mh = compute_m_hat();
+                    const f64 mh = SpectralTracker::message_cost(
+                        graphs.back(), p_manager.partition, d_oracle,
+                        ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
                     if (mh < best_m_hat) {
                         best_m_hat = mh;
                         best_part.assign(p_manager.partition.begin(),
@@ -237,6 +239,12 @@ namespace HeiProMap {
             print_level("coarsest level refined");
 
             while (uncoarsen_one_level()) { settle_level(); }
+            // Run a 2nd outer refinement pass on the finest level from a fresh snapshot
+            // (without re-running diffuse) to close the frozen-snapshot two-phase gap.
+            if (graphs.size() == 1 && d_oracle.depth() == 0) {
+                recompute_datastructures();
+                refinement();
+            }
 
             if (d_oracle.depth() != 0) {
                 std::cerr << "Error: uncoarsening stopped with the topology at depth " << d_oracle.depth()
