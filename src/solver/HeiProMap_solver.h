@@ -633,7 +633,7 @@ namespace HeiProMap {
                 } else if (ac.partitioning_algorithm_id == PARTITIONING_ALG_GREEDY_GRAPH_GROWING) {
                     GggMultisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, level_imbalance, ac.seed, ac.ggg_tries);
                 } else if (ac.partitioning_algorithm_id == PARTITIONING_ALG_ML_BISECTION) {
-                    GggMultisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, level_imbalance, ac.seed, ac.ml_tries, true, ac.ml_flow_init ? &ac.flow_bisection_config : nullptr);
+                    GggMultisectionPartitioner::partition(graphs.back(), p_manager, ac.hierarchy, level_imbalance, ac.seed, ac.ml_tries, true, ac.ml_flow_init ? &ac.flow_bisection_config : nullptr, ac.threads);
                 } else {
                     AlignedArray<vertex_t> vertices;
                     vertices.initialize(graphs.back().n);

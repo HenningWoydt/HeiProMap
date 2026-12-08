@@ -13,9 +13,13 @@
 #include <random>
 #include <utility>
 #include <vector>
+#include <omp.h>
 
+#include "../coarsening/gpu_heipa_matching.h"
 #include "../datastructures/csr_graph.h"
+#include "../datastructures/partition_manager.h"
 #include "../definitions.h"
+#include "../utility/mapping.h"
 
 namespace HeiProMap {
     /**
@@ -238,15 +242,43 @@ namespace HeiProMap {
         }
 
         // GPA matching + contraction, returns the coarse graph, map[fine] = coarse
-        LG coarsen(const LG &f, std::vector<idx_t> &map, const s64 max_vw) {
-            const std::vector<idx_t> match = gpa_match(LGView(f), max_vw);
-            const size_t m = f.adj.size();
+        // bisections with at least this many vertices match with the parallel matcher of the coarsening, if threads are free
+        static constexpr size_t PAR_MATCH_MIN_N = 8192;
+
+        // parallel matching (GPU-HeiPa matcher with two-hop stages) of f; fills map and returns the coarse size
+        static idx_t parallel_match(const LG &f, const s64 max_vw, const u64 threads, const u64 seed, std::vector<idx_t> &map) {
+            CSRGraph cs((vertex_t) f.n, (vertex_t) f.adj.size(), 0);
+            s64 tw = 0;
+            for (idx_t v = 0; v < f.n; ++v) { cs.v_weights[v] = f.vw[v]; tw += f.vw[v]; cs.neighborhoods[v] = f.xadj[v]; }
+            cs.g_weight = tw;
+            cs.neighborhoods[f.n] = f.adj.size();
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (size_t i = 0; i < f.adj.size(); ++i) { cs.edges_v[i] = f.adj[i]; cs.edges_w[i] = f.ew[i]; }
+            PartitionManager pm;
+            pm.initialize((vertex_t) f.n, 1, tw);
+            HeavyEdgeMatchingConfiguration config;
+            config.rating_function = EdgeRatingFunction::EXPANSIONSTARSTAR; // w^2 / (c(u) c(v)), the rating of GPA
+            GpuHeiPaMatching matcher;
+            Mapping mapping;
+            matcher.match(cs, pm, mapping, config, (weight_t) std::max<s64>(max_vw, 1), threads, seed);
             map.assign(f.n, NONE);
+            for (idx_t u = 0; u < f.n; ++u) { map[u] = (idx_t) mapping.get(u); }
+            return (idx_t) mapping.get_coarse_n();
+        }
+
+        LG coarsen(const LG &f, std::vector<idx_t> &map, const s64 max_vw, const u64 match_threads = 1) {
             idx_t nc = 0;
-            for (idx_t u = 0; u < f.n; ++u) {
-                if (u < match[u]) { map[u] = nc; map[match[u]] = nc; ++nc; }
-                else if (u == match[u]) { map[u] = nc; ++nc; }
+            if (match_threads > 1 && f.n >= PAR_MATCH_MIN_N) {
+                nc = parallel_match(f, max_vw, match_threads, rng(), map);
+            } else {
+                const std::vector<idx_t> match = gpa_match(LGView(f), max_vw);
+                map.assign(f.n, NONE);
+                for (idx_t u = 0; u < f.n; ++u) {
+                    if (u < match[u]) { map[u] = nc; map[match[u]] = nc; ++nc; }
+                    else if (u == match[u]) { map[u] = nc; ++nc; }
+                }
             }
+            const size_t m = f.adj.size();
             std::vector<idx_t> first(nc, NONE), second(nc, NONE);
             for (idx_t u = 0; u < f.n; ++u) {
                 if (first[map[u]] == NONE) { first[map[u]] = u; } else { second[map[u]] = u; }
@@ -580,7 +612,8 @@ namespace HeiProMap {
                              const s64 upper, const s64 tw0, const s64 tw1, const s64 grow_target, const s64 work_load,
                              const bool ip, const bool soft, const double post_ml, const double post_fm,
                              const u64 tries, std::mt19937_64 &rng,
-                             const std::function<bool(const CSRGraph &, s64, s64, std::vector<char> &)> *init_fn = nullptr) {
+                             const std::function<bool(const CSRGraph &, s64, s64, std::vector<char> &)> *init_fn = nullptr,
+                             const u64 match_threads = 1) {
             MlBisector b(rng);
             b.P.upper = upper; b.P.tw0 = tw0; b.P.tw1 = tw1; b.P.grow_target = grow_target; b.P.work_load = work_load;
             b.P.ip = ip; b.P.soft = soft; b.P.tries = tries; b.P.post_ml_limit = post_ml; b.P.post_fm_limit = post_fm;
@@ -612,7 +645,7 @@ namespace HeiProMap {
             bool again = true;
             while (again) {
                 std::vector<idx_t> map;
-                LG c = b.coarsen(levels.back(), map, max_vw);
+                LG c = b.coarsen(levels.back(), map, max_vw, match_threads);
                 const double rate = (double) levels.back().n / (double) c.n;
                 again = rate >= 1.1 && c.n >= num_stop;
                 maps.push_back(std::move(map));

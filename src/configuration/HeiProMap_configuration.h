@@ -1076,15 +1076,11 @@ namespace HeiProMap {
         void set_strong() {
             config_name = "strong";
             initial_c = 32;
-            vcycles = 1;
-            // perturbation steps cost about the same time per step, but flow refinement on few large blocks is expensive:
-            // 1 step for k < 256, 2 for k < 512, 3 for k < 1024, 4 steps for k >= 1024
-            perturb_cycles = 4;
-            if (k > 0) {
-                u64 log2_k = 0;
-                while ((static_cast<u64>(1) << (log2_k + 1)) <= static_cast<u64>(k)) { ++log2_k; }
-                perturb_cycles = std::min<u64>(4, std::max<u64>(1, log2_k > 6 ? log2_k - 6 : 1));
-            }
+            // no V-cycle and no perturbation steps: with Jet and a single flow round the profile is faster and better
+            // than IntMap strong (1 thread, 14 instances: 0.971x its QAP in 0.31x its time); the old settings (1 V-cycle,
+            // 1-4 perturbation steps, 5x2 flow rounds) were 0.949x in 2.6x
+            vcycles = 0;
+            perturb_cycles = 0;
             perturb_strength = 0.2;
 
             // set coarsening algorithm
@@ -1125,6 +1121,10 @@ namespace HeiProMap {
             global_multisection_config.v_cycles = 0;
             global_multisection_config.v_cycle_depth = 100;
 
+            // Jet replaces label propagation in the simple refinement, quotient graph refinement runs after it
+            jet_refinement = true;
+            jet_replace_qg = false;
+
             // enable label propagation
             label_propagation_config.enabled = true;
             label_propagation_config.max_iteration = 5;
@@ -1142,8 +1142,8 @@ namespace HeiProMap {
             // enable flow based refinement
             flow_based_refinement_config.enabled = true;
             flow_based_refinement_config.use_active_block_scheduling = true;
-            flow_based_refinement_config.max_global_iteration = 5;
-            flow_based_refinement_config.max_local_iteration = 2; // 2 local rounds keep the quality of 5 at about half the flow time
+            flow_based_refinement_config.max_global_iteration = 1; // one round: most of the flow gain at a third of the time
+            flow_based_refinement_config.max_local_iteration = 1;
             flow_based_refinement_config.alpha = 2.0;
             flow_based_refinement_config.alpha_upper_bound = 64.0;
             flow_based_refinement_config.alpha_modifier = 2.0;

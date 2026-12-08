@@ -35,6 +35,7 @@
 #include <random>
 #include <utility>
 #include <vector>
+#include <omp.h>
 
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
@@ -199,10 +200,12 @@ namespace HeiProMap {
         // IntegratedMapping / KaHIP style: recursive bisection, every bisection a multilevel run (see MlBisector).
         // Power-of-two k: one recursive bisection over all blocks (identity mapping afterwards); otherwise
         // recursive bisection along the hierarchy (perform_partitioning_inner_krec_hierarchy).
+        // The bisections of the tree work on disjoint vertex ranges and run as OpenMP tasks. Every bisection draws from its
+        // own generator, seeded by its position in the tree, so the result does not depend on the number of threads.
         static void partition_ml(const CSRGraph &g, PartitionManager &p_manager, const std::vector<partition_t> &hierarchy,
                                  const f64 imbalance, const u64 seed, const u64 tries,
-                                 const FlowBisectionConfiguration *flow_cfg = nullptr) {
-            std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + 777);
+                                 const FlowBisectionConfiguration *flow_cfg = nullptr, const u64 threads = 1) {
+            std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL + 777); // only used by the optional flow initial bisection
             // optional: max-flow bisection (no corridor refinement) of the coarsest graph instead of BFS region growing
             FlowBisectionPartitioner flow;
             std::function<bool(const CSRGraph &, s64, s64, std::vector<char> &)> init_fn;
@@ -216,7 +219,7 @@ namespace HeiProMap {
                 const u64 ns = fc.num_seeds;
                 init_fn = [&flow, &rng, ns](const CSRGraph &cs, s64 a, s64 b, std::vector<char> &side) { return flow.bisect_graph(cs, a, b, ns, rng(), side); };
             }
-            std::vector<int> loc(g.n, -1);
+            const u64 T = flow_cfg != nullptr ? 1 : std::max<u64>(1, threads); // the flow partitioner is not thread safe
             partition_t k = 1;
             for (const partition_t h: hierarchy) { k *= h; }
             const bool pow2 = (k & (k - 1)) == 0;
@@ -231,26 +234,29 @@ namespace HeiProMap {
 
             std::vector<vertex_t> order(g.n);
             for (vertex_t u = 0; u < g.n; ++u) { order[u] = u; }
+            std::vector<partition_t> part(g.n, 0);
+            std::vector<std::vector<int>> locs(T, std::vector<int>(g.n, -1)); // one marker array per thread
 
             struct Item { size_t b, e, level; partition_t offset; };
-            std::vector<Item> stack = {{0, (size_t) g.n, l - 1, 0}};
-            while (!stack.empty()) {
-                const Item item = stack.back();
-                stack.pop_back();
-                const partition_t kk = levels[item.level];
-                const bool multisec = item.level > 0; // group_sizes.size() > 1
-                const double rnd_bal = 1.0 + (double) (rng() % 1000000) / 1000000.0;
-                std::vector<size_t> bounds(kk + 1, item.e);
-                struct Task { size_t b, e; partition_t lb, ub; };
-                std::vector<Task> tasks = {{item.b, item.e, 0, kk - 1}};
-                while (!tasks.empty()) {
-                    const Task t = tasks.back();
-                    tasks.pop_back();
+            struct Task { size_t b, e; partition_t lb, ub; };
+
+            const auto mix = [](u64 x, const u64 y) {
+                x += 0x9E3779B97F4A7C15ULL + (y << 6) + (y >> 2);
+                x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+                x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+                return x ^ (x >> 31);
+            };
+
+            // bisects the range of t and its halves recursively; the blocks of the item end up in bounds
+            std::function<void(const Item &, const double, std::vector<size_t> &, const Task &, const u64)> split =
+                [&](const Item &item, const double rnd_bal, std::vector<size_t> &bounds, const Task &t, const u64 depth) {
+                    const partition_t kk = levels[item.level];
+                    const bool multisec = item.level > 0; // group_sizes.size() > 1
                     const partition_t K = t.ub - t.lb + 1;
                     if (K == 1 || t.e - t.b < 2) {
                         bounds[t.lb] = t.b;
                         for (partition_t i = t.lb + 1; i <= t.ub; ++i) { bounds[i] = t.e; }
-                        continue;
+                        return;
                     }
                     weight_t work = 0;
                     for (size_t x = t.b; x < t.e; ++x) { work += g.v_weight(order[x]); }
@@ -269,28 +275,53 @@ namespace HeiProMap {
                         ip = true;
                     }
                     const s64 grow = (s64) std::ceil(lhs_blocks / (lhs_blocks + rhs_blocks) * (double) work);
-                    const size_t n0 = MlBisector::bisect(g, order.data() + t.b, t.e - t.b, loc, upper, tw0, tw1, grow, work,
-                                                         ip, soft, post_ml, post_fm, tries, rng, flow_cfg != nullptr ? &init_fn : nullptr);
-                    tasks.push_back({t.b + n0, t.e, new_lb_rhs, t.ub});
-                    tasks.push_back({t.b, t.b + n0, t.lb, new_ub_lhs});
+                    std::mt19937_64 task_rng(mix(mix(mix(seed, item.offset), item.level), ((u64) t.lb << 32) | (u64) t.ub));
+                    const size_t n0 = MlBisector::bisect(g, order.data() + t.b, t.e - t.b, locs[omp_get_thread_num()], upper, tw0, tw1, grow, work,
+                                                         ip, soft, post_ml, post_fm, tries, task_rng, flow_cfg != nullptr ? &init_fn : nullptr,
+                                                         item.level + 1 == l ? std::max<u64>(1, T >> std::min<u64>(depth, 63)) : 1);
+                    const Task lhs{t.b, t.b + n0, t.lb, new_ub_lhs}, rhs{t.b + n0, t.e, new_lb_rhs, t.ub};
+                    #pragma omp task if(T > 1) firstprivate(lhs) shared(bounds, item)
+                    split(item, rnd_bal, bounds, lhs, depth + 1);
+                    split(item, rnd_bal, bounds, rhs, depth + 1);
+                };
+
+            std::function<void(const Item &)> run_item = [&](const Item &item) {
+                const partition_t kk = levels[item.level];
+                std::mt19937_64 item_rng(mix(mix(seed, item.offset), item.level) ^ 0x5DEECE66DULL);
+                const double rnd_bal = 1.0 + (double) (item_rng() % 1000000) / 1000000.0;
+                std::vector<size_t> bounds(kk + 1, item.e);
+                #pragma omp taskgroup
+                {
+                    split(item, rnd_bal, bounds, Task{item.b, item.e, 0, kk - 1}, 0);
                 }
                 for (partition_t i = 0; i < kk; ++i) {
                     const size_t pb = bounds[i], pe = (i + 1 < kk) ? bounds[i + 1] : item.e;
                     if (item.level == 0) {
-                        for (size_t x = pb; x < pe; ++x) { p_manager.set(order[x], g.v_weight(order[x]), item.offset + i); }
+                        for (size_t x = pb; x < pe; ++x) { part[order[x]] = item.offset + i; }
                     } else {
-                        stack.push_back({pb, pe, item.level - 1, item.offset + i * stride[item.level]});
+                        const Item child{pb, pe, item.level - 1, item.offset + i * stride[item.level]};
+                        #pragma omp task if(T > 1) firstprivate(child)
+                        run_item(child);
                     }
                 }
-            }
+            };
+
+            const int saved_levels = omp_get_max_active_levels();
+            omp_set_max_active_levels(std::max(saved_levels, 2)); // the large bisections match with nested parallel regions
+            #pragma omp parallel num_threads(T) if(T > 1)
+            #pragma omp single
+            run_item(Item{0, (size_t) g.n, l - 1, 0});
+            omp_set_max_active_levels(saved_levels);
+
+            for (vertex_t u = 0; u < g.n; ++u) { p_manager.set(u, g.v_weight(u), part[u]); }
             FlowBisectionPartitioner::repair_global(g, p_manager, k, lmax);
         }
 
     public:
         static void partition(const CSRGraph &g, PartitionManager &p_manager, const std::vector<partition_t> &hierarchy,
                               const f64 imbalance, const u64 seed, const u64 tries = 1, const bool ml = false,
-                              const FlowBisectionConfiguration *flow_cfg = nullptr) {
-            if (ml) { partition_ml(g, p_manager, hierarchy, imbalance, seed, tries, flow_cfg); return; }
+                              const FlowBisectionConfiguration *flow_cfg = nullptr, const u64 threads = 1) {
+            if (ml) { partition_ml(g, p_manager, hierarchy, imbalance, seed, tries, flow_cfg, threads); return; }
             GggMultisectionPartitioner p;
             p.rng.seed(seed * 0x9E3779B97F4A7C15ULL + 12345);
             p.loc.assign(g.n, -1);
