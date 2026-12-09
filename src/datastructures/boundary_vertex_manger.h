@@ -343,39 +343,64 @@ namespace HeiProMap {
                                   const p_manager_t &p_manager,
                                   const u64 num_threads) {
             HEIPROMAP_PROFILE_SCOPE("recompute_datastructures", "bv_manager", "compute_from_scratch");
-            if (num_threads <= 1) {
+            if (num_threads <= 1 || m_k < num_threads) {
                 compute_from_scratch(g, p_manager);
                 return;
             }
 
-            parallel_reset(g.n, num_threads);
+            m_n = g.n;
+            m_n_boundary_edges.initialize(m_n);
+            m_next.initialize(m_n);
+            m_prev.initialize(m_n);
+            m_head.initialize(m_k);
+            m_count.initialize(m_k);
 
-            struct BoundaryEntry { vertex_t u; partition_t id; size_t count; };
-            std::vector<std::vector<BoundaryEntry>> thread_entries(num_threads);
+            const u64 T = num_threads;
+            const partition_t block_chunk = (m_k + T - 1) / T;
+            // thread_buckets[tid][b] stores boundary vertices u discovered by thread tid whose block belongs to bucket b
+            std::vector<std::vector<std::vector<vertex_t>>> thread_buckets(T, std::vector<std::vector<vertex_t>>(T));
 
-            #pragma omp parallel num_threads(num_threads)
+            #pragma omp parallel num_threads(T)
             {
-                u64 tid = omp_get_thread_num();
-                auto &entries = thread_entries[tid];
+                const u64 tid = static_cast<u64>(omp_get_thread_num());
+                auto &my_buckets = thread_buckets[tid];
 
-                #pragma omp for schedule(guided)
-                for (vertex_t u = 0; u < g.n; ++u) {
+                // Reset m_head/m_count for this thread's block range
+                const partition_t b_start = tid * block_chunk;
+                const partition_t b_end = std::min(m_k, b_start + block_chunk);
+                for (partition_t id = b_start; id < b_end; ++id) {
+                    m_head[id] = NO_VERTEX;
+                    m_count[id] = 0;
+                }
+
+                // Deterministic static partition over u = 0..g.n-1; fuses m_n_boundary_edges/m_next/m_prev reset
+                const vertex_t v_chunk = (g.n + T - 1) / T;
+                const vertex_t u_start = tid * v_chunk;
+                const vertex_t u_end = std::min(g.n, u_start + v_chunk);
+                for (vertex_t u = u_start; u < u_end; ++u) {
                     size_t n_different = 0;
-                    partition_t u_id = p_manager[u];
-
+                    const partition_t u_id = p_manager[u];
                     for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
                         n_different += (u_id != p_manager[g.edges_v[i]]);
                     }
-
+                    m_n_boundary_edges[u] = n_different;
+                    m_next[u] = NO_VERTEX;
+                    m_prev[u] = NO_VERTEX;
                     if (n_different > 0) {
-                        entries.push_back({u, u_id, n_different});
+                        const u64 b = static_cast<u64>(u_id / block_chunk);
+                        my_buckets[b].push_back(u);
                     }
                 }
-            }
 
-            for (u64 t = 0; t < num_threads; ++t) {
-                for (const auto &e : thread_entries[t]) {
-                    add_boundary_vertex_from_count(e.u, e.id, e.count);
+                #pragma omp barrier
+
+                // Parallel deterministic linked-list insertion: thread tid owns blocks [b_start, b_end)
+                // Visiting t = 0..T-1 preserves exact u = 0..g.n-1 insertion order.
+                for (u64 t = 0; t < T; ++t) {
+                    const auto &vec = thread_buckets[t][tid];
+                    for (const vertex_t u : vec) {
+                        link_front(u, p_manager[u]);
+                    }
                 }
             }
         }
