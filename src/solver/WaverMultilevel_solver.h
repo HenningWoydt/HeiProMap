@@ -3443,8 +3443,8 @@ namespace HeiProMap {
             if (ac.waver_busy_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
-                if (busy_cfg.max_rounds >= 2) { busy_cfg.max_rounds = std::max(busy_cfg.max_rounds, u64{4}); }
                 if (graphs.size() == 1) {
+                    if (busy_cfg.max_rounds >= 2) { busy_cfg.max_rounds = std::max(busy_cfg.max_rounds, u64{4}); }
                     // On the finest graph level, run all three stages on a single BusyEngine
                     // (reusing WaverRegionLoad and quotient graph without rebuilding them):
                     // (0) main busy pass,
