@@ -256,7 +256,7 @@ namespace HeiProMap {
                 }
                 ac.waver_chain_refinement_config.enabled = false;
                 ac.waver_scatter_refinement_config.enabled = false;
-                refinement();
+                refinement(true);
                 ac.waver_message_refinement_config.max_iters = saved_msg_iters;
                 ac.waver_smooth_refinement_config.max_rounds = saved_smooth_rounds;
                 ac.waver_chain_refinement_config.enabled = saved_chain_en;
@@ -3354,7 +3354,7 @@ namespace HeiProMap {
         }
 
         // All refinements, in order. Each is switched on by its configuration. Simulated annealing swaps whole PEs.
-        void refinement() {
+        void refinement(const bool is_polish_pass = false) {
             auto p = get_time_point();
             ++refinement_calls;
             print_step("start");
@@ -3461,7 +3461,9 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
                 if (graphs.size() == 1) {
-                    if (busy_cfg.max_rounds >= 2) { busy_cfg.max_rounds = std::max(busy_cfg.max_rounds, u64{4}); }
+                    if (busy_cfg.max_rounds >= 2) {
+                        busy_cfg.max_rounds = is_polish_pass ? u64{2} : std::max(busy_cfg.max_rounds, u64{4});
+                    }
                     // On the finest graph level, run all three stages on a single BusyEngine
                     // (reusing WaverRegionLoad and quotient graph without rebuilding them):
                     // (0) main busy pass,
@@ -3469,13 +3471,13 @@ namespace HeiProMap {
                     // (2) top 0.1% busiest PEs (wide + chain-ejection, steeper p-norm) to crush peak max_engine.
                     WaverBusyRefinementConfiguration cluster_cfg = ac.waver_busy_refinement_config;
                     cluster_cfg.top_fraction = std::min(cluster_cfg.top_fraction, 0.01);
-                    cluster_cfg.max_rounds = std::max(cluster_cfg.max_rounds, u64{4});
+                    cluster_cfg.max_rounds = is_polish_pass ? u64{2} : std::max(cluster_cfg.max_rounds, u64{4});
                     cluster_cfg.wide = true;
                     cluster_cfg.chain = false;
 
                     WaverBusyRefinementConfiguration tail_cfg = ac.waver_busy_refinement_config;
                     tail_cfg.top_fraction = std::min(tail_cfg.top_fraction, 0.001);
-                    tail_cfg.max_rounds = std::max(tail_cfg.max_rounds, u64{8});
+                    tail_cfg.max_rounds = is_polish_pass ? u64{4} : std::max(tail_cfg.max_rounds, u64{8});
                     tail_cfg.max_tries = std::max(tail_cfg.max_tries, u64{32});
                     tail_cfg.power = std::max(tail_cfg.power, 12.0);
                     tail_cfg.wide = true;
