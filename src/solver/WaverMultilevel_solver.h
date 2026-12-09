@@ -241,9 +241,20 @@ namespace HeiProMap {
             while (uncoarsen_one_level()) { settle_level(); }
             // Run a 2nd outer refinement pass on the finest level from a fresh snapshot
             // (without re-running diffuse) to close the frozen-snapshot two-phase gap.
+            // Use 1 iteration of Message and 1 round of Smooth on this polish pass.
             if (graphs.size() == 1 && d_oracle.depth() == 0) {
                 recompute_datastructures();
+                const u64 saved_msg_iters = ac.waver_message_refinement_config.max_iters;
+                const u64 saved_smooth_rounds = ac.waver_smooth_refinement_config.max_rounds;
+                if (ac.waver_message_refinement_config.max_iters > 1) {
+                    ac.waver_message_refinement_config.max_iters = 1;
+                }
+                if (ac.waver_smooth_refinement_config.max_rounds > 1) {
+                    ac.waver_smooth_refinement_config.max_rounds = 1;
+                }
                 refinement();
+                ac.waver_message_refinement_config.max_iters = saved_msg_iters;
+                ac.waver_smooth_refinement_config.max_rounds = saved_smooth_rounds;
             }
 
             if (d_oracle.depth() != 0) {
