@@ -241,20 +241,26 @@ namespace HeiProMap {
             while (uncoarsen_one_level()) { settle_level(); }
             // Run a 2nd outer refinement pass on the finest level from a fresh snapshot
             // (without re-running diffuse) to close the frozen-snapshot two-phase gap.
-            // Use 1 iteration of Message and 1 round of Smooth on this polish pass.
+            // Use 1 iteration of Message, 1 round of Smooth, and skip Chain/Scatter on this polish pass.
             if (graphs.size() == 1 && d_oracle.depth() == 0) {
                 recompute_datastructures();
                 const u64 saved_msg_iters = ac.waver_message_refinement_config.max_iters;
                 const u64 saved_smooth_rounds = ac.waver_smooth_refinement_config.max_rounds;
+                const bool saved_chain_en = ac.waver_chain_refinement_config.enabled;
+                const bool saved_scatter_en = ac.waver_scatter_refinement_config.enabled;
                 if (ac.waver_message_refinement_config.max_iters > 1) {
                     ac.waver_message_refinement_config.max_iters = 1;
                 }
                 if (ac.waver_smooth_refinement_config.max_rounds > 1) {
                     ac.waver_smooth_refinement_config.max_rounds = 1;
                 }
+                ac.waver_chain_refinement_config.enabled = false;
+                ac.waver_scatter_refinement_config.enabled = false;
                 refinement();
                 ac.waver_message_refinement_config.max_iters = saved_msg_iters;
                 ac.waver_smooth_refinement_config.max_rounds = saved_smooth_rounds;
+                ac.waver_chain_refinement_config.enabled = saved_chain_en;
+                ac.waver_scatter_refinement_config.enabled = saved_scatter_en;
             }
 
             if (d_oracle.depth() != 0) {
