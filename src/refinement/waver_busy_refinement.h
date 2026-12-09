@@ -551,13 +551,47 @@ namespace HeiProMap {
                         base_cost = cost(base_affected);
                     }
 
+                    // Precompute sorted group, ext_nb, e_in_G once for read-only exact evaluation in relieve()
+                    std::vector<vertex_t> sorted_group;
+                    std::vector<std::pair<vertex_t, uint32_t> > ext_nb;
+                    std::vector<std::pair<partition_t, f64> > deltas;
+                    std::vector<partition_t> new_blks;
+                    int64_t e_in_G = 0;
+                    const bool use_readonly_exact = busy.exact && !tracker.has_region_tracking();
+                    if (use_readonly_exact) {
+                        sorted_group = group.group;
+                        std::sort(sorted_group.begin(), sorted_group.end());
+                        std::vector<vertex_t> ext_nb_raw;
+                        for (const vertex_t u : sorted_group) {
+                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                                const vertex_t v = g.edges_v[j];
+                                if (std::binary_search(sorted_group.begin(), sorted_group.end(), v)) {
+                                    ++e_in_G;
+                                } else {
+                                    ext_nb_raw.push_back(v);
+                                }
+                            }
+                        }
+                        std::sort(ext_nb_raw.begin(), ext_nb_raw.end());
+                        for (const vertex_t v : ext_nb_raw) {
+                            if (!ext_nb.empty() && ext_nb.back().first == v) {
+                                ++ext_nb.back().second;
+                            } else {
+                                ext_nb.emplace_back(v, 1u);
+                            }
+                        }
+                    }
+
                     for (const partition_t c: targets) {
                         if (pm.bweights[c] + group.weight > pm.get_lmax(c)) {
                             if (busy.chain && busy.exact && c != a) { full.push_back(c); }
                             continue;
                         }
                         f64 before, after;
-                        if (busy.exact) {
+                        if (use_readonly_exact) {
+                            eval_exact_readonly(a, c, sorted_group, group.ext, group.weight_to_own, ext_nb, e_in_G,
+                                                deltas, new_blks, before, after);
+                        } else if (busy.exact) {
                             // the blocks whose counters change are only known once the move is made
                             // Speculative trial move: skip BoundaryVertexManager updates (tracker/load never read bv)
                             this->set_use_bv(false);
