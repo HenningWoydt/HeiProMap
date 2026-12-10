@@ -404,7 +404,7 @@ namespace HeiProMap {
         void contraction() {
             auto p = get_time_point();
             graphs.emplace_back();
-            graphs.back().contract(graphs[graphs.size() - 2], mappings.back(), ac.threads);
+            graphs.back().contract(graphs[graphs.size() - 2], mappings.back(), ac.threads, ac.threads > 1);
             p_manager.contract(mappings.back());
 
             timings.contraction_ms += get_milli_seconds(p, get_time_point());
