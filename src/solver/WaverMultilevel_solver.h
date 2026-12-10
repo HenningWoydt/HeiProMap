@@ -1100,6 +1100,116 @@ namespace HeiProMap {
                 HotLink best_hl = cur;
                 f64 best_hc = hop_cost;
 
+                const int n_threads = std::max(1, static_cast<int>(ac.threads));
+                if (n_threads > 1 && n_hot >= 2 && k >= 256) {
+                    struct ThreadBest {
+                        partition_t a = NO_ID, b = NO_ID;
+                        HotLink hl;
+                        f64 hc = 0.0;
+                    };
+                    std::vector<ThreadBest> t_best(n_hot);
+                    for (size_t hi = 0; hi < n_hot; ++hi) {
+                        t_best[hi].hl = cur;
+                        t_best[hi].hc = hop_cost;
+                    }
+                    #pragma omp parallel for schedule(dynamic, 1) num_threads(std::min<int>(n_threads, static_cast<int>(n_hot)))
+                    for (size_t hi = 0; hi < n_hot; ++hi) {
+                        std::vector<f64> l_de = diff_e, l_dw = diff_w, l_ds = diff_s, l_dn = diff_n;
+                        std::vector<partition_t> l_cell = cell_of, l_blk = block_at;
+                        f64 l_hop = hop_cost;
+
+                        auto l_add = [&](const partition_t u, const partition_t v, const f64 lw) {
+                            const int64_t cu = static_cast<int64_t>(l_cell[u]);
+                            const int64_t cv = static_cast<int64_t>(l_cell[v]);
+                            const int64_t x0 = cu % W, y0 = cu / W;
+                            const int64_t x1 = cv % W, y1 = cv / W;
+                            if (x1 > x0) {
+                                l_de[y0 * W + x0] += lw; l_de[y0 * W + x1] -= lw;
+                                l_hop += lw * static_cast<f64>(x1 - x0);
+                            } else if (x0 > x1) {
+                                l_dw[y0 * W + x1] += lw; l_dw[y0 * W + x0] -= lw;
+                                l_hop += lw * static_cast<f64>(x0 - x1);
+                            }
+                            if (y1 > y0) {
+                                l_ds[x1 * H + y0] += lw; l_ds[x1 * H + y1] -= lw;
+                                l_hop += lw * static_cast<f64>(y1 - y0);
+                            } else if (y0 > y1) {
+                                l_dn[x1 * H + y1] += lw; l_dn[x1 * H + y0] -= lw;
+                                l_hop += lw * static_cast<f64>(y0 - y1);
+                            }
+                        };
+                        auto l_swap = [&](const partition_t a, const partition_t b) {
+                            for (const auto &[w, lw] : adj[a]) { l_add(a, w, -lw); l_add(w, a, -lw); }
+                            for (const auto &[w, lw] : adj[b]) { if (w != a) { l_add(b, w, -lw); l_add(w, b, -lw); } }
+                            const partition_t ca = l_cell[a], cb = l_cell[b];
+                            l_cell[a] = cb; l_cell[b] = ca;
+                            l_blk[ca] = b; l_blk[cb] = a;
+                            for (const auto &[w, lw] : adj[a]) { l_add(a, w, lw); l_add(w, a, lw); }
+                            for (const auto &[w, lw] : adj[b]) { if (w != a) { l_add(b, w, lw); l_add(w, b, lw); } }
+                        };
+                        auto l_eval = [&]() -> HotLink {
+                            HotLink best;
+                            for (int64_t y = 0; y < H; ++y) {
+                                f64 ae = 0.0, aw = 0.0;
+                                const int64_t base = y * W;
+                                for (int64_t x = 0; x < W - 1; ++x) {
+                                    ae += l_de[base + x]; aw += l_dw[base + x];
+                                    if (ae > best.load) { best = {ae, 0, x, y}; }
+                                    if (aw > best.load) { best = {aw, 1, x, y}; }
+                                }
+                            }
+                            for (int64_t x = 0; x < W; ++x) {
+                                f64 as = 0.0, an = 0.0;
+                                const int64_t base = x * H;
+                                for (int64_t y = 0; y < H - 1; ++y) {
+                                    as += l_ds[base + y]; an += l_dn[base + y];
+                                    if (as > best.load) { best = {as, 2, x, y}; }
+                                    if (an > best.load) { best = {an, 3, x, y}; }
+                                }
+                            }
+                            return best;
+                        };
+
+                        const partition_t a = hot_blocks[hi];
+                        const int64_t ca = static_cast<int64_t>(l_cell[a]);
+                        const int64_t ax = ca % W, ay = ca / W;
+                        const int64_t rad = (k <= 1000) ? std::max(W, H) : int64_t{6};
+                        const int64_t x_lo = std::max<int64_t>(0, ax - rad), x_hi = std::min<int64_t>(W - 1, ax + rad);
+                        const int64_t y_lo = std::max<int64_t>(0, ay - rad), y_hi = std::min<int64_t>(H - 1, ay + rad);
+                        auto &tb = t_best[hi];
+                        for (int64_t cy = y_lo; cy <= y_hi; ++cy) {
+                            for (int64_t cx = x_lo; cx <= x_hi; ++cx) {
+                                const partition_t c = static_cast<partition_t>(cy * W + cx);
+                                const partition_t b = l_blk[c];
+                                if (b == a) { continue; }
+                                l_swap(a, b);
+                                if (l_hop <= max_allowed_hop_cost) {
+                                    const HotLink cand = l_eval();
+                                    if (cand.load < tb.hl.load - 1e-6 ||
+                                        (std::abs(cand.load - tb.hl.load) <= 1e-6 && l_hop < tb.hc - 1e-6)) {
+                                        tb.hl = cand;
+                                        tb.hc = l_hop;
+                                        tb.a = a;
+                                        tb.b = b;
+                                    }
+                                }
+                                l_swap(a, b);
+                            }
+                        }
+                    }
+                    // Deterministic reduction in exact hi = 0..n_hot-1 order
+                    for (size_t hi = 0; hi < n_hot; ++hi) {
+                        const auto &tb = t_best[hi];
+                        if (tb.a == NO_ID) { continue; }
+                        if (tb.hl.load < best_hl.load - 1e-6 ||
+                            (std::abs(tb.hl.load - best_hl.load) <= 1e-6 && tb.hc < best_hc - 1e-6)) {
+                            best_hl = tb.hl;
+                            best_hc = tb.hc;
+                            best_a = tb.a;
+                            best_b = tb.b;
+                        }
+                    }
+                } else {
                 for (size_t hi = 0; hi < n_hot; ++hi) {
                     const partition_t a = hot_blocks[hi];
                     const int64_t ca = static_cast<int64_t>(cell_of[a]);
@@ -1126,6 +1236,7 @@ namespace HeiProMap {
                             apply_swap(a, b); // revert
                         }
                     }
+                }
                 }
 
                 if (best_a == NO_ID) { break; }
