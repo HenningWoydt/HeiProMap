@@ -147,6 +147,7 @@ namespace HeiProMap {
             sp = std::chrono::high_resolution_clock::now();
 
             ac = t_ac;
+            if (ac.threads > 0) { omp_set_num_threads(static_cast<int>(ac.threads)); }
             m_pool_ptr = t_pool;
             graphs.reserve(100);
             max_n = g.n;

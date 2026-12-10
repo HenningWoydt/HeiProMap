@@ -271,7 +271,8 @@ namespace HeiProMap {
             // relabel: the vertices and the weights of every block follow it to its new cell
             std::vector<weight_t> new_weights(k, 0);
             for (partition_t x = 0; x < k; ++x) { new_weights[pos[x]] = p_manager.bweights[x]; }
-            #pragma omp parallel for schedule(static) if(g.n >= 65536)
+            const int n_threads = std::max(1, omp_get_max_threads());
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(g.n >= 65536)
             for (vertex_t u = 0; u < g.n; ++u) { p_manager.partition[u] = pos[p_manager.partition[u]]; }
             for (partition_t x = 0; x < k; ++x) { p_manager.bweights[x] = new_weights[x]; }
         }

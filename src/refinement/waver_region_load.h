@@ -134,10 +134,14 @@ namespace HeiProMap {
             k = t_k;
             w = t_w;
             track_regions = w.send_region != 0.0 || w.receive_region != 0.0;
+            int n_threads = 1;
+#ifdef _OPENMP
+            n_threads = std::max(1, omp_get_max_threads());
+#endif
             part.set_pool(pool);
             const size_t alloc_n = capacity > g->n ? capacity : g->n;
             part.initialize(alloc_n);
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) num_threads(n_threads)
             for (vertex_t u = 0; u < g->n; ++u) { part[u] = t_pm[u]; }
             internal.assign(k, 0);
             sr.assign(k, 0);
@@ -163,12 +167,8 @@ namespace HeiProMap {
             conn.initialize(alloc_n);
             conn_overflow.clear();
             conn_overflow_free.clear();
-            int n_threads = 1;
-#ifdef _OPENMP
-            n_threads = omp_get_max_threads();
-#endif
             std::vector<std::vector<std::pair<vertex_t, std::vector<ConnItem>>>> thread_ov(n_threads);
-            #pragma omp parallel
+            #pragma omp parallel num_threads(n_threads)
             {
                 int tid = 0;
 #ifdef _OPENMP
