@@ -16,6 +16,7 @@
 
 #include "../utility/profiler.h"
 #include "waver_group_moves.h"
+#include "waver_region_load.h"
 
 namespace HeiProMap {
     // Hyperparameters of the crowd refinement.
@@ -207,6 +208,9 @@ namespace HeiProMap {
             }
 
             // Execute a committed move on the primary engine (updates quotient, cover, partition)
+            WaverRegionLoad *ext_tracker = nullptr;
+            void set_ext_tracker(WaverRegionLoad *t) { ext_tracker = t; }
+
             // Returns the actual overlap change (< 0 means improvement, so gain = -actual_d)
             int64_t commit_move(const CrowdCandidate &cand) {
                 Base::Candidate group;
@@ -218,6 +222,9 @@ namespace HeiProMap {
                 // leaves cover updated!
                 applied.clear();
                 apply(group, cand.from, cand.to);
+                if (ext_tracker) {
+                    for (const vertex_t u : group.group) { ext_tracker->move(u, cand.from, cand.to); }
+                }
                 return d;
             }
 
@@ -628,12 +635,14 @@ namespace HeiProMap {
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
                            const DistanceOracleT &d_oracle, const WaverCrowdRefinementConfiguration &config,
                            const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
-                           MemoryPool *pool = nullptr) {
+                           MemoryPool *pool = nullptr, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverCrowdRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
-                CrowdEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                             alpha_end, beta_end, alpha_link, beta_link, pool).run();
+                CrowdEngine<DistanceOracleT> seq_engine(g, p_manager, bv_manager, d_oracle, config,
+                                                        alpha_end, beta_end, alpha_link, beta_link, pool);
+                seq_engine.set_ext_tracker(ext_tracker);
+                seq_engine.run();
                 return;
             }
 
@@ -641,6 +650,7 @@ namespace HeiProMap {
             {
             CrowdEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
                                                 alpha_end, beta_end, alpha_link, beta_link, pool);
+            engine.set_ext_tracker(ext_tracker);
             engine.init_cover();
 
             const int64_t W = engine.grid_W();

@@ -68,10 +68,12 @@ namespace HeiProMap {
             BusyEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
                        const WaverBusyRefinementConfiguration &t_busy,
                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
-                       MemoryPool *pool = nullptr, const size_t capacity = 0)
+                       MemoryPool *pool = nullptr, const size_t capacity = 0,
+                       WaverRegionLoad *ext_tracker = nullptr)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
-                  busy(t_busy) {
-                if (busy.exact) { tracker.initialize(t_g, t_pm, this->k, busy.costs, pool, capacity); }
+                  busy(t_busy),
+                  tracker(ext_tracker ? *ext_tracker : local_tracker) {
+                if (busy.exact && !ext_tracker) { tracker.initialize(t_g, t_pm, this->k, busy.costs, pool, capacity); }
             }
 
             void set_config(const WaverBusyRefinementConfiguration &t_busy) { busy = t_busy; }
@@ -424,7 +426,8 @@ namespace HeiProMap {
 
         private:
             WaverBusyRefinementConfiguration busy;
-            WaverRegionLoad tracker;
+            WaverRegionLoad local_tracker;
+            WaverRegionLoad &tracker;
             std::vector<char> in_set_mark;
             std::vector<typename WaverMessageRefinement::QuotientRows::RowSnapshot> snapshot_buf;
 
@@ -657,10 +660,11 @@ namespace HeiProMap {
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
                            const DistanceOracleT &d_oracle, const WaverBusyRefinementConfiguration &config,
                            const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
-                           MemoryPool *pool = nullptr, const size_t capacity = 0) {
+                           MemoryPool *pool = nullptr, const size_t capacity = 0,
+                           WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine");
             BusyEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                        alpha_end, beta_end, alpha_link, beta_link, pool, capacity).run();
+                                        alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker).run();
         }
 
         template<typename DistanceOracleT>
@@ -668,11 +672,12 @@ namespace HeiProMap {
                                  const DistanceOracleT &d_oracle,
                                  const std::vector<WaverBusyRefinementConfiguration> &configs,
                                  const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
-                                 MemoryPool *pool = nullptr, const size_t capacity = 0) {
+                                 MemoryPool *pool = nullptr, const size_t capacity = 0,
+                                 WaverRegionLoad *ext_tracker = nullptr) {
             if (configs.empty()) { return; }
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine_multi");
             BusyEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, configs[0],
-                                               alpha_end, beta_end, alpha_link, beta_link, pool, capacity);
+                                               alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker);
             engine.run();
             for (size_t i = 1; i < configs.size(); ++i) {
                 engine.set_config(configs[i]);

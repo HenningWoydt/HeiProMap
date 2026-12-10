@@ -120,26 +120,27 @@ namespace HeiProMap {
         template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
                            const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
-                           const size_t capacity = 0) {
+                           const size_t capacity = 0, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
             if (n_threads <= 1) {
-                refine_sequential(g, p_manager, d_oracle, config, pool, capacity);
+                refine_sequential(g, p_manager, d_oracle, config, pool, capacity, ext_tracker);
                 return;
             }
-            refine_parallel(g, p_manager, d_oracle, config, n_threads, pool, capacity);
+            refine_parallel(g, p_manager, d_oracle, config, n_threads, pool, capacity, ext_tracker);
         }
 
     private:
         template<typename DistanceOracleT>
         static void refine_sequential(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
                                       const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
-                                      const size_t capacity = 0) {
+                                      const size_t capacity = 0, WaverRegionLoad *ext_tracker = nullptr) {
             const partition_t k = p_manager.get_k();
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
 
-            WaverRegionLoad tracker;
+            WaverRegionLoad local_tracker;
+            WaverRegionLoad &tracker = ext_tracker ? *ext_tracker : local_tracker;
             tracker.initialize(g, p_manager, k, weights, pool, capacity);
 
             auto key = [k](const partition_t x, const partition_t y) -> u64 {
@@ -323,13 +324,15 @@ namespace HeiProMap {
         template<typename DistanceOracleT>
         static void refine_parallel(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
                                     const WaverSmoothRefinementConfiguration &config, const int n_threads,
-                                    MemoryPool *pool = nullptr, const size_t capacity = 0) {
+                                    MemoryPool *pool = nullptr, const size_t capacity = 0,
+                                    WaverRegionLoad *ext_tracker = nullptr) {
             const partition_t k = p_manager.get_k();
             const int64_t W = static_cast<int64_t>(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
 
             // Single shared tracker (read-only during parallel phase 1, mutated sequentially in phase 2)
-            WaverRegionLoad tracker;
+            WaverRegionLoad local_tracker;
+            WaverRegionLoad &tracker = ext_tracker ? *ext_tracker : local_tracker;
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_tracker");
                 tracker.initialize(g, p_manager, k, weights, pool, capacity);

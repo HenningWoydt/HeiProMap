@@ -3430,9 +3430,28 @@ namespace HeiProMap {
                 print_step("group moves");
             }
 
+            // Share a single WaverRegionLoad across Smooth -> Crowd -> Busy when weights match,
+            // avoiding a redundant O(n + m) WaverRegionLoad::initialize() in Busy on every level.
+            WaverRegionLoad shared_tracker;
+            bool shared_tracker_valid = false;
+            const auto &sc_w = ac.waver_smooth_refinement_config.costs;
+            const auto &bc_w = ac.waver_busy_refinement_config.costs;
+            const bool can_share_tracker =
+                ac.waver_smooth_refinement_config.enabled &&
+                ac.waver_busy_refinement_config.enabled &&
+                ac.waver_busy_refinement_config.exact &&
+                sc_w.message == bc_w.message &&
+                sc_w.send_region == bc_w.send_region &&
+                sc_w.receive_region == bc_w.receive_region &&
+                sc_w.send_value == bc_w.send_value &&
+                sc_w.receive_value == bc_w.receive_value &&
+                sc_w.local_nnz == bc_w.local_nnz;
+
             if (ac.waver_smooth_refinement_config.enabled) {
                 auto sp_local = get_time_point();
-                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config, &m_pool(), max_n);
+                WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config,
+                                              &m_pool(), max_n, can_share_tracker ? &shared_tracker : nullptr);
+                if (can_share_tracker) { shared_tracker_valid = true; }
                 recompute_datastructures(); // the smoothing moved vertices without telling the boundary structures
                 timings.smooth_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("smooth");
@@ -3443,6 +3462,7 @@ namespace HeiProMap {
                 WaverCycleRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                              ac.waver_cycle_refinement_config,
                                              ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                shared_tracker_valid = false;
                 timings.cycle_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("cycle");
             }
@@ -3452,7 +3472,7 @@ namespace HeiProMap {
                 WaverCrowdRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                              ac.waver_crowd_refinement_config,
                                              ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                             &m_pool());
+                                             &m_pool(), shared_tracker_valid ? &shared_tracker : nullptr);
                 timings.crowd_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("crowd");
             }
@@ -3460,6 +3480,7 @@ namespace HeiProMap {
             if (ac.waver_busy_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 WaverBusyRefinementConfiguration busy_cfg = ac.waver_busy_refinement_config;
+                WaverRegionLoad *busy_ext_tracker = shared_tracker_valid ? &shared_tracker : nullptr;
                 if (graphs.size() == 1) {
                     if (busy_cfg.max_rounds >= 2) {
                         busy_cfg.max_rounds = is_polish_pass ? u64{2} : std::max(busy_cfg.max_rounds, u64{4});
@@ -3486,12 +3507,12 @@ namespace HeiProMap {
                     WaverBusyRefinement::refine_multi(graphs.back(), p_manager, bv_manager, d_oracle,
                                                       {busy_cfg, cluster_cfg, tail_cfg},
                                                       ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                                      &m_pool(), max_n);
+                                                      &m_pool(), max_n, busy_ext_tracker);
                 } else {
                     WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                                 busy_cfg,
                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                                &m_pool(), max_n);
+                                                &m_pool(), max_n, busy_ext_tracker);
                 }
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("busy");
