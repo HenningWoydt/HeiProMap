@@ -574,6 +574,7 @@ namespace HeiProMap {
                             continue;
                         }
 
+                        const size_t n_ar = sc.around.size();
                         for (auto &e: sc.around) {
                             e.cut_a = cut.get(key(a, e.block));
                             grid_xy(e.block, e.bx, e.by);
@@ -581,35 +582,57 @@ namespace HeiProMap {
                             e.dist_a = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
                         }
 
+                        // Precompute symmetric cut(b, c) once per unordered pair (i < j) when at least one has room
+                        int64_t cut_bc_small[8][8];
+                        bool has_room_small[8];
+                        const bool use_small_cache = (n_ar >= 2 && n_ar <= 8);
+                        if (use_small_cache) {
+                            for (size_t i = 0; i < n_ar; ++i) {
+                                has_room_small[i] = (p_manager.bweights[sc.around[i].block] + w <= p_manager.lmax[sc.around[i].block]);
+                            }
+                            for (size_t i = 0; i < n_ar; ++i) {
+                                for (size_t j = i + 1; j < n_ar; ++j) {
+                                    if (has_room_small[i] || has_room_small[j]) {
+                                        const int64_t c_ij = cut.get(key(sc.around[i].block, sc.around[j].block));
+                                        cut_bc_small[i][j] = c_ij;
+                                        cut_bc_small[j][i] = c_ij;
+                                    }
+                                }
+                            }
+                        }
+
+                        const f64 max_val = static_cast<f64>(deg) * (weights.send_value + weights.receive_value);
                         f64 best_delta = -config.min_gain;
                         partition_t best = NO_ID;
-                        for (const auto &cand: sc.around) {
+                        for (size_t ci = 0; ci < n_ar; ++ci) {
+                            const auto &cand = sc.around[ci];
                             const partition_t b = cand.block;
                             const int64_t to_b = cand.count;
-                            if (p_manager.bweights[b] + w > p_manager.lmax[b]) continue;
+                            if (use_small_cache ? !has_room_small[ci] : (p_manager.bweights[b] + w > p_manager.lmax[b])) continue;
 
-                            f64 delta = 0.0;
+                            f64 delta = config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
                             int64_t pairs = 0;
                             {
                                 const int64_t before = cand.cut_a, after = before - to_b + to_a;
                                 pairs += (after > 0) - (before > 0);
-                                delta += config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
                             }
-                            for (const auto &other: sc.around) {
-                                if (other.block == b) continue;
-                                const partition_t c = other.block;
-                                const int64_t n_c = other.count;
-                                const int64_t before_a = other.cut_a, after_a = before_a - n_c;
-                                const int64_t before_b = cut.get(key(b, c)), after_b = before_b + n_c;
-                                pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                                const int64_t dx = cand.bx - other.bx, dy = cand.by - other.by;
-                                const f64 d_bc = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
-                                delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
+                            if (n_ar > 1) {
+                                for (size_t oi = 0; oi < n_ar; ++oi) {
+                                    if (oi == ci) continue;
+                                    const auto &other = sc.around[oi];
+                                    const int64_t n_c = other.count;
+                                    const int64_t before_a = other.cut_a, after_a = before_a - n_c;
+                                    const int64_t before_b = use_small_cache ? cut_bc_small[ci][oi] : cut.get(key(b, other.block));
+                                    const int64_t after_b = before_b + n_c;
+                                    pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
+                                    const int64_t dx = cand.bx - other.bx, dy = cand.by - other.by;
+                                    const f64 d_bc = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+                                    delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
+                                }
                             }
                             delta += 2.0 * weights.message * static_cast<f64>(pairs);
 
                             const f64 delta_internal = weights.local_nnz * static_cast<f64>(2 * (to_b - to_a));
-                            const f64 max_val = static_cast<f64>(g.neighborhoods[u + 1] - g.neighborhoods[u]) * (weights.send_value + weights.receive_value);
                             if (delta + delta_internal - max_val >= best_delta) continue;
 
                             if (!tracker.has_region_tracking()) {
