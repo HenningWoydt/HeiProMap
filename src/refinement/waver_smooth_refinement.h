@@ -365,6 +365,7 @@ namespace HeiProMap {
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
                 {
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_bb");
                     std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
                     std::vector<char> is_bnd(g.n, 0);
                     #pragma omp parallel num_threads(n_threads)
@@ -408,6 +409,8 @@ namespace HeiProMap {
 
                 // Collect unique (key(x, y), count) pairs (y > x) in parallel directly from tracker.connections(u)
                 std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
+                {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "collect_cut");
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
@@ -437,6 +440,8 @@ namespace HeiProMap {
 
                 size_t total_pairs = 0;
                 for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
+                {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_cut_table");
                 cut.init(total_pairs + 2048, n_threads);
                 #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
                 {
@@ -455,6 +460,8 @@ namespace HeiProMap {
                         }
                         t_pairs[t].clear();
                     }
+                }
+                }
                 }
             }
 
@@ -673,6 +680,8 @@ namespace HeiProMap {
 
                 std::vector<CandidateMove> all_candidates;
                 if (total_cands > 0) {
+                    {
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase2_sort");
                     if (n_threads > 1 && total_cands >= 16384) {
                         #pragma omp parallel for schedule(static) num_threads(n_threads)
                         for (int t = 0; t < n_threads; ++t) {
@@ -705,9 +714,11 @@ namespace HeiProMap {
                         }
                         std::sort(all_candidates.begin(), all_candidates.end(), cmp_smooth);
                     }
+                    }
                     total_sort_ms += since(t_sort_start);
 
                     const auto t_p2_start = clock::now();
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase2_commit");
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) {
                         total_theoretical_gain += -cand.delta;
