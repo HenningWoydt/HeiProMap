@@ -534,7 +534,6 @@ namespace HeiProMap {
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
                 {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_bb");
                     std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
                     std::vector<char> is_bnd(g.n, 0);
                     #pragma omp parallel num_threads(n_threads)
@@ -579,7 +578,6 @@ namespace HeiProMap {
                 // Collect unique (key(x, y), count) pairs (y > x) in parallel directly from tracker.connections(u)
                 std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
                 {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "collect_cut");
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
