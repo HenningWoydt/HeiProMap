@@ -193,7 +193,6 @@ namespace HeiProMap {
         static void build_boundary_csr(const graph_t &g, const p_manager_t &p_manager, const WaverRegionLoad &tracker,
                                        const partition_t k, const int n_threads,
                                        std::vector<size_t> &bb_offset, std::vector<vertex_t> &bb_verts) {
-            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_bb");
             std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
             std::vector<char> is_bnd(g.n, 0);
             #pragma omp parallel num_threads(n_threads)
@@ -241,7 +240,6 @@ namespace HeiProMap {
                                     FastCutTable &cut) {
             std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
             {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "collect_cut");
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
@@ -273,7 +271,6 @@ namespace HeiProMap {
             size_t total_pairs = 0;
             for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
             {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_cut_table");
                 cut.init(total_pairs + 2048, n_threads);
                 #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
                 {
@@ -299,7 +296,6 @@ namespace HeiProMap {
         /// Sorts and merges thread-local candidate lists into `all_candidates` by descending gain.
         static void sort_candidates_parallel(std::vector<ThreadScratch> &t_sc, const int n_threads,
                                              const size_t total_cands, std::vector<CandidateMove> &all_candidates) {
-            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase2_sort");
             if (n_threads > 1 && total_cands >= 16384) {
                 #pragma omp parallel for schedule(static) num_threads(n_threads)
                 for (int t = 0; t < n_threads; ++t) {
@@ -614,7 +610,6 @@ namespace HeiProMap {
                 size_t total_pairs = 0;
                 for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
                 {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_cut_table");
                 cut.init(total_pairs + 2048, n_threads);
                 #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
                 {
@@ -828,7 +823,6 @@ namespace HeiProMap {
                     total_sort_ms += elapsed_ms(t_sort_start);
 
                     const auto t_p2_start = clock::now();
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "phase2_commit");
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) {
                         total_theoretical_gain += -cand.delta;
