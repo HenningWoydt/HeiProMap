@@ -217,11 +217,11 @@ namespace HeiProMap {
 
                     u64 tried = 0, kept = 0;
                     const bool can_parallel = busy.exact && !tracker.has_region_tracking() && !busy.chain &&
-                                              n_threads > 1 && order.size() >= 64;
+                                              n_threads > 1 && order.size() >= 32;
                     if (can_parallel) {
                         std::vector<partition_t> active = order;
                         std::vector<partition_t> next_active;
-                        for (int wave = 0; wave < 4 && active.size() >= 128; ++wave) {
+                        for (int wave = 0; wave < 4 && active.size() >= 32; ++wave) {
                             std::vector<SpecBusyMove> spec(active.size());
                             #pragma omp parallel num_threads(n_threads)
                             {
@@ -234,7 +234,7 @@ namespace HeiProMap {
                                 std::vector<std::pair<partition_t, f64> > deltas;
                                 std::vector<partition_t> new_blks;
 
-                                #pragma omp for schedule(dynamic, 32)
+                                #pragma omp for schedule(dynamic, 8)
                                 for (size_t idx = 0; idx < active.size(); ++idx) {
                                     const partition_t a = active[idx];
                                     const f64 cur_la = tracker.load(a, quotient.neighbors_const(a).size());
