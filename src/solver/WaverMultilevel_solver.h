@@ -64,7 +64,6 @@
 #include "../utility/grid_utils.h"
 #include <kaHIP_interface.h>
 
-#include "../utility/kaminpar_partitioner.h"
 #include "../uncoarsening/topology_uncoarsener.h"
 #include "../refinement/waver_message_refinement.h"
 #include "../refinement/waver_long_message_refinement.h"
@@ -167,8 +166,11 @@ namespace HeiProMap {
 
             // The helpers are sized for the input graph, the largest graph, and the finest topology; they are used on
             // the smaller graphs and coarser topologies as well.
-            gpa_matcher.initialize(max_n, max_m, ac.k, ac.threads, random_engine, ac.global_path_algorithm_config);
-            size_constrained_lp.initialize(max_n, max_m, ac.k, random_engine.get_u64(), ac.size_constrained_lp_config);
+            if (ac.coarsening_algorithm_id == COARSENING_ALG_GLOBAL_PATHS) {
+                gpa_matcher.initialize(max_n, max_m, ac.k, ac.threads, random_engine, ac.global_path_algorithm_config);
+            } else if (ac.coarsening_algorithm_id == COARSENING_ALG_SIZE_CONSTRAINED_LP) {
+                size_constrained_lp.initialize(max_n, max_m, ac.k, random_engine.get_u64(), ac.size_constrained_lp_config);
+            }
         }
 
         // Runs the whole pipeline and returns the PE of every vertex of the input graph.
@@ -191,6 +193,7 @@ namespace HeiProMap {
             for (u64 level = 0; graphs.back().n > d_oracle.current_k() * ac.initial_c; ++level) {
                 coarsening(level);
                 contraction();
+                m_pool().trim();
 
                 if (graphs.back().n == graphs[graphs.size() - 2].n) {
                     graphs.pop_back();
@@ -198,6 +201,8 @@ namespace HeiProMap {
                     break;
                 }
             }
+            gpa_matcher = GlobalPathAlgorithmMatcher();
+            m_pool().trim(0);
 
             if (!ac.dump_hierarchy.empty()) { dump_hierarchy(); }
             if (ac.kway_start) {
@@ -239,7 +244,10 @@ namespace HeiProMap {
             }
             print_level("coarsest level refined");
 
-            while (uncoarsen_one_level()) { settle_level(); }
+            while (uncoarsen_one_level()) {
+                settle_level();
+                m_pool().trim();
+            }
             // Run a 2nd outer refinement pass on the finest level from a fresh snapshot
             // (without re-running diffuse) to close the frozen-snapshot two-phase gap.
             // Use 1 iteration of Message, 1 round of Smooth, and skip Chain/Scatter on this polish pass.
@@ -424,25 +432,30 @@ namespace HeiProMap {
             const auto t_start = get_time_point();
             const graph_t &g = graphs[0];
             const partition_t k = ac.k;
-            QuotientResult r;
             if (ac.kway_partition_file.empty()) {
-                r = partition_into_quotient(g, k, ac.imbalance, ac.kaminpar_threads, ac.threads, ac.seed,
-                                            ac.kaminpar_preset);
-            } else {
+                std::cout << "Error: --kway-start requires --kway-partition-file (KaMinPar has been removed)." << std::endl;
+                exit(EXIT_FAILURE);
+            }
+            std::vector<partition_t> part(g.n);
+            {
                 // the partition of another partitioner (one block id per line), e.g. kaffpa
                 std::ifstream in(ac.kway_partition_file);
-                r.part.resize(g.n);
                 for (vertex_t u = 0; u < g.n; ++u) {
                     u64 b = 0;
                     if (!(in >> b) || b >= k) {
                         std::cerr << "Error: --kway-partition-file needs " << g.n << " block ids below " << k << std::endl;
                         exit(EXIT_FAILURE);
                     }
-                    r.part[u] = static_cast<partition_t>(b);
+                    part[u] = static_cast<partition_t>(b);
                 }
-                r.quotient = contract_into_quotient(g, r.part, k, ac.threads);
             }
-            const graph_t &q = r.quotient;
+            Mapping m;
+            m.initialize(g.n);
+            m.set_coarse_n(k);
+            for (vertex_t u = 0; u < g.n; ++u) { m.set(u, part[u]); }
+            graph_t q_buf;
+            q_buf.contract(g, m, ac.threads, ac.threads > 1);
+            const graph_t &q = q_buf;
 
             // block -> cell
             std::vector<partition_t> cell_of(k);
@@ -589,7 +602,7 @@ namespace HeiProMap {
                 }
             }
 
-            for (vertex_t u = 0; u < g.n; ++u) { p_manager.partition[u] = cell_of[r.part[u]]; }
+            for (vertex_t u = 0; u < g.n; ++u) { p_manager.partition[u] = cell_of[part[u]]; }
             p_manager.recalculate_weights(g);
             recompute_datastructures();
             timings.initial_partitioning_ms += get_milli_seconds(t_start, get_time_point());
@@ -2097,9 +2110,7 @@ namespace HeiProMap {
             HEIPROMAP_PROFILE_SCOPE("partition", "WaverSolver", "kway_local_placement");
             const size_t nc = h * w;
             std::vector<partition_t> block;
-            if (ac.split_partitioner == "kaminpar") {
-                block = kaminpar_partition(local, static_cast<partition_t>(nc), ac.imbalance, 1, seed, ac.kaminpar_preset);
-            } else {
+            {
                 // kaffpa (KaHIP): strong or eco
                 int n = static_cast<int>(nv), nparts = static_cast<int>(nc), edge_cut = 0;
                 std::vector<int> vwgt(nv), xadj(nv + 1), adjwgt(local.neighborhoods[nv]), adjncy(local.neighborhoods[nv]), part(nv);
@@ -3562,7 +3573,7 @@ namespace HeiProMap {
             if (ac.waver_smooth_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 WaverSmoothRefinement::refine(graphs.back(), p_manager, d_oracle, ac.waver_smooth_refinement_config,
-                                              &m_pool(), max_n, can_share_tracker ? &shared_tracker : nullptr);
+                                              &m_pool(), 0, can_share_tracker ? &shared_tracker : nullptr);
                 if (can_share_tracker) { shared_tracker_valid = true; }
                 recompute_datastructures(); // the smoothing moved vertices without telling the boundary structures
                 timings.smooth_refine_ms += get_milli_seconds(sp_local, get_time_point());
@@ -3619,12 +3630,12 @@ namespace HeiProMap {
                     WaverBusyRefinement::refine_multi(graphs.back(), p_manager, bv_manager, d_oracle,
                                                       {busy_cfg, cluster_cfg, tail_cfg},
                                                       ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                                      &m_pool(), max_n, busy_ext_tracker);
+                                                      &m_pool(), 0, busy_ext_tracker);
                 } else {
                     WaverBusyRefinement::refine(graphs.back(), p_manager, bv_manager, d_oracle,
                                                 busy_cfg,
                                                 ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
-                                                &m_pool(), max_n, busy_ext_tracker);
+                                                &m_pool(), 0, busy_ext_tracker);
                 }
                 timings.busy_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 print_step("busy");
@@ -3911,6 +3922,7 @@ namespace HeiProMap {
             while (!mappings.empty()) {
                 uncoarsening();
                 settle_level();
+                m_pool().trim();
             }
 
             const f64 cost_after = current_message_cost();

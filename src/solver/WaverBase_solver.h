@@ -49,7 +49,6 @@
 #include "../utility/assert_state.h"
 #include "../utility/qap.h"
 #include "../utility/spectral_tracker.h"
-#include "../utility/kaminpar_partitioner.h"
 #include "../utility/spectral_prepartitioner.h"
 #include "../utility/rebalance_probe.h"
 #include "../utility/waver_report.h"
@@ -260,26 +259,24 @@ namespace HeiProMap {
             }
             HEIPROMAP_PROFILE_SCOPE("partition", "WaverSolver", "prepartition");
 
-            QuotientResult r;
-            if (ac.prepartitioner == "spectral3d") {
-                const size_t W = d_oracle.current_W();
-                if (W == 0 || k % W != 0) {
-                    std::cout << "Error: --prepartitioner spectral3d needs a full grid topology (k = " << k
-                            << ", inferred width " << W << ")" << std::endl;
-                    exit(EXIT_FAILURE);
-                }
-                r.part = SpectralPrepartitioner::partition(input_graph, W, k / W, ac.seed, ac.threads,
-                                                           ac.spectral_smoothing, ac.prepartition_rotations, ac.prepartition_dims);
-                r.quotient = contract_into_quotient(input_graph, r.part, k, ac.threads);
-            } else {
-                r = partition_into_quotient(input_graph, k, ac.imbalance, ac.kaminpar_threads,
-                                            ac.threads, ac.seed, ac.kaminpar_preset);
+            std::vector<partition_t> part;
+            const size_t W = d_oracle.current_W();
+            if (W == 0 || k % W != 0) {
+                std::cout << "Error: --prepartitioner spectral3d needs a full grid topology (k = " << k
+                        << ", inferred width " << W << ")" << std::endl;
+                exit(EXIT_FAILURE);
             }
+            part = SpectralPrepartitioner::partition(input_graph, W, k / W, ac.seed, ac.threads,
+                                                     ac.spectral_smoothing, ac.prepartition_rotations, ac.prepartition_dims);
+            Mapping m;
+            m.initialize(input_graph.n);
+            m.set_coarse_n(k);
+            for (vertex_t u = 0; u < input_graph.n; ++u) { m.set(u, part[u]); }
+            CSRGraph quotient;
+            quotient.contract(input_graph, m, ac.threads, ac.threads > 1);
 
-            input_mapping.initialize(input_graph.n);
-            input_mapping.set_coarse_n(k);
-            for (vertex_t u = 0; u < input_graph.n; ++u) { input_mapping.set(u, r.part[u]); }
-            graphs.emplace_back(std::move(r.quotient));
+            input_mapping = std::move(m);
+            graphs.emplace_back(std::move(quotient));
             timings.prepartition_ms += get_milli_seconds(t_start, get_time_point());
         }
 

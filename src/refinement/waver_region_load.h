@@ -44,14 +44,13 @@ namespace HeiProMap {
         static constexpr uint8_t INLINE_CAP = 4;
 
         struct ConnItem {
-            partition_t first;
+            uint32_t first;
             uint32_t second;
         };
 
-        // Struct-of-arrays layout removes ConnItem padding and fits within a single 64-byte cache line
-        // while keeping partition_t 64-bit (56 bytes vs 136 bytes previously).
+        // Struct-of-arrays layout with 32-bit block IDs (36 bytes vs 56 bytes previously).
         struct InlineConn {
-            partition_t blocks[INLINE_CAP];
+            uint32_t blocks[INLINE_CAP];
             uint32_t counts[INLINE_CAP];
             uint8_t count;
         };
@@ -142,7 +141,7 @@ namespace HeiProMap {
             const size_t alloc_n = capacity > g->n ? capacity : g->n;
             part.initialize(alloc_n);
             #pragma omp parallel for schedule(static) num_threads(n_threads)
-            for (vertex_t u = 0; u < g->n; ++u) { part[u] = t_pm[u]; }
+            for (vertex_t u = 0; u < g->n; ++u) { part[u] = static_cast<uint32_t>(t_pm[u]); }
             internal.assign(k, 0);
             sr.assign(k, 0);
             rr.assign(k, 0);
@@ -425,7 +424,7 @@ namespace HeiProMap {
         const graph_t *g = nullptr;
         partition_t k = 0;
         Weights w;
-        AlignedArray<partition_t> part;
+        AlignedArray<uint32_t> part;
         AlignedArray<InlineConn> conn; // vertex -> inline list of (block, number of edges)
         std::vector<std::vector<ConnItem> > conn_overflow; // O(1) indexed overflow for vertices with > INLINE_CAP blocks
         std::vector<size_t> conn_overflow_free; // recycled overflow indices

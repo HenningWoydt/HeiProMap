@@ -121,6 +121,37 @@ namespace HeiProMap {
             m_total_in_use -= block_size;
         }
 
+        // Frees unused blocks in m_free_list >= min_block_bytes back to the OS.
+        void trim(size_t min_block_bytes = (size_t{4} << 20)) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_free_list.empty()) return;
+
+            std::vector<FreeBlock> kept;
+            kept.reserve(m_free_list.size());
+            std::vector<void *> freed_ptrs;
+            for (const FreeBlock &b : m_free_list) {
+                if (b.size_bytes >= min_block_bytes) {
+                    free(b.ptr);
+                    m_total_allocated -= b.size_bytes;
+                    freed_ptrs.push_back(b.ptr);
+                } else {
+                    kept.push_back(b);
+                }
+            }
+            m_free_list.swap(kept);
+
+            if (!freed_ptrs.empty()) {
+                std::sort(freed_ptrs.begin(), freed_ptrs.end());
+                size_t write = 0;
+                for (void *p : m_all_allocations) {
+                    if (!std::binary_search(freed_ptrs.begin(), freed_ptrs.end(), p)) {
+                        m_all_allocations[write++] = p;
+                    }
+                }
+                m_all_allocations.resize(write);
+            }
+        }
+
         size_t total_allocated() const { return m_total_allocated; }
         size_t total_in_use() const { return m_total_in_use; }
         size_t total_free() const { return m_total_allocated - m_total_in_use; }
