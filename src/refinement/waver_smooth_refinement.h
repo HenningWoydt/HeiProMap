@@ -162,7 +162,7 @@ namespace HeiProMap {
 
         /// Computes 2D grid coordinates (x, y) for PE `p` using precomputed Barrett reciprocal `inv_W`.
         static inline void grid_xy(const partition_t p, const int64_t W, const u64 inv_W, int64_t &x, int64_t &y) {
-            if (__builtin_expect(W >= 2 && p < (partition_t{1} << 32), 1)) {
+            if (__builtin_expect(W >= 2 && static_cast<u64>(p) < (u64{1} << 32), 1)) {
                 const u64 ry = static_cast<u64>((static_cast<__uint128_t>(p) * inv_W) >> 64);
                 y = static_cast<int64_t>(ry);
                 x = static_cast<int64_t>(p) - y * W;

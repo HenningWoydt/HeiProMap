@@ -705,7 +705,7 @@ namespace HeiProMap {
             #pragma omp parallel for num_threads(threads) reduction(max:max_v_w,max_deg)
             for (vertex_t u = 0; u < g.n; ++u) {
                 max_v_w = std::max(max_v_w, g.v_weight(u));
-                max_deg = std::max(max_deg, g.deg(u));
+                max_deg = static_cast<vertex_t>(std::max<size_t>(max_deg, g.deg(u)));
             }
 
             const weight_t W = std::ceil(static_cast<f64>(lmax) / config.f);

@@ -173,7 +173,7 @@ namespace HeiProMap {
             if (u_id == v_id) return 0;
             const Level &lvl = m_levels.back();
             const size_t W = lvl.W;
-            if (__builtin_expect(W >= 2 && u_id < (partition_t{1} << 32) && v_id < (partition_t{1} << 32), 1)) {
+            if (__builtin_expect(W >= 2 && static_cast<u64>(u_id) < (u64{1} << 32) && static_cast<u64>(v_id) < (u64{1} << 32), 1)) {
                 const u64 inv = lvl.inv_W;
                 const partition_t uy = static_cast<partition_t>((static_cast<__uint128_t>(u_id) * inv) >> 64);
                 const partition_t vy = static_cast<partition_t>((static_cast<__uint128_t>(v_id) * inv) >> 64);

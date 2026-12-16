@@ -376,7 +376,7 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("spectral", "SpectralTracker", "compact_csr");
                 n = g.n;
                 off = &g.neighborhoods[0];
-                if (g.n >= (static_cast<vertex_t>(1) << 32)) {
+                if (static_cast<u64>(g.n) >= (u64{1} << 32)) {
                     std::cout << "Error: spectral solver supports at most 2^32 - 1 vertices" << std::endl;
                     exit(EXIT_FAILURE);
                 }

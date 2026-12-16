@@ -567,7 +567,7 @@ namespace HeiProMap {
                                                           static_cast<__uint128_t>(grid_W))
                                        : 0;
             auto grid_xy = [grid_W, grid_inv_W](const partition_t id, partition_t &x, partition_t &y) {
-                if (__builtin_expect(grid_W >= 2 && id < (partition_t{1} << 32), 1)) {
+                if (__builtin_expect(grid_W >= 2 && static_cast<u64>(id) < (u64{1} << 32), 1)) {
                     y = static_cast<partition_t>((static_cast<__uint128_t>(id) * grid_inv_W) >> 64);
                     x = id - y * grid_W;
                 } else {

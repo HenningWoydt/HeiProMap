@@ -93,7 +93,7 @@ namespace HeiProMap {
                 size_t current_offset = 0;
                 for (vertex_t u = 0; u < m_n; ++u) {
                     m_start[u] = current_offset;
-                    current_offset += std::min(m_k, g.deg(u));
+                    current_offset += std::min<size_t>(m_k, g.deg(u));
                 }
                 total_size = current_offset;
                 return;
@@ -103,8 +103,8 @@ namespace HeiProMap {
             {
                 u64 tid = omp_get_thread_num();
                 vertex_t chunk = (m_n + num_threads - 1) / num_threads;
-                vertex_t start_u = std::min(m_n, tid * chunk);
-                vertex_t end_u = std::min(m_n, start_u + chunk);
+                vertex_t start_u = static_cast<vertex_t>(std::min<size_t>(m_n, tid * chunk));
+                vertex_t end_u = static_cast<vertex_t>(std::min<size_t>(m_n, start_u + chunk));
                 std::fill_n(m_sizes.get_ptr() + start_u, end_u - start_u, 0);
             }
 
@@ -113,12 +113,12 @@ namespace HeiProMap {
             {
                 u64 tid = omp_get_thread_num();
                 vertex_t chunk = (m_n + num_threads - 1) / num_threads;
-                vertex_t start_u = std::min(m_n, tid * chunk);
-                vertex_t end_u = std::min(m_n, start_u + chunk);
+                vertex_t start_u = static_cast<vertex_t>(std::min<size_t>(m_n, tid * chunk));
+                vertex_t end_u = static_cast<vertex_t>(std::min<size_t>(m_n, start_u + chunk));
 
                 size_t sum = 0;
                 for (vertex_t u = start_u; u < end_u; ++u) {
-                    sum += std::min(m_k, g.deg(u));
+                    sum += std::min<size_t>(m_k, g.deg(u));
                 }
                 thread_sums[tid + 1] = sum;
             }
@@ -132,13 +132,13 @@ namespace HeiProMap {
             {
                 u64 tid = omp_get_thread_num();
                 vertex_t chunk = (m_n + num_threads - 1) / num_threads;
-                vertex_t start_u = std::min(m_n, tid * chunk);
-                vertex_t end_u = std::min(m_n, start_u + chunk);
+                vertex_t start_u = static_cast<vertex_t>(std::min<size_t>(m_n, tid * chunk));
+                vertex_t end_u = static_cast<vertex_t>(std::min<size_t>(m_n, start_u + chunk));
 
                 size_t current_offset = thread_sums[tid];
                 for (vertex_t u = start_u; u < end_u; ++u) {
                     m_start[u] = current_offset;
-                    current_offset += std::min(m_k, g.deg(u));
+                    current_offset += std::min<size_t>(m_k, g.deg(u));
                 }
             }
         }
@@ -187,7 +187,7 @@ namespace HeiProMap {
             total_size = 0;
             for (vertex_t u = 0; u < g.n; ++u) {
                 m_start[u] = total_size;
-                total_size += std::min(m_k, g.deg(u));
+                total_size += std::min<size_t>(m_k, g.deg(u));
                 for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
                     const vertex_t v = g.edges_v[i];
                     const weight_t w = g.edge_w(i);
@@ -210,8 +210,8 @@ namespace HeiProMap {
             {
                 u64 tid = omp_get_thread_num();
                 vertex_t chunk = (g.n + num_threads - 1) / num_threads;
-                vertex_t start_u = std::min(g.n, tid * chunk);
-                vertex_t end_u = std::min(g.n, start_u + chunk);
+                vertex_t start_u = static_cast<vertex_t>(std::min<size_t>(g.n, tid * chunk));
+                vertex_t end_u = static_cast<vertex_t>(std::min<size_t>(g.n, start_u + chunk));
 
                 for (vertex_t u = start_u; u < end_u; ++u) {
                     for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
@@ -251,7 +251,7 @@ namespace HeiProMap {
 
         void begin_vertex(const graph_t &g, const vertex_t u) {
             m_start[u] = total_size;
-            total_size += std::min(m_k, g.deg(u));
+            total_size += std::min<size_t>(m_k, g.deg(u));
         }
 
         void add_connection(const vertex_t u, const partition_t id, const weight_t w) {

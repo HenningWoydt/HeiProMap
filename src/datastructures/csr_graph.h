@@ -67,8 +67,8 @@ namespace HeiProMap {
         std::vector<std::pair<double, double>> coords;
     public:
         vertex_t n = 0;
-        vertex_t m = 0;
-        weight_t g_weight = 0;
+        size_t m = 0;
+        s64 g_weight = 0;
         bool uniform_v_weights = true;
         bool uniform_e_weights = true;
 
@@ -343,8 +343,8 @@ namespace HeiProMap {
         void parallel_contract(const CSRGraph &g,
                                const Mapping &mapping,
                                const u64 threads) {
-            AlignedArray<vertex_t> overest_sizes(m_pool);
-            AlignedArray<vertex_t> overest_neighborhood(m_pool);
+            AlignedArray<size_t> overest_sizes(m_pool);
+            AlignedArray<size_t> overest_neighborhood(m_pool);
             AlignedArray<vertex_t> m_per_thread(m_pool);
             AlignedArray<vertex_t> temp_edges_v(m_pool);
             AlignedArray<weight_t> temp_edges_w(m_pool);
@@ -398,7 +398,7 @@ namespace HeiProMap {
             #pragma omp parallel for schedule(static) num_threads(threads)
             for (vertex_t map_u = 0; map_u < n; ++map_u) {
                 weight_t w_sum = 0;
-                vertex_t deg_sum = 0;
+                size_t deg_sum = 0;
                 for (vertex_t k = cursor[map_u]; k < cursor[map_u + 1]; ++k) {
                     vertex_t u = mapped_vertices[k];
                     deg_sum += g.deg(u);
@@ -452,9 +452,9 @@ namespace HeiProMap {
 
                 size_t local_m = 0;
                 for (vertex_t map_u = mu_beg; map_u < mu_end; ++map_u) {
-                    vertex_t beg = overest_neighborhood[map_u];
-                    vertex_t end = overest_neighborhood[map_u + 1];
-                    vertex_t len = end - beg;
+                    size_t beg = overest_neighborhood[map_u];
+                    size_t end = overest_neighborhood[map_u + 1];
+                    size_t len = end - beg;
                     if (len == 0) continue;
 
                     for (size_t k = cursor_start[map_u]; k < cursor_start[map_u + 1]; ++k) {
@@ -467,7 +467,7 @@ namespace HeiProMap {
                             weight_t w = t_uniform_e_weights ? 1 : g.edges_w[i];
 
                             // insert map_v
-                            vertex_t j = beg + (map_v % len);
+                            size_t j = beg + (map_v % len);
                             while (true) {
                                 if (j == end) { j = beg; }
                                 if (temp_edges_v[j] == map_v) {
@@ -513,7 +513,7 @@ namespace HeiProMap {
                 size_t cursor = neighborhoods[map_u];
                 vertex_t valid_found = 0;
                 vertex_t total_valid = sizes[map_u];
-                for (vertex_t j = overest_neighborhood[map_u]; j < overest_neighborhood[map_u + 1]; ++j) {
+                for (size_t j = overest_neighborhood[map_u]; j < overest_neighborhood[map_u + 1]; ++j) {
                     if (valid_found == total_valid) break;
                     vertex_t map_v = temp_edges_v[j];
                     if (map_v != g.n) {
