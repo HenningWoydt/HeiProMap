@@ -409,7 +409,11 @@ namespace HeiProMap {
                 // Phase 2: Parallel per-thread sort + merge, conflict check, and batched quotient update
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "phase2");
                 auto cmp_cand = [](const CandidateSwap &a, const CandidateSwap &b) {
-                    return a.gain > b.gain; // highest gain first
+                    // highest gain first; ties broken by (p, q), p unique per candidate: (p, q) and (q, p) have equal
+                    // gain, and the thread schedule of phase 1 decides their order otherwise
+                    if (a.gain != b.gain) { return a.gain > b.gain; }
+                    if (a.p != b.p) { return a.p < b.p; }
+                    return a.q < b.q;
                 };
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
