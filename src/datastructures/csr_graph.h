@@ -934,43 +934,45 @@ namespace HeiProMap {
         void read_edges(char *p, const char *end) {
             vertex_t u = 0;
             size_t curr_m = 0;
+            // Every loop is bounded by end: the last line of a file need not end with a newline (or a space), and the
+            // bytes after the file are not part of it (reading on past them can leave the mapped pages).
             while (p < end) {
-                while (*p == '%') {
-                    while (*p != '\n') { ++p; }
+                while (p < end && *p == '%') {
+                    while (p < end && *p != '\n') { ++p; }
                     ++p;
                 }
 
-                while (*p == ' ') { ++p; }
+                while (p < end && *p == ' ') { ++p; }
 
                 weight_t vw = 1;
                 if constexpr (has_v_weights) {
                     vw = 0;
-                    while (*p != ' ' && *p != '\n') {
+                    while (p < end && *p != ' ' && *p != '\n') {
                         vw = vw * 10 + (weight_t) (*p - '0');
                         ++p;
                     }
-                    while (*p == ' ') { ++p; }
+                    while (p < end && *p == ' ') { ++p; }
                     if (vw != 1) { uniform_v_weights = false; }
                 }
                 v_weights[u] = vw;
                 g_weight += vw;
 
-                while (*p != '\n' && p < end) {
+                while (p < end && *p != '\n') {
                     vertex_t v = 0;
-                    while (*p != ' ' && *p != '\n') {
+                    while (p < end && *p != ' ' && *p != '\n') {
                         v = v * 10 + (vertex_t) (*p - '0');
                         ++p;
                     }
-                    while (*p == ' ') { ++p; }
+                    while (p < end && *p == ' ') { ++p; }
 
                     weight_t w = 1;
                     if constexpr (has_e_weights) {
                         w = 0;
-                        while (*p != ' ' && *p != '\n') {
+                        while (p < end && *p != ' ' && *p != '\n') {
                             w = w * 10 + (weight_t) (*p - '0');
                             ++p;
                         }
-                        while (*p == ' ') { ++p; }
+                        while (p < end && *p == ' ') { ++p; }
                         if (w != 1) { uniform_e_weights = false; }
                     }
 
