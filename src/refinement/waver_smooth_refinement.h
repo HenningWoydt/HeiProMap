@@ -186,7 +186,10 @@ namespace HeiProMap {
 
         /// Comparator ordering CandidateMove by most negative delta (largest gain) first.
         static inline bool cmp_candidate_gain(const CandidateMove &x, const CandidateMove &y) {
-            return x.delta < y.delta;
+            // Ties broken by the vertex (one candidate per vertex and round): the thread-local lists depend on the
+            // dynamic schedule, and the greedy commit depends on the order.
+            if (x.delta != y.delta) { return x.delta < y.delta; }
+            return x.u < y.u;
         }
 
         /// Builds a flat CSR of boundary vertices per block in parallel, eliminating k per-block vectors.
