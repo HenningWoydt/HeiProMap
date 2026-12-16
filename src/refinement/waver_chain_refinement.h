@@ -2109,8 +2109,14 @@ namespace HeiProMap {
                     order[i] = {all[i].gain, static_cast<u32>(i)};
                     remaining += all[i].gain;
                 }
-                auto cmp_ord = [](const std::pair<f64, u32> &x, const std::pair<f64, u32> &y) {
-                    return x.first > y.first;
+                // Ties broken by the start pair (a, b), unique per chain: the order of `all` depends on the thread
+                // schedule of phase 1, so without it the commit order varies from run to run.
+                auto cmp_ord = [&all](const std::pair<f64, u32> &x, const std::pair<f64, u32> &y) {
+                    if (x.first != y.first) { return x.first > y.first; }
+                    const SpecChain &cx = all[x.second];
+                    const SpecChain &cy = all[y.second];
+                    if (cx.a != cy.a) { return cx.a < cy.a; }
+                    return cx.b < cy.b;
                 };
                 if (n_threads > 1 && total_found >= 16384) {
                     const size_t chunk = (total_found + n_threads - 1) / n_threads;
@@ -2446,8 +2452,13 @@ namespace HeiProMap {
                     }
                     std::vector<std::pair<f64, u32>> r_order(total_rf);
                     for (size_t i = 0; i < total_rf; ++i) { r_order[i] = {retry_all[i].gain, static_cast<u32>(i)}; }
-                    std::sort(r_order.begin(), r_order.end(),
-                              [](const auto &x, const auto &y) { return x.first > y.first; });
+                    std::sort(r_order.begin(), r_order.end(), [&retry_all](const auto &x, const auto &y) {
+                        if (x.first != y.first) { return x.first > y.first; }
+                        const SpecChain &cx = retry_all[x.second];
+                        const SpecChain &cy = retry_all[y.second];
+                        if (cx.a != cy.a) { return cx.a < cy.a; }
+                        return cx.b < cy.b;
+                    });
 
                     ++wave_epoch;
                     std::vector<u32> r_wave;
