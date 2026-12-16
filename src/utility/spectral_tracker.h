@@ -282,8 +282,11 @@ namespace HeiProMap {
                 }
             }
 
-            f64 total_cost = 0.0;
-            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) reduction(+:total_cost)
+            // The cost of every bucket is summed up in bucket order afterwards: a reduction would add the partial sums
+            // in the order the threads finish, which changes the last bits of the total from run to run. The content of
+            // a bucket (sorted by key and weight) does not depend on the threads, so neither does the total.
+            std::vector<f64> bucket_cost(B, 0.0);
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
             for (int b = 0; b < B; ++b) {
                 size_t sz = 0;
                 for (int t = 0; t < n_threads; ++t) { sz += local_buckets[t][b].size(); }
@@ -303,8 +306,10 @@ namespace HeiProMap {
                     const f64 h = static_cast<f64>(oracle.get(static_cast<partition_t>(key / k), static_cast<partition_t>(key % k)));
                     local_cost += alpha_end + beta_end * S + alpha_link * h + beta_link * h * S;
                 }
-                total_cost += local_cost;
+                bucket_cost[b] = local_cost;
             }
+            f64 total_cost = 0.0;
+            for (int b = 0; b < B; ++b) { total_cost += bucket_cost[b]; }
             return total_cost;
         }
 
