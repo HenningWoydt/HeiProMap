@@ -654,7 +654,11 @@ namespace HeiProMap {
                 if (!all_plans.empty()) {
                     std::sort(all_plans.begin(), all_plans.end(),
                               [](const ScatterPlan &x, const ScatterPlan &y) {
-                                  return x.gain > y.gain;
+                                  // ties broken by (a, b), unique per plan: the order of all_plans depends on the
+                                  // thread schedule of phase 1
+                                  if (x.gain != y.gain) { return x.gain > y.gain; }
+                                  if (x.a != y.a) { return x.a < y.a; }
+                                  return x.b < y.b;
                               });
 
                     f64 total_theoretical_gain = 0.0;
