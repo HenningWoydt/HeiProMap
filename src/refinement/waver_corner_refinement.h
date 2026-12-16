@@ -426,7 +426,11 @@ namespace HeiProMap {
                 if (!all_candidates.empty()) {
                     std::sort(all_candidates.begin(), all_candidates.end(),
                               [](const CandidateMove &x, const CandidateMove &y) {
-                                  return x.delta < y.delta; // smaller delta = larger gain
+                                  // smaller delta = larger gain; ties broken by the vertex (one candidate per vertex),
+                                  // since the order of all_candidates depends on the thread schedule of phase 1
+                                  if (x.delta != y.delta) { return x.delta < y.delta; }
+                                  if (x.u != y.u) { return x.u < y.u; }
+                                  return x.to_pe < y.to_pe;
                               });
 
                     f64 total_theoretical_gain = 0.0;
