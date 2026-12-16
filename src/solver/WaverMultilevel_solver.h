@@ -321,6 +321,7 @@ namespace HeiProMap {
                 WaverCornerRefinement::refine(g, part, ac.k, lmax, ac.waver_corner_refinement_config);
                 load_partition(part);
                 timings.corner_refine_ms += get_milli_seconds(t_corner, get_time_point());
+                trace_hash("after corner");
             }
 
             trace_hash("final");
@@ -368,8 +369,22 @@ namespace HeiProMap {
             }
             u64 hp = 1469598103934665603ULL;
             for (vertex_t u = 0; u < g.n; ++u) { hp = mix(hp, static_cast<u64>(p_manager.partition[u])); }
+            u64 hw = 1469598103934665603ULL;
+            for (partition_t b = 0; b < ac.k; ++b) { hw = mix(hw, static_cast<u64>(p_manager.bweights[b])); }
+            // Boundary manager: the members of every block's boundary list (bv_set) and their order in it (bv_order).
+            u64 hb_set = 1469598103934665603ULL;
+            u64 hb_order = 1469598103934665603ULL;
+            for (partition_t b = 0; b < bv_manager.get_k(); ++b) {
+                u64 members = 0;
+                for (const vertex_t u: bv_manager.boundary(b)) {
+                    members += mix(1469598103934665603ULL, static_cast<u64>(u));
+                    hb_order = mix(hb_order, static_cast<u64>(u));
+                }
+                hb_set = mix(mix(hb_set, static_cast<u64>(bv_manager.size(b))), members);
+            }
             std::cout << "[trace] " << what << " n=" << g.n << " k=" << ac.k << std::hex << " graph=" << hg
-                      << " graph_set=" << hs << " part=" << hp << std::dec << std::endl;
+                      << " graph_set=" << hs << " part=" << hp << " bweights=" << hw << " bv_set=" << hb_set
+                      << " bv_order=" << hb_order << std::dec << std::endl;
         }
 
         // ------------------------------------------------------------------------------------------------
@@ -1775,6 +1790,7 @@ namespace HeiProMap {
 
         // One line per refinement step with --level-stats: what the step did to the mapping, for the analysis of the levels.
         void print_step(const char *what) {
+            trace_hash(std::string("after ") + what);
             if (ac.level_stats) { print_level_stats(what, true); }
         }
 
@@ -1919,7 +1935,9 @@ namespace HeiProMap {
         void settle_level() {
             print_level("after the level change");
             legalize(mappings.size());
+            trace_hash("legalize");
             refinement();
+            trace_hash("refinement");
             print_level("settled");
             dump_partition("k" + std::to_string(ac.k) + "_n" + std::to_string(graphs.back().n) + "_settled");
             // The refinements keep the lower limits only as a limit on what they take from a cell; they can still leave
@@ -1975,9 +1993,15 @@ namespace HeiProMap {
             const auto t_split = get_time_point();
             const std::vector<partition_t> assignment = local_spectral_split(old_partition, coarse_to_fine);
             timings.spectral_ms += get_milli_seconds(t_split, get_time_point());
+            if (ac.trace_hash) {
+                u64 h = 1469598103934665603ULL;
+                for (const partition_t a: assignment) { h = (h ^ static_cast<u64>(a)) * 1099511628211ULL; }
+                std::cout << "[trace] local spectral split assignment=" << std::hex << h << std::dec << std::endl;
+            }
 
             const TopologyUncoarsener::CostParams costs{ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link};
             TopologyUncoarsener(graphs.back(), p_manager, d_oracle, costs, coarse_to_fine).run_from_assignment(assignment);
+            trace_hash("topology uncoarsener");
 
             if (ac.global_split) { try_global_split(); }
             if (ac.intermediate_dreamplace) { try_intermediate_dreamplace(); }
@@ -2838,6 +2862,8 @@ namespace HeiProMap {
             }
 
             const int n_threads = std::max(1, static_cast<int>(ac.threads));
+            // Stage 2: the orientation chosen for every cell of the current color (0: keep), decided before any is applied.
+            std::vector<u8> orient_of(coarse_k, 0);
             #pragma omp parallel num_threads(n_threads)
             {
                 // Stage 1: Spectral placement of every coarse cell (4-color checkerboard, zero data race)
@@ -2878,9 +2904,12 @@ namespace HeiProMap {
                     for (int color = 0; color < 4; ++color) {
                         const auto &cells = color_cells[color];
                         const size_t n_cells = cells.size();
+                        // Decide every cell of this color first, then apply: an edge can reach a cell of the same
+                        // color (two cells away), whose assignment must not change while it is read.
                         #pragma omp for schedule(dynamic, 32)
                         for (size_t ci = 0; ci < n_cells; ++ci) {
                             const partition_t c = cells[ci];
+                            orient_of[c] = 0;
                             const CellRect &cr_info = cell_rect[c];
                             const size_t nv = first[c + 1] - first[c];
                             if (!cr_info.rect_ok || nv < 8) { continue; }
@@ -2924,7 +2953,16 @@ namespace HeiProMap {
                             for (int oi = 1; oi < n_orient; ++oi) {
                                 if (cost[oi] < cost[best_o] - 1e-6) { best_o = oi; }
                             }
+                            orient_of[c] = static_cast<u8>(best_o);
+                        }
+                        // (implicit barrier: all decisions of this color are made)
+                        #pragma omp for schedule(dynamic, 32)
+                        for (size_t ci = 0; ci < n_cells; ++ci) {
+                            const partition_t c = cells[ci];
+                            const int best_o = orient_of[c];
                             if (best_o == 0) { continue; }
+                            const CellRect &cr_info = cell_rect[c];
+                            const size_t r0 = cr_info.row0, c0 = cr_info.col0, hh = cr_info.h, ww = cr_info.w;
                             for (size_t i = first[c]; i < first[c + 1]; ++i) {
                                 const vertex_t u = members[i];
                                 const partition_t au = assignment[u];
@@ -3563,6 +3601,7 @@ namespace HeiProMap {
                                                    ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                    &m_pool());
                     timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
+                    trace_hash("after scatter (pre-chain)");
                 }
                 if (chain_cfg.enabled && (!chain_cfg.finest_topology || d_oracle.depth() == 0)) {
                     auto sp = get_time_point();
@@ -3570,6 +3609,7 @@ namespace HeiProMap {
                                                  ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                  &m_pool());
                     timings.chain_refine_ms += get_milli_seconds(sp, get_time_point());
+                    trace_hash("after chain");
                 }
                 if (split_cfg.enabled) {
                     auto sp = get_time_point();
@@ -3577,6 +3617,7 @@ namespace HeiProMap {
                                                  ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                  &m_pool());
                     timings.split_refine_ms += get_milli_seconds(sp, get_time_point());
+                    trace_hash("after split");
                 }
                 if (scatter_active && (chain_cfg.enabled || split_cfg.enabled)) {
                     auto sp = get_time_point();
@@ -3584,6 +3625,7 @@ namespace HeiProMap {
                                                    ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link,
                                                    &m_pool());
                     timings.scatter_refine_ms += get_milli_seconds(sp, get_time_point());
+                    trace_hash("after scatter (post-chain)");
                 }
                 dump_state("post_group");
                 print_step("group moves");
@@ -3727,11 +3769,13 @@ namespace HeiProMap {
                     auto sp_oe = get_time_point();
                     eliminate_long_messages();
                     timings.outlier_elim_ms += get_milli_seconds(sp_oe, get_time_point());
+                    trace_hash("after outlier elimination");
                 }
                 if (ac.busy_long_swap) {
                     auto sp_bls = get_time_point();
                     targeted_busy_long_swap();
                     timings.busy_long_swap_ms += get_milli_seconds(sp_bls, get_time_point());
+                    trace_hash("after busy long swap");
                 }
             }
 

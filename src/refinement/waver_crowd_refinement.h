@@ -57,6 +57,7 @@ namespace HeiProMap {
         struct CrowdCandidate {
             partition_t from;
             partition_t to;
+            partition_t via = 0; // the other end of the message the group was taken from; (from, via) is unique
             weight_t group_weight;
             int64_t gain; // -best_overlap
             std::vector<vertex_t> group;
@@ -614,7 +615,12 @@ namespace HeiProMap {
                     any = true;
                     bool ok = true;
                     const int64_t d = price_readonly(x, c, weight_to_own, ok);
-                    if (ok && static_cast<f64>(d) < -crowd.min_gain && d < best_overlap) {
+                    if (!ok || static_cast<f64>(d) >= -crowd.min_gain) { continue; }
+                    // Ties (equal overlap) go to the lighter block, then the lower id, not to the first one in the
+                    // quotient row, whose order is not deterministic.
+                    if (best == NO_ID || d < best_overlap
+                        || (d == best_overlap && (pm.bweights[c] < pm.bweights[best]
+                                                  || (pm.bweights[c] == pm.bweights[best] && c < best)))) {
                         best_overlap = d;
                         best = c;
                     }
@@ -623,6 +629,7 @@ namespace HeiProMap {
 
                 cand.from = x;
                 cand.to = best;
+                cand.via = y;
                 cand.group_weight = gw;
                 cand.gain = -best_overlap;
                 cand.group = grp;
@@ -706,8 +713,11 @@ namespace HeiProMap {
 
                 const size_t keep_n = std::max<size_t>(1, static_cast<size_t>(config.top_fraction * static_cast<f64>(messages.size())));
                 if (keep_n < messages.size()) {
+                    // Ties broken by the message (a, b): the gather order depends on the dynamic schedule.
                     std::nth_element(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(keep_n), messages.end(),
-                                     [](const auto &x, const auto &y) { return x.first > y.first; });
+                                     [](const auto &x, const auto &y) {
+                                         return x.first != y.first ? x.first > y.first : x.second < y.second;
+                                     });
                     messages.resize(keep_n);
                 }
 
@@ -756,7 +766,12 @@ namespace HeiProMap {
                 if (!all_candidates.empty()) {
                     std::sort(all_candidates.begin(), all_candidates.end(),
                               [](const CrowdCandidate &x, const CrowdCandidate &y) {
-                                  return x.gain > y.gain;
+                                  // Ties broken by (from, to, via); (from, via) is unique per candidate, since two
+                                  // messages of one block can lead to the same target with different groups. The
+                                  // candidate order depends on the dynamic schedule, the greedy commit on the order.
+                                  if (x.gain != y.gain) { return x.gain > y.gain; }
+                                  if (x.from != y.from) { return x.from < y.from; }
+                                  return x.to != y.to ? x.to < y.to : x.via < y.via;
                               });
 
                     f64 total_theoretical_gain = 0.0;
@@ -806,8 +821,25 @@ namespace HeiProMap {
                 }
 
                 if (config.verbose) {
+                    // Determinism tracing: the candidates in commit order (with their vertex groups, as sets and in
+                    // order) and the partition after the round.
+                    const auto mix = [](u64 h, const u64 x) { return (h ^ x) * 1099511628211ULL; };
+                    u64 h_cand = 1469598103934665603ULL, h_group_set = h_cand, h_group_order = h_cand;
+                    for (const auto &cand : all_candidates) {
+                        h_cand = mix(mix(mix(h_cand, cand.from), cand.to), static_cast<u64>(cand.gain));
+                        u64 members = 0;
+                        for (const vertex_t u : cand.group) {
+                            members += mix(1469598103934665603ULL, u);
+                            h_group_order = mix(h_group_order, u);
+                        }
+                        h_group_set = mix(mix(h_group_set, cand.group.size()), members);
+                    }
+                    u64 h_part = 1469598103934665603ULL;
+                    for (vertex_t u = 0; u < g.n; ++u) { h_part = mix(h_part, p_manager.partition[u]); }
                     std::cout << "[crowd] round " << round << ": " << all_candidates.size() << " candidates, "
-                              << committed << " committed, overlap gain " << round_gain << std::endl;
+                              << committed << " committed, overlap gain " << round_gain << std::hex
+                              << " cand=" << h_cand << " group_set=" << h_group_set << " group_order=" << h_group_order
+                              << " part=" << h_part << std::dec << std::endl;
                 }
 
                 if (committed == 0) { break; }
