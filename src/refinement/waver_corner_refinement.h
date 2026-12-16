@@ -202,8 +202,10 @@ namespace HeiProMap {
                 t_scratch[t].dmsg.assign(K, 0.0);
             }
 
-            f64 current_objective = 0.0;
-            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) reduction(+:current_objective)
+            // The term of every block is summed up in block order afterwards: a reduction would add the partial sums in
+            // the order the threads finish, and the objective sets the thresholds of the moves.
+            std::vector<f64> block_objective(K, 0.0);
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
             for (u32 a = 0; a < K; ++a) {
                 const int tid = omp_get_thread_num();
                 auto &sc = t_scratch[tid];
@@ -241,8 +243,10 @@ namespace HeiProMap {
                 }
                 msgsum[a] = loc_msg;
                 load[a] = compute_load_fn(a);
-                current_objective += omega_fn(a) * powl_fn(load[a]);
+                block_objective[a] = omega_fn(a) * powl_fn(load[a]);
             }
+            f64 current_objective = 0.0;
+            for (u32 a = 0; a < K; ++a) { current_objective += block_objective[a]; }
 
             const auto change_pair = [&](const u32 a, const u32 b, const s64 delta, std::vector<u32> &touched) {
                 const auto ia = std::find(adj[a].begin(), adj[a].end(), b) - adj[a].begin();
