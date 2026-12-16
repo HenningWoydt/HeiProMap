@@ -394,6 +394,13 @@ namespace HeiProMap {
                 mapped_vertices[pos] = u;
             }
 
+            // The atomic fill leaves each bucket in thread-arrival order; the edge insertion below lays out the coarse
+            // neighborhoods in that order, so sort every bucket by fine id to make the coarse graph deterministic.
+            #pragma omp parallel for schedule(static) num_threads(threads)
+            for (vertex_t map_u = 0; map_u < n; ++map_u) {
+                std::sort(mapped_vertices.begin() + cursor[map_u], mapped_vertices.begin() + cursor[map_u + 1]);
+            }
+
             HEIPROMAP_PROFILE_SCOPE("contraction", "CSRGraph", "overest_sizes");
             #pragma omp parallel for schedule(static) num_threads(threads)
             for (vertex_t map_u = 0; map_u < n; ++map_u) {

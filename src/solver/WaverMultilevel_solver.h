@@ -193,6 +193,7 @@ namespace HeiProMap {
             for (u64 level = 0; graphs.back().n > d_oracle.current_k() * ac.initial_c; ++level) {
                 coarsening(level);
                 contraction();
+                trace_hash("contraction level " + std::to_string(level));
                 m_pool().trim();
 
                 if (graphs.back().n == graphs[graphs.size() - 2].n) {
@@ -218,17 +219,21 @@ namespace HeiProMap {
                 for (int trial = 0; trial < N_STARTS; ++trial) {
                     ac.seed = orig_seed + static_cast<u64>(trial);
                     greedy_partitioning();
+                    trace_hash("greedy trial " + std::to_string(trial));
                     if (trial == 0) { print_level("greedy partition"); }
                     spectral_placement();
+                    trace_hash("spectral trial " + std::to_string(trial));
                     if (trial == 0) { print_level("initial partition (greedy / spectral)"); }
                     if (ac.initial_dreamplace) {
                         dreamplace_placement();
                         if (trial == 0) { print_level("initial partition (+ dreamplace)"); }
                     }
                     finish_initial_partition();
+                    trace_hash("finish_initial trial " + std::to_string(trial));
                     const f64 mh = SpectralTracker::message_cost(
                         graphs.back(), p_manager.partition, d_oracle,
                         ac.alpha_end(), ac.beta_end(), ac.alpha_link, ac.beta_link);
+                    if (ac.trace_hash) { std::cout << "[trace] m_hat trial " << trial << " = " << std::hexfloat << mh << std::defaultfloat << std::endl; }
                     if (mh < best_m_hat) {
                         best_m_hat = mh;
                         best_part.assign(p_manager.partition.begin(),
@@ -243,9 +248,12 @@ namespace HeiProMap {
                 recompute_datastructures();
             }
             print_level("coarsest level refined");
+            trace_hash("coarsest selected");
 
-            while (uncoarsen_one_level()) {
+            for (u64 step = 0; uncoarsen_one_level(); ++step) {
+                trace_hash("uncoarsen step " + std::to_string(step));
                 settle_level();
+                trace_hash("settle step " + std::to_string(step));
                 m_pool().trim();
             }
             // Run a 2nd outer refinement pass on the finest level from a fresh snapshot
@@ -315,6 +323,7 @@ namespace HeiProMap {
                 timings.corner_refine_ms += get_milli_seconds(t_corner, get_time_point());
             }
 
+            trace_hash("final");
             std::vector<partition_t> result = snapshot();
 
             const auto ep = std::chrono::high_resolution_clock::now();
@@ -336,6 +345,33 @@ namespace HeiProMap {
         }
 
     private:
+        // ------------------------------------------------------------------------------------------------
+        // determinism tracing (--trace-hash)
+        // ------------------------------------------------------------------------------------------------
+
+        // Prints FNV-1a hashes of the current graph (CSR structure and weights) and of its mapping, so the first
+        // differing line between two runs with the same seed names the phase that diverged. Serial and off by default.
+        void trace_hash(const std::string &what) const {
+            if (!ac.trace_hash) { return; }
+            const auto mix = [](u64 h, const u64 x) { return (h ^ x) * 1099511628211ULL; };
+            const graph_t &g = graphs.back();
+            u64 hg = 1469598103934665603ULL;
+            u64 hs = 1469598103934665603ULL; // ignores the order of the edges within a neighborhood
+            for (vertex_t u = 0; u < g.n; ++u) {
+                hg = mix(hg, static_cast<u64>(g.v_weight(u)));
+                u64 nb_sum = 0;
+                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                    hg = mix(mix(hg, static_cast<u64>(g.edges_v[j])), static_cast<u64>(g.edge_w(j)));
+                    nb_sum += mix(mix(1469598103934665603ULL, static_cast<u64>(g.edges_v[j])), static_cast<u64>(g.edge_w(j)));
+                }
+                hs = mix(mix(hs, static_cast<u64>(g.v_weight(u))), nb_sum);
+            }
+            u64 hp = 1469598103934665603ULL;
+            for (vertex_t u = 0; u < g.n; ++u) { hp = mix(hp, static_cast<u64>(p_manager.partition[u])); }
+            std::cout << "[trace] " << what << " n=" << g.n << " k=" << ac.k << std::hex << " graph=" << hg
+                      << " graph_set=" << hs << " part=" << hp << std::dec << std::endl;
+        }
+
         // ------------------------------------------------------------------------------------------------
         // setup
         // ------------------------------------------------------------------------------------------------
@@ -3687,13 +3723,16 @@ namespace HeiProMap {
             }
 
             if (graphs.size() == 1 && d_oracle.current_W() > 1) {
-                auto sp_oe = get_time_point();
-                eliminate_long_messages();
-                timings.outlier_elim_ms += get_milli_seconds(sp_oe, get_time_point());
-
-                auto sp_bls = get_time_point();
-                targeted_busy_long_swap();
-                timings.busy_long_swap_ms += get_milli_seconds(sp_bls, get_time_point());
+                if (ac.outlier_elimination) {
+                    auto sp_oe = get_time_point();
+                    eliminate_long_messages();
+                    timings.outlier_elim_ms += get_milli_seconds(sp_oe, get_time_point());
+                }
+                if (ac.busy_long_swap) {
+                    auto sp_bls = get_time_point();
+                    targeted_busy_long_swap();
+                    timings.busy_long_swap_ms += get_milli_seconds(sp_bls, get_time_point());
+                }
             }
 
             if (ac.waver_long_message_refinement_config.enabled) {

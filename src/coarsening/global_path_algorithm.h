@@ -328,7 +328,9 @@ namespace HeiProMap {
                 m_thread_infos[i].max_rating = std::numeric_limits<f32>::min();
             }
 
-            #pragma omp parallel for num_threads(m_threads) schedule(guided)
+            // static: each thread always gets the same vertex range, so its edge list (and the tie order of equal
+            // ratings in the sort and merge below) is the same on every run; guided made the matching nondeterministic.
+            #pragma omp parallel for num_threads(m_threads) schedule(static)
             for (vertex_t u = 0; u < g.n; ++u) {
                 u64 thread_id = omp_get_thread_num();
                 weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);

@@ -286,6 +286,9 @@ namespace HeiProMap {
             {"--intermediate-dreamplace", "", "Multilevel mode: at intermediate topology splits, run DREAMPlace electrostatic placement as competing placement candidate (0/1).", "0", "", false},
             {"--terminal-propagation", "", "Multilevel mode: when a coarse PE is split, pull the placement of its vertices towards their neighbors in the neighboring cells (0/1).", "", "", false},
             {"--split-refine-passes", "", "Multilevel mode: right after a coarse PE is split into its child cells, its vertices move between them for up to this many passes while that lowers the message cost, before the next PE is split (0: off).", "0", "", false},
+            {"--outlier-elimination", "", "Multilevel mode: on the finest level, eliminate the longest messages (outlier elimination) (0/1, default 1).", "1", "", false},
+            {"--busy-long-swap", "", "Multilevel mode: on the finest level, run the targeted swaps of long messages at the busiest PEs (busy long swap) (0/1, default 1).", "1", "", false},
+            {"--trace-hash", "", "Multilevel mode: print a hash of each coarse graph and of the mapping after every phase, to find where two runs with the same seed diverge (0/1, default 0).", "0", "", false},
             {"--split-kway", "", "Multilevel mode: the local split of a coarse PE cuts its vertices into one block per child cell with KaMinPar (minimum edge cut) and maps the blocks 1-1 onto the child cells by message cost, including the edges to the outside neighbors, instead of the spectral placement (0/1).", "0", "", false},
             {"--split-partitioner", "", "With --split-kway: the partitioner of the local split: kaminpar, kaffpa-strong or kaffpa-eco.", "kaminpar", "", false},
             {"--fixed-split", "", "Multilevel mode: the local spectral split places the vertices of a coarse PE with the neighbors outside it held fixed at their positions (harmonic coordinates, cut by recursive bisection) instead of the eigenvectors of the cell alone (0/1).", "", "", false},
@@ -360,6 +363,9 @@ namespace HeiProMap {
         bool global_split = false;         // multilevel: a global spectral placement competes with the local splits
         bool intermediate_dreamplace = false; // multilevel: DREAMPlace competes at intermediate topology splits
         u64 split_refine_passes = 0;       // multilevel: passes of vertex moves over the child cells right after a coarse PE is split
+        bool outlier_elimination = true;   // multilevel: eliminate the longest messages on the finest level
+        bool busy_long_swap = true;        // multilevel: targeted long-message swaps at the busiest PEs on the finest level
+        bool trace_hash = false;           // multilevel: print graph/mapping hashes after every phase (determinism debugging)
         std::string split_partitioner = "kaminpar";
         bool split_kway = false;           // multilevel: the local split is a k-way partition and a 1-1 mapping
         bool fixed_split = false;          // multilevel: the split of a coarse cell is computed with the outside neighbors fixed
@@ -885,6 +891,9 @@ namespace HeiProMap {
             if (is_set("--global-split")) global_split = std::stoull(get("--global-split")) != 0;
             if (is_set("--intermediate-dreamplace")) intermediate_dreamplace = std::stoull(get("--intermediate-dreamplace")) != 0;
             if (is_set("--split-refine-passes")) split_refine_passes = std::stoull(get("--split-refine-passes"));
+            if (is_set("--outlier-elimination")) outlier_elimination = std::stoull(get("--outlier-elimination")) != 0;
+            if (is_set("--busy-long-swap")) busy_long_swap = std::stoull(get("--busy-long-swap")) != 0;
+            if (is_set("--trace-hash")) trace_hash = std::stoull(get("--trace-hash")) != 0;
             if (is_set("--split-partitioner")) {
                 split_partitioner = get("--split-partitioner");
                 if (split_partitioner != "kaminpar" && split_partitioner != "kaffpa-strong" && split_partitioner != "kaffpa-eco") {
