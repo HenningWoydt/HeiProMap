@@ -2657,12 +2657,16 @@ namespace HeiProMap {
                                const size_t nv, const std::vector<partition_t> &old_partition,
                                const std::vector<f64> &centre_row, const std::vector<f64> &centre_col,
                                const size_t fine_w, const u64 inv_fine_w,
-                               std::vector<partition_t> &assignment, SplitRefineScratch &sc) const {
+                               std::vector<partition_t> &assignment, SplitRefineScratch &sc,
+                               const std::vector<partition_t> *snapshot = nullptr) const {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSolver", "refine_split_cell");
             const graph_t &g = graphs.back();
             constexpr u64 kCoarse = 1ULL << 31; // keys at or above this are coarse PEs that are not split yet
+            // Vertices outside the cell are read from the snapshot if one is given: cells refined at the same time
+            // write their own vertices, so their live assignment would depend on the thread schedule.
             const auto key_of = [&](const vertex_t v) -> u64 {
-                return assignment[v] != NO_ID ? static_cast<u64>(assignment[v]) : kCoarse + old_partition[v];
+                const std::vector<partition_t> &src = (snapshot && old_partition[v] != c) ? *snapshot : assignment;
+                return src[v] != NO_ID ? static_cast<u64>(src[v]) : kCoarse + old_partition[v];
             };
             const auto row_col_of = [&](const u64 key, f64 &r, f64 &col) {
                 if (key >= kCoarse) {
@@ -2864,6 +2868,8 @@ namespace HeiProMap {
             const int n_threads = std::max(1, static_cast<int>(ac.threads));
             // Stage 2: the orientation chosen for every cell of the current color (0: keep), decided before any is applied.
             std::vector<u8> orient_of(coarse_k, 0);
+            // Stage 3: the assignment at the start of the current color (see there).
+            std::vector<partition_t> split_snapshot(ac.split_refine_passes > 0 ? g.n : 0);
             #pragma omp parallel num_threads(n_threads)
             {
                 // Stage 1: Spectral placement of every coarse cell (4-color checkerboard, zero data race)
@@ -2991,6 +2997,10 @@ namespace HeiProMap {
                     for (int color = 0; color < 4; ++color) {
                         const auto &cells = color_cells[color];
                         const size_t n_cells = cells.size();
+                        // The assignment at the start of the color (the barrier of the previous loop has passed): the
+                        // cells of one color read each other's vertices from it, not from the live assignment.
+                        #pragma omp for schedule(static)
+                        for (vertex_t v = 0; v < g.n; ++v) { split_snapshot[v] = assignment[v]; }
                         #pragma omp for schedule(dynamic, 32)
                         for (size_t ci = 0; ci < n_cells; ++ci) {
                             const partition_t c = cells[ci];
@@ -2998,7 +3008,7 @@ namespace HeiProMap {
                             const size_t nv = first[c + 1] - first[c];
                             if (nv < 8 || !cell_rect[c].rect_ok) { continue; }
                             refine_split_cell(c, children, &members[first[c]], nv, old_partition, centre_row, centre_col,
-                                              fine_w, inv_fine_w, assignment, split_sc);
+                                              fine_w, inv_fine_w, assignment, split_sc, &split_snapshot);
                         }
                     }
                 }
