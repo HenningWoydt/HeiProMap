@@ -495,6 +495,7 @@ namespace HeiProMap {
             u32 e_off;
             u32 e_len;
             int tid;
+            partition_t via = 0; // the quotient neighbour B whose sender group this is: (from, via) is unique
         };
 
         template<typename DistanceOracleT>
@@ -993,6 +994,7 @@ namespace HeiProMap {
                             cand.e_off = static_cast<u32>(sc.cand_exts.size());
                             cand.e_len = static_cast<u32>(sc.ext_neighbors.size());
                             cand.tid = tid;
+                            cand.via = B;
                             for (const u32 vi : group) { sc.cand_verts.push_back(bnd_ptr[vi]); }
                             sc.cand_exts.insert(sc.cand_exts.end(), sc.ext_neighbors.begin(), sc.ext_neighbors.end());
                             sc.local_moves.push_back(cand);
@@ -1024,8 +1026,15 @@ namespace HeiProMap {
                         order[i] = {all_candidates[i].gain, static_cast<u32>(i)};
                         total_theoretical_gain += all_candidates[i].gain;
                     }
-                    auto cmp_ord = [](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
-                        return a.first > b.first;
+                    // Ties broken by (from, to, via), unique per candidate: the order of all_candidates depends on the
+                    // thread schedule of phase 1, so without it the commit order varies from run to run.
+                    auto cmp_ord = [&all_candidates](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
+                        if (a.first != b.first) { return a.first > b.first; }
+                        const CandidateGroupMove &x = all_candidates[a.second];
+                        const CandidateGroupMove &y = all_candidates[b.second];
+                        if (x.from != y.from) { return x.from < y.from; }
+                        if (x.to != y.to) { return x.to < y.to; }
+                        return x.via < y.via;
                     };
                     if (n_threads > 1 && total_cand_count >= 16384) {
                         const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
