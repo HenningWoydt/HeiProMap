@@ -4001,6 +4001,11 @@ namespace HeiProMap {
 
             // the coarsening respects the partition: only vertices of one PE are matched
             recompute_datastructures();
+            // solve() resets the matcher after the main coarsening to free its memory: set it up again for this one
+            if (ac.coarsening_algorithm_id == COARSENING_ALG_GLOBAL_PATHS) {
+                gpa_matcher.initialize(graphs.back().n, graphs.back().m, ac.k, ac.threads, random_engine,
+                                       ac.global_path_algorithm_config);
+            }
             for (u64 level = 0; graphs.back().n > d_oracle.current_k() * ac.vcycle_c; ++level) {
                 coarsening(level);
                 contraction();
@@ -4010,6 +4015,8 @@ namespace HeiProMap {
                     break;
                 }
             }
+            gpa_matcher = GlobalPathAlgorithmMatcher();
+            m_pool().trim(0);
 
             finish_initial_partition();
             while (!mappings.empty()) {
