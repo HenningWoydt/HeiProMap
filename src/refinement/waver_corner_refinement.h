@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
-#include <unordered_map>
 #include <vector>
 #include <omp.h>
 
