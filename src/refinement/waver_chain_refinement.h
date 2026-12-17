@@ -485,7 +485,8 @@ namespace HeiProMap {
                 return false;
             }
 
-            // Fast two-pointer exact delta using quotient.neighbors_const + reciprocal grid_xy
+            // Grid coordinates of the current topology level, set by init_fast_grid(). fast_delta below computes the
+            // exact delta with a two-pointer pass over quotient.neighbors_const.
             GridIndex ce_grid;
 
             f64 fast_delta(const partition_t A, const partition_t C, Candidate &cand) const {
@@ -675,7 +676,7 @@ namespace HeiProMap {
                 return false;
             }
 
-            // Fast reciprocal for grid division (same as GridDistanceOracle)
+            // Grid coordinates of the current topology level, set in the constructor.
             GridIndex grid;
 
             // Reusable scratch vectors (zero per-call heap allocations)
