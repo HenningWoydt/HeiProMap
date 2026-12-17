@@ -124,8 +124,8 @@ namespace HeiProMap {
             }
 
         private:
-            // A chain that starts by splitting the sender group of a towards b among several blocks. Returns like
-            // try_chain.
+            // A chain that starts by splitting the sender group of a towards b among several blocks. Returns 0 if there
+            // is nothing to try, 1 if the chain was kept and -1 if it was undone.
             int try_split(const partition_t a, const partition_t b, f64 &total) {
                 Candidate whole;
                 collect_group(a, b, whole.group);

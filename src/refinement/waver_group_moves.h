@@ -81,7 +81,7 @@ namespace HeiProMap {
                   alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link),
                   pool(t_pool),
                   in_group(t_pool), locked(t_pool), tmp_weight(t_pool), tmp_seen(t_pool),
-                  gw_weight(t_pool), gw_stamp(t_pool), cache_weight(t_pool), slot_of(t_pool) {
+                  gw_weight(t_pool), gw_stamp(t_pool), slot_of(t_pool) {
                 k = pm.get_k();
                 quotient.initialize(g, pm, bv, k);
                 in_group.initialize(g.n, 0);
@@ -90,7 +90,6 @@ namespace HeiProMap {
                 tmp_seen.initialize(k, 0);
                 gw_weight.initialize(k, 0);
                 gw_stamp.initialize(k, 0);
-                cache_weight.initialize(k, 0);
                 slot_of.initialize(k, -1);
             }
 
@@ -101,7 +100,6 @@ namespace HeiProMap {
                 tmp_seen.free_memory();
                 gw_weight.free_memory();
                 gw_stamp.free_memory();
-                cache_weight.free_memory();
                 slot_of.free_memory();
             }
 
@@ -127,11 +125,7 @@ namespace HeiProMap {
             AlignedArray<weight_t> gw_weight;   // scratch of group_weights(): block -> weight of the group
             AlignedArray<u32> gw_stamp;         // scratch of group_weights(): last vertex counted per block
             u32 gw_clock = 0;
-            // The sender-group weights of one block, valid until a chain is kept (see weight_for()).
-            AlignedArray<weight_t> cache_weight;
-            std::vector<partition_t> cache_blocks;
-            partition_t cache_block = NO_ID;
-            u64 cache_epoch = 0, epoch = 1;
+            u64 epoch = 1;
             Ext ext_sorted;                // scratch of deltas()
             std::vector<char> vanishes;    // scratch of deltas()
             std::vector<partition_t> ext_x, ext_y; // scratch of deltas()
@@ -183,23 +177,6 @@ namespace HeiProMap {
                         gw_weight[e] += g.v_weight(u);
                     }
                 }
-            }
-
-            // The weight of the sender group of x towards e, from a table of all groups of x that is kept until a chain is
-            // committed (the moves of a chain that is undone leave the partition as it was). Saves collecting a group
-            // for the pairs that cannot be moved anyway.
-            weight_t weight_for(const partition_t x, const partition_t e) {
-                if (cache_block != x || cache_epoch != epoch) {
-                    for (const partition_t b: cache_blocks) { cache_weight[b] = 0; }
-                    group_weights(x, cache_blocks);
-                    for (const partition_t b: cache_blocks) {
-                        cache_weight[b] = gw_weight[b];
-                        gw_weight[b] = 0;
-                    }
-                    cache_block = x;
-                    cache_epoch = epoch;
-                }
-                return cache_weight[e];
             }
 
             // The weight of the group, its edge weight to every other block, and to the vertices of x outside it.

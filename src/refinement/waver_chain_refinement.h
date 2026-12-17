@@ -113,7 +113,7 @@ namespace HeiProMap {
         class ChainEngine : public Base::Engine<DistanceOracleT> {
             using E = Base::Engine<DistanceOracleT>;
             using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked; using E::target_deltas;
-            using E::weight_for; using E::collect_group; using E::measure; using E::targets_of; using E::deltas;
+            using E::collect_group; using E::measure; using E::targets_of; using E::deltas;
             using E::apply; using E::eject; using E::finish; using E::alpha_end; using E::beta_end;
             const WaverChainRefinementConfiguration &cfg;
 
@@ -129,67 +129,8 @@ namespace HeiProMap {
                         MemoryPool *t_pool = nullptr)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
-            bool can_resolve(const partition_t a, const partition_t c, const weight_t group_weight) {
-                const weight_t over = pm.bweights[c] + group_weight - pm.get_lmax(c);
-                if (over <= 0) { return true; }
-                if (cfg.max_depth < 2) { return false; }
-                if (cfg.max_depth > 2) { return true; }
-                const auto room = [&](const partition_t t) {
-                    const weight_t w = t == a ? pm.bweights[a] - group_weight : pm.bweights[t];
-                    return pm.get_lmax(t) - w;
-                };
-                for (const auto &he: quotient.neighbors(c)) {
-                    const partition_t e = he.target;
-                    if (e != c && room(e) >= over) { return true; }
-                    for (const auto &hn: quotient.neighbors(e)) {
-                        if (hn.target != c && room(hn.target) >= over) { return true; }
-                    }
-                }
-                return false;
-            }
-
 
             auto &get_quotient() { return quotient; }
-
-            // Evaluates the chain from a towards b like try_chain, but always leaves the state untouched.
-            // Returns true and fills `out` if the chain would be kept.
-            bool speculate_chain(const partition_t a, const partition_t b, SpecChain &out) {
-                const weight_t group_weight = weight_for(a, b);
-                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return false; }
-                collect_group(a, b, spec_first.group);
-                if (spec_first.group.empty()) { return false; }
-                measure(a, spec_first);
-                targets_of(a, b, spec_targets);
-                partition_t best_c = NO_ID;
-                f64 best_delta = cfg.min_gain;
-                deltas(a, spec_targets, spec_first, target_deltas);
-                for (size_t t = 0; t < spec_targets.size(); ++t) {
-                    if (target_deltas[t] > best_delta) { best_delta = target_deltas[t]; best_c = spec_targets[t]; }
-                }
-                if (best_c == NO_ID || !can_resolve(a, best_c, spec_first.weight)) { return false; }
-                spec_chain.clear();
-                f64 total = best_delta;
-                apply(spec_first, a, best_c);
-                for (const vertex_t u: spec_first.group) { locked[u] = 1; }
-                spec_chain.push_back(Move{spec_first.group, a, best_c});
-                partition_t cur = best_c;
-                bool resolved = pm.bweights[cur] <= pm.get_lmax(cur);
-                for (u64 depth = 1; !resolved && depth < cfg.max_depth; ++depth) {
-                    const bool last = depth + 1 == cfg.max_depth;
-                    if (!eject(cur, last, spec_chain, total, cur, cfg.partial)) { break; }
-                    resolved = pm.bweights[cur] <= pm.get_lmax(cur);
-                }
-                const bool keep = resolved && total > cfg.min_gain;
-                if (keep) {
-                    out.moves.clear();
-                    for (const Move &m : spec_chain) {
-                        out.moves.push_back(SpecMove{m.group, m.from, m.to, 0, 0, 0});
-                    }
-                    out.gain = total; out.a = a; out.b = b; out.tid = -1;
-                }
-                finish(spec_chain, false, total, cfg.min_gain); // unlocks and undoes everything
-                return keep;
-            }
 
             // Re-applies a speculative chain on this (primary) engine; keeps it only if still valid and profitable.
             // diagnostics: [reason][touched_before]; reason 0 kept, 1 vertex moved, 2 lmin, 3 capacity, 4 gain too low
@@ -631,13 +572,6 @@ namespace HeiProMap {
                 return RowSpan{base_q.row_begin(x), base_q.row_size(x)};
             }
 
-            inline weight_t q_weight(const partition_t x, const partition_t y) const {
-                const RowSpan row = q_neighbors(x);
-                const Entry *it = std::lower_bound(row.begin(), row.end(), y,
-                                                   [](const Entry &e, const partition_t t) { return e.target < t; });
-                return it != row.end() && it->target == y ? it->weight : 0;
-            }
-
             std::vector<Entry> &q_mut_row(const partition_t x) {
                 for (size_t i = 0; i < n_mod_rows; ++i) {
                     if (mod_rows[i].first == x) { return mod_rows[i].second; }
@@ -701,88 +635,6 @@ namespace HeiProMap {
                 delta_bw.clear();
                 n_mod_rows = 0;
                 n_moved_from = 0;
-            }
-
-            // Collect sender groups ONLY for the pre-filtered sorted `nbrs` list in ONE pass over bv(x) with prefetching.
-            void collect_groups_for_nbrs(const partition_t x,
-                                         const std::vector<partition_t> &nbrs,
-                                         std::vector<std::vector<vertex_t> > &groups,
-                                         std::vector<weight_t> &weights) {
-                const size_t nn = nbrs.size();
-                if (groups.size() < nn) { groups.resize(nn); }
-                for (size_t i = 0; i < nn; ++i) { groups[i].clear(); }
-                weights.assign(nn, 0);
-                if (nn == 0) { return; }
-
-                const bool check_lock = has_moved_from(x);
-                const vertex_t *bptr = nullptr;
-                size_t nb = 0;
-                if (flat_bv && !check_lock) {
-                    bptr = flat_bv->begin(x);
-                    nb = flat_bv->size(x);
-                } else {
-                    ej_bnd_verts.clear();
-                    if (flat_bv) {
-                        const vertex_t *fp = flat_bv->begin(x);
-                        const size_t fn = flat_bv->size(x);
-                        for (size_t i = 0; i < fn; ++i) {
-                            if (!is_locked(fp[i])) { ej_bnd_verts.push_back(fp[i]); }
-                        }
-                    } else {
-                        for (const vertex_t u : bv.boundary(x)) {
-                            if (check_lock && is_locked(u)) { continue; }
-                            ej_bnd_verts.push_back(u);
-                        }
-                    }
-                    bptr = ej_bnd_verts.data();
-                    nb = ej_bnd_verts.size();
-                }
-                for (size_t bi = 0; bi < nb; ++bi) {
-                    if (bi + 6 < nb) { __builtin_prefetch(&g.neighborhoods[bptr[bi + 6]]); }
-                    if (bi + 3 < nb) { __builtin_prefetch(&g.edges_v[g.neighborhoods[bptr[bi + 3]]]); }
-                    if (bi + 1 < nb) {
-                        const vertex_t pu = bptr[bi + 1];
-                        for (size_t pj = g.neighborhoods[pu]; pj < g.neighborhoods[pu + 1]; ++pj) {
-                            __builtin_prefetch(&base_pm[g.edges_v[pj]]);
-                        }
-                    }
-                    const vertex_t u = bptr[bi];
-                    const weight_t uw = g.v_weight(u);
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const partition_t d = part_of(g.edges_v[j]);
-                        if (d == x) { continue; }
-                        size_t slot = nn;
-                        if (nn <= 16) {
-                            for (size_t s = 0; s < nn; ++s) {
-                                if (nbrs[s] == d) { slot = s; break; }
-                            }
-                        } else {
-                            const auto it = std::lower_bound(nbrs.begin(), nbrs.end(), d);
-                            if (it != nbrs.end() && *it == d) {
-                                slot = static_cast<size_t>(it - nbrs.begin());
-                            }
-                        }
-                        if (slot < nn) {
-                            auto &grp = groups[slot];
-                            if (grp.empty() || grp.back() != u) {
-                                grp.push_back(u);
-                                weights[slot] += uw;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Collect all sender groups S_{x, e} and their weights in ONE pass over bv(x).
-            void collect_all_groups(const partition_t x,
-                                    std::vector<partition_t> &nbrs,
-                                    std::vector<std::vector<vertex_t> > &groups,
-                                    std::vector<weight_t> &weights) {
-                const auto &row = q_neighbors(x);
-                const size_t nn = row.size();
-                nbrs.resize(nn);
-                for (size_t i = 0; i < nn; ++i) { nbrs[i] = row[i].target; }
-                collect_groups_for_nbrs(x, nbrs, groups, weights);
             }
 
             void collect_group(const partition_t x, const partition_t e, std::vector<vertex_t> &out) const {

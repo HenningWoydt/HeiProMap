@@ -77,7 +77,7 @@ namespace HeiProMap {
         class ScatterEngine : public Base::Engine<DistanceOracleT> {
             using E = Base::Engine<DistanceOracleT>;
             using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked;
-            using E::weight_for; using E::collect_group; using E::measure; using E::targets_of;
+            using E::collect_group; using E::measure; using E::targets_of;
             using E::delta; using E::apply; using E::finish;
             const WaverScatterRefinementConfiguration &cfg;
 
