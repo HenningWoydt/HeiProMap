@@ -429,7 +429,7 @@ namespace HeiProMap {
             WaverRegionLoad local_tracker;
             WaverRegionLoad &tracker;
             std::vector<char> in_set_mark;
-            std::vector<typename WaverMessageRefinement::QuotientRows::RowSnapshot> snapshot_buf;
+            std::vector<typename WaverQuotientRows::RowSnapshot> snapshot_buf;
 
 
             f64 load(const partition_t x) {

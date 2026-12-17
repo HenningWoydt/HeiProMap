@@ -26,7 +26,7 @@
 
 // Group moves (Waver). The engine shared by the refinements that move sender groups: the sender group S_AB is the
 // set of vertices of block A with an edge to block B, and it makes up the single coalesced message A -> B. The engine
-// keeps the quotient rows of the partition (WaverMessageRefinement::QuotientRows) and offers what such a refinement
+// keeps the quotient rows of the partition (WaverQuotientRows) and offers what such a refinement
 // needs: collecting and measuring a group, the cost change of moving it to one or many blocks, applying a move,
 // undoing it, a chain of moves that is kept or undone as a whole (finish), and the ejection of a group out of an
 // overloaded block (eject). The chain, scatter and split refinements, and the busy, cycle and crowd refinements, derive
@@ -54,7 +54,7 @@ namespace HeiProMap {
         using graph_t = CSRGraph;
         using p_manager_t = PartitionManager;
         using bv_manager_t = BoundaryVertexManager;
-        using Quotient = WaverMessageRefinement::QuotientRows;
+        using Quotient = WaverQuotientRows;
         using Ext = std::vector<std::pair<partition_t, weight_t> >;
 
         struct Move {
