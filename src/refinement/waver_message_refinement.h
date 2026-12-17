@@ -645,7 +645,7 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "iteration");
                 any_move = false;
                 const auto iter_start = clock::now();
-                u64 n_pairs = 0, n_no_move = 0, n_scans = 0, n_empty = 0, n_no_room = 0, n_evaluated = 0, n_cands = 0, n_moves = 0;
+                u64 n_moves = 0;
 
                 bool has_slack = false;
                 for (partition_t C = 0; C < k && !has_slack; ++C) {
@@ -670,7 +670,7 @@ namespace HeiProMap {
                 if (iter > 0) { bv_manager.build_flat_view(flat_bv, n_threads); }
                 quotient.build_flat_view(flat_q, n_threads);
                 build_block_rooms(block_room, p_manager, flat_q, n_threads);
-                #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads) reduction(+:n_pairs, n_no_move, n_scans, n_no_room, n_evaluated, n_cands)
+                #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads)
                 for (partition_t A = 0; A < k; ++A) {
                     const weight_t bw_A = p_manager.bweights[A];
                     const weight_t lmin_A = p_manager.get_lmin(A);
@@ -696,14 +696,9 @@ namespace HeiProMap {
                     sc.active_targets.clear();
                     for (size_t s = 0; s < r_sz; ++s) {
                         const partition_t B = row_A[s].target;
-                        if (iter == 0 || touched_prev[A] || near_touched[B]) {
-                            ++n_pairs;
-                            if (may_move(B)) {
-                                sc.slot_active[s] = 1;
-                                sc.active_targets.emplace_back(B, static_cast<int32_t>(s));
-                            } else {
-                                ++n_no_move;
-                            }
+                        if ((iter == 0 || touched_prev[A] || near_touched[B]) && may_move(B)) {
+                            sc.slot_active[s] = 1;
+                            sc.active_targets.emplace_back(B, static_cast<int32_t>(s));
                         }
                     }
                     const size_t n_act = sc.active_targets.size();
@@ -712,7 +707,6 @@ namespace HeiProMap {
                     for (size_t a_i = 0; a_i < n_act; ++a_i) { sc.groups[sc.active_targets[a_i].second].clear(); }
 
                     // Single DRAM pass over flat_bv(A): zero linked-list pointer chasing!
-                    ++n_scans;
                     const vertex_t *bnd_ptr = flat_bv.begin(A);
                     const size_t nb = flat_bv.size(A);
                     if (nb == 0) { continue; }
@@ -796,11 +790,7 @@ namespace HeiProMap {
                             for (const u32 vi : group) { group_weight += sc.bnd_vweight[vi]; }
                         }
 
-                        if (bw_A - group_weight < lmin_A || max_room_for(B) < group_weight) {
-                            ++n_no_room;
-                            continue;
-                        }
-                        ++n_evaluated;
+                        if (bw_A - group_weight < lmin_A || max_room_for(B) < group_weight) { continue; }
                         if (!row_coords_ready) {
                             grid.xy(A, ax, ay);
                             sc.row_x.resize(r_sz);
@@ -896,7 +886,6 @@ namespace HeiProMap {
 
                         auto try_candidate = [&](const partition_t C) {
                             if (C == A || block_room[C].self < group_weight) { return; }
-                            ++n_cands;
 
                             partition_t cx, cy;
                             grid.xy(C, cx, cy);
