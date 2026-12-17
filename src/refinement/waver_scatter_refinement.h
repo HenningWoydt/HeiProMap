@@ -78,7 +78,7 @@ namespace HeiProMap {
             using E = Base::Engine<DistanceOracleT>;
             using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked;
             using E::weight_for; using E::collect_group; using E::measure; using E::targets_of;
-            using E::compute_affinity; using E::delta; using E::apply; using E::finish;
+            using E::delta; using E::apply; using E::finish;
             const WaverScatterRefinementConfiguration &cfg;
 
         public:
@@ -104,81 +104,6 @@ namespace HeiProMap {
                 f64 gain = 0.0;
                 std::vector<ScatterPart> parts;
             };
-
-            // Speculatively evaluate a scatter of S_ab across b and quotient neighbors of b without modifying partition state.
-            bool speculate_scatter(const partition_t a, const partition_t b, ScatterPlan &plan) {
-                const weight_t group_weight = weight_for(a, b);
-                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return false; }
-                std::vector<partition_t> targets;
-                targets_of(a, b, targets);
-                const size_t nt = targets.size();
-                std::vector<weight_t> room(nt);
-                weight_t total_room = 0;
-                for (size_t t = 0; t < nt; ++t) {
-                    room[t] = std::max<weight_t>(0, pm.get_lmax(targets[t]) - pm.bweights[targets[t]]);
-                    total_room += room[t];
-                }
-                if (total_room < group_weight) { return false; }
-                Candidate whole;
-                collect_group(a, b, whole.group);
-                if (whole.group.empty()) { return false; }
-                measure(a, whole);
-                const size_t nv = whole.group.size();
-
-                std::vector<f64> affinity;
-                compute_affinity(whole.group, targets, affinity);
-
-                std::vector<f64> best_affinity(nv, 0.0);
-                for (size_t i = 0; i < nv; ++i) {
-                    for (size_t t = 0; t < nt; ++t) { best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]); }
-                }
-                std::vector<size_t> order(nv);
-                for (size_t i = 0; i < nv; ++i) { order[i] = i; }
-                std::stable_sort(order.begin(), order.end(),
-                                 [&](const size_t x, const size_t y) { return best_affinity[x] > best_affinity[y]; });
-
-                std::vector<std::vector<vertex_t>> parts(nt);
-                for (const size_t i: order) {
-                    const weight_t vw = g.v_weight(whole.group[i]);
-                    size_t best = nt;
-                    for (size_t t = 0; t < nt; ++t) {
-                        if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
-                        if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
-                    }
-                    if (best == nt) { return false; }
-                    room[best] -= vw;
-                    parts[best].push_back(whole.group[i]);
-                }
-
-                // Measure parts and compute net delta
-                plan.a = a;
-                plan.b = b;
-                plan.total_weight = group_weight;
-                plan.gain = 0.0;
-                plan.parts.clear();
-
-                for (size_t t = 0; t < nt; ++t) {
-                    if (parts[t].empty()) { continue; }
-                    Candidate part;
-                    part.group = std::move(parts[t]);
-                    measure(a, part);
-                    const f64 d = delta(a, targets[t], part);
-                    plan.gain += d;
-                    // Apply to thread-local quotient copy for exact sequential delta pricing of parts
-                    quotient.apply_group_move(a, targets[t], part.ext, part.weight_to_own);
-                    plan.parts.push_back(ScatterPart{targets[t], std::move(part.group), std::move(part.ext), part.weight_to_own, part.weight});
-                }
-
-                // Rollback the thread-local quotient changes
-                for (size_t i = plan.parts.size(); i-- > 0;) {
-                    Candidate undo_c;
-                    undo_c.group = plan.parts[i].vertices;
-                    measure(plan.parts[i].to, undo_c);
-                    quotient.apply_group_move(plan.parts[i].to, a, undo_c.ext, undo_c.weight_to_own);
-                }
-
-                return (plan.gain > cfg.min_gain);
-            }
 
             auto &get_quotient() { return quotient; }
 

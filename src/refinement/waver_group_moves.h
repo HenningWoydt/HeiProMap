@@ -108,13 +108,6 @@ namespace HeiProMap {
             // Without the boundary vertex manager moves only touch the (thread-local) partition manager.
             void set_use_bv(const bool v) { use_bv = v; }
 
-            // Forget all cached rows (after the partition was changed from outside).
-            void reset_quotient() {
-                quotient.initialize(g, pm, bv, k);
-                cache_block = NO_ID;
-                ++epoch;
-            }
-
         protected:
             graph_t &g;
             p_manager_t &pm;
@@ -372,23 +365,6 @@ namespace HeiProMap {
                 if (resolved && total > min_gain) { return 1; }
                 for (size_t i = chain.size(); i-- > 0;) { undo(chain[i]); }
                 return -1;
-            }
-
-            // The edge weight of every vertex of a group to every block in targets (row i of the result is vertex i).
-            void compute_affinity(const std::vector<vertex_t> &group, const std::vector<partition_t> &targets,
-                                  std::vector<f64> &affinity) {
-                const size_t nt = targets.size();
-                for (size_t i = 0; i < nt; ++i) { slot_of[targets[i]] = static_cast<int32_t>(i); }
-                affinity.assign(group.size() * nt, 0.0);
-                for (size_t i = 0; i < group.size(); ++i) {
-                    const vertex_t u = group[i];
-                    f64 *row = &affinity[i * nt];
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const int32_t s = slot_of[pm[g.edges_v[j]]];
-                        if (s >= 0) { row[s] += static_cast<f64>(g.edge_w(j)); }
-                    }
-                }
-                for (size_t i = 0; i < nt; ++i) { slot_of[targets[i]] = -1; }
             }
 
             // Moves a sender group out of the overloaded block cur, so that cur is within its limit again. The group
