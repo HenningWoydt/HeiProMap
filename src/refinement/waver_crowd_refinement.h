@@ -14,6 +14,7 @@
 #include <vector>
 #include <omp.h>
 
+#include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 #include "waver_group_moves.h"
 #include "waver_region_load.h"
@@ -83,6 +84,7 @@ namespace HeiProMap {
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool),
                   crowd(t_crowd) {
                 W = static_cast<int64_t>(t_oracle.current_W());
+                grid = GridIndex(static_cast<u64>(W));
                 H = (static_cast<int64_t>(this->k) + W - 1) / W;
                 cover.assign(static_cast<size_t>(W * H), 0);
             }
@@ -98,10 +100,12 @@ namespace HeiProMap {
                 std::vector<int64_t> diff(W1 * H1, 0);
                 const partition_t k = this->k;
                 for (partition_t a = 0; a < k; ++a) {
-                    const int64_t ax = static_cast<int64_t>(a) % W, ay = static_cast<int64_t>(a) / W;
+                    int64_t ax, ay;
+                    grid.xy(a, ax, ay);
                     for (const auto &he: quotient.neighbors(a)) {
                         if (a >= he.target) { continue; }
-                        const int64_t bx = static_cast<int64_t>(he.target) % W, by = static_cast<int64_t>(he.target) / W;
+                        int64_t bx, by;
+                        grid.xy(he.target, bx, by);
                         const size_t x0 = static_cast<size_t>(std::min(ax, bx));
                         const size_t x1 = static_cast<size_t>(std::max(ax, bx));
                         const size_t y0 = static_cast<size_t>(std::min(ay, by));
@@ -276,6 +280,7 @@ namespace HeiProMap {
         private:
             const WaverCrowdRefinementConfiguration &crowd;
             int64_t W = 1, H = 1;
+            GridIndex grid;
             std::vector<int64_t> cover;
             size_t degree_cap = 0;
 
@@ -284,8 +289,9 @@ namespace HeiProMap {
             };
 
             Box box_of(const partition_t p, const partition_t q) const {
-                const int64_t px = static_cast<int64_t>(p) % W, py = static_cast<int64_t>(p) / W;
-                const int64_t qx = static_cast<int64_t>(q) % W, qy = static_cast<int64_t>(q) / W;
+                int64_t px, py, qx, qy;
+                grid.xy(p, px, py);
+                grid.xy(q, qx, qy);
                 return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
             }
 
@@ -429,6 +435,7 @@ namespace HeiProMap {
             int64_t W;
             size_t W1;
             size_t degree_cap;
+            GridIndex grid;
 
             struct Box { int64_t x0, x1, y0, y1; };
             struct AppliedBox { Box b; int sign; };
@@ -442,8 +449,9 @@ namespace HeiProMap {
             std::vector<std::pair<partition_t, int>> degree_change;
 
             inline Box box_of(const partition_t p, const partition_t q) const {
-                const int64_t px = static_cast<int64_t>(p) % W, py = static_cast<int64_t>(p) / W;
-                const int64_t qx = static_cast<int64_t>(q) % W, qy = static_cast<int64_t>(q) / W;
+                int64_t px, py, qx, qy;
+                grid.xy(p, px, py);
+                grid.xy(q, qx, qy);
                 return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
             }
 
@@ -543,7 +551,7 @@ namespace HeiProMap {
                         const WaverCrowdRefinementConfiguration &t_crowd,
                         const int64_t t_W, const size_t t_cap)
                 : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), cover_ps(t_ps), crowd(t_crowd),
-                  W(t_W), W1(static_cast<size_t>(t_W + 1)), degree_cap(t_cap) {}
+                  W(t_W), W1(static_cast<size_t>(t_W + 1)), degree_cap(t_cap), grid(static_cast<u64>(t_W)) {}
 
             bool speculate_move(const partition_t x, const partition_t y, CrowdCandidate &cand) {
                 grp.clear();
@@ -662,6 +670,7 @@ namespace HeiProMap {
 
             const int64_t W = engine.grid_W();
             const size_t W1 = static_cast<size_t>(W + 1);
+            const GridIndex grid(static_cast<u64>(W));
             std::vector<int64_t> cover_ps;
             std::vector<std::vector<CrowdCandidate>> thread_candidates(n_threads);
             std::vector<u32> block_touched_stamp(K, 0);
@@ -684,10 +693,12 @@ namespace HeiProMap {
                     for (u32 a = 0; a < K; ++a) {
                         const auto &row = shared_q.neighbors_const(a);
                         if (row.size() > max_degree) { max_degree = row.size(); }
-                        const int64_t ax = static_cast<int64_t>(a) % W, ay = static_cast<int64_t>(a) / W;
+                        int64_t ax, ay;
+                        grid.xy(a, ax, ay);
                         for (const auto &he : row) {
                             if (a >= he.target) { continue; }
-                            const int64_t bx = static_cast<int64_t>(he.target) % W, by = static_cast<int64_t>(he.target) / W;
+                            int64_t bx, by;
+                            grid.xy(he.target, bx, by);
                             const size_t x0 = static_cast<size_t>(std::min(ax, bx));
                             const size_t x1 = static_cast<size_t>(std::max(ax, bx));
                             const size_t y0 = static_cast<size_t>(std::min(ay, by));
