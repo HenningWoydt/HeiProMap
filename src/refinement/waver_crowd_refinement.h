@@ -158,24 +158,6 @@ namespace HeiProMap {
 
             void set_degree_cap(size_t cap) { degree_cap = cap; }
 
-            // Find all quotient messages with their crowd score
-            void gather_messages(std::vector<std::pair<f64, std::pair<partition_t, partition_t>>> &messages,
-                                 size_t &max_degree, f64 &cover_sum, f64 &crowd_sum) {
-                const partition_t k = this->k;
-                max_degree = 0;
-                cover_sum = 0.0;
-                crowd_sum = 0.0;
-                for (partition_t a = 0; a < k; ++a) {
-                    max_degree = std::max(max_degree, quotient.neighbors(a).size());
-                    for (const auto &he: quotient.neighbors(a)) {
-                        if (a >= he.target) { continue; }
-                        const f64 c = crowd_of(a, he.target);
-                        messages.push_back({c, {a, he.target}});
-                        crowd_sum += c;
-                        cover_sum += static_cast<f64>(area_of(a, he.target));
-                    }
-                }
-            }
 
             // Speculatively evaluate move of sender group from x towards y
             bool speculate_move(const partition_t x, const partition_t y, CrowdCandidate &cand) {
@@ -233,50 +215,6 @@ namespace HeiProMap {
                 return d;
             }
 
-            void run() {
-                init_cover();
-                const partition_t k = this->k;
-                for (u64 round = 0; round < crowd.max_rounds; ++round) {
-                    std::vector<std::pair<f64, std::pair<partition_t, partition_t>>> messages;
-                    size_t max_degree = 0;
-                    f64 cover_sum = 0.0, crowd_sum = 0.0;
-                    gather_messages(messages, max_degree, cover_sum, crowd_sum);
-                    if (messages.empty()) { return; }
-                    std::sort(messages.begin(), messages.end(),
-                              [](const auto &x, const auto &y) { return x.first > y.first; });
-                    messages.resize(std::max<size_t>(1, static_cast<size_t>(crowd.top_fraction *
-                                                                            static_cast<f64>(messages.size()))));
-                    degree_cap = max_degree;
-
-                    u64 tried = 0, kept = 0;
-                    f64 gain = 0.0;
-                    for (const auto &[c, ab]: messages) {
-                        const auto [a, b] = ab;
-                        if (quotient.weight(a, b) == 0) { continue; }
-                        for (int side = 0; side < 2; ++side) {
-                            f64 g_gain = 0.0;
-                            const int r = try_move(side == 0 ? a : b, side == 0 ? b : a, g_gain);
-                            if (r == 0) { continue; }
-                            ++tried;
-                            if (r > 0) {
-                                ++kept;
-                                gain += g_gain;
-                                break;
-                            }
-                        }
-                    }
-                    if (crowd.verbose) {
-                        std::cout << "[crowd] round " << round << ": " << messages.size() << " of "
-                                  << static_cast<size_t>(messages.size() / std::max(crowd.top_fraction, 1e-9))
-                                  << " messages, mean crowd " << crowd_sum / static_cast<f64>(messages.size() /
-                                      std::max(crowd.top_fraction, 1e-9))
-                                  << ", total area " << cover_sum << ", " << tried << " moves tried, " << kept
-                                  << " kept, overlap gain " << gain << std::endl;
-                    }
-                    if (kept == 0) { break; }
-                }
-            }
-
         private:
             const WaverCrowdRefinementConfiguration &crowd;
             int64_t W = 1, H = 1;
@@ -295,20 +233,7 @@ namespace HeiProMap {
                 return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
             }
 
-            int64_t area_of(const partition_t p, const partition_t q) const {
-                const Box b = box_of(p, q);
-                return (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1);
-            }
 
-            // The mean cover inside the box of a message.
-            f64 crowd_of(const partition_t p, const partition_t q) const {
-                const Box b = box_of(p, q);
-                int64_t sum = 0;
-                for (int64_t y = b.y0; y <= b.y1; ++y) {
-                    for (int64_t x = b.x0; x <= b.x1; ++x) { sum += cover[static_cast<size_t>(y * W + x)]; }
-                }
-                return static_cast<f64>(sum) / static_cast<f64>((b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1));
-            }
 
             // Adds (+1) or removes (-1) the box of a message and returns the change of the sum of squared covers.
             int64_t change_box(const partition_t p, const partition_t q, const int sign) {
@@ -411,15 +336,6 @@ namespace HeiProMap {
                 applied.clear();
             }
 
-            // Moves the sender group of x towards y (to y or a neighbor of y) if that lowers the overlap sum.
-            // Returns 0 if there is nothing to try, +1 if a move was kept, -1 if moves were tried and none kept.
-            int try_move(const partition_t x, const partition_t y, f64 &gain) {
-                CrowdCandidate cand;
-                if (!speculate_move(x, y, cand)) { return 0; }
-                const int64_t d = commit_move(cand);
-                gain = -static_cast<f64>(d);
-                return 1;
-            }
         };
 
         // Lightweight thread-local worker (~4 KB) for O(1) prefix-sum crowd pricing.
@@ -653,13 +569,6 @@ namespace HeiProMap {
                            MemoryPool *pool = nullptr, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverCrowdRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
-            if (n_threads <= 1) {
-                CrowdEngine<DistanceOracleT> seq_engine(g, p_manager, bv_manager, d_oracle, config,
-                                                        alpha_end, beta_end, alpha_link, beta_link, pool);
-                seq_engine.set_ext_tracker(ext_tracker);
-                seq_engine.run();
-                return;
-            }
 
             const u32 K = p_manager.get_k();
             {
