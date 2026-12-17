@@ -95,13 +95,6 @@ namespace HeiProMap {
             int tid = -1;
         };
 
-        struct BlockRoom {
-            weight_t self = 0;
-            weight_t max1 = 0;
-            weight_t max2 = 0;
-            partition_t id1 = NO_ID;
-        };
-
         struct DeltaMove {
             vertex_t u;
             weight_t w;
@@ -438,7 +431,7 @@ namespace HeiProMap {
             const bv_manager_t &bv;
             const bv_manager_t::FlatView *flat_bv;
             const FlatView &base_q;
-            const std::vector<BlockRoom> *base_room;
+            const std::vector<WaverBlockRoom> *base_room;
             const char *touched_filter = nullptr;
             const DistanceOracleT &oracle;
             const WaverChainRefinementConfiguration &cfg;
@@ -990,7 +983,7 @@ namespace HeiProMap {
                     for (const auto &he : q_neighbors(c)) {
                         const partition_t e = he.target;
                         if (e == c) { continue; }
-                        const BlockRoom &br = (*base_room)[e];
+                        const WaverBlockRoom &br = (*base_room)[e];
                         const weight_t r_nbr = (br.id1 != c) ? br.max1 : br.max2;
                         if (br.self >= over || r_nbr >= over) { return true; }
                     }
@@ -1040,7 +1033,7 @@ namespace HeiProMap {
                     if (last) {
                         bool ok = false;
                         if (base_room && !check_delta && !has_mod_row(e)) {
-                            const BlockRoom &br = (*base_room)[e];
+                            const WaverBlockRoom &br = (*base_room)[e];
                             const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
                             ok = (br.self >= over || r_nbr >= over);
                         } else {
@@ -1180,7 +1173,7 @@ namespace HeiProMap {
                         if (need_fit) {
                             bool room = false;
                             if (base_room && max_delta_room < group_weight && !has_mod_row(e)) {
-                                const BlockRoom &br = (*base_room)[e];
+                                const WaverBlockRoom &br = (*base_room)[e];
                                 const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
                                 room = (br.self >= group_weight || r_nbr >= group_weight);
                             } else {
@@ -1384,7 +1377,7 @@ namespace HeiProMap {
                        const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl,
                        std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
                        const int t_tid = -1,
-                       const std::vector<BlockRoom> *t_room = nullptr,
+                       const std::vector<WaverBlockRoom> *t_room = nullptr,
                        const bv_manager_t::FlatView *t_flat_bv = nullptr,
                        const char *t_touched = nullptr)
                 : g(t_g), base_pm(t_pm), bv(t_bv), flat_bv(t_flat_bv), base_q(t_q), base_room(t_room), touched_filter(t_touched), oracle(t_oracle), cfg(t_cfg),
@@ -1692,7 +1685,7 @@ namespace HeiProMap {
             f64 first_gain = 0.0;
             std::vector<std::vector<SpecChain> > found(n_threads);
             std::vector<std::vector<std::pair<partition_t, weight_t> > > t_exts(n_threads);
-            std::vector<BlockRoom> block_room(K);
+            std::vector<WaverBlockRoom> block_room(K);
             std::vector<u32> wave_stamp(K, 0);
             u32 wave_epoch = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
