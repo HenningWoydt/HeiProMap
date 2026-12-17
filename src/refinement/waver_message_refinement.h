@@ -350,60 +350,81 @@ namespace HeiProMap {
                            const f64 beta_end,
                            const f64 alpha_link,
                            const f64 beta_link,
-                           MemoryPool *pool = nullptr) {
+                           MemoryPool * /*pool*/ = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
-            refine_parallel(g, p_manager, bv_manager, d_oracle, config,
-                            alpha_end, beta_end, alpha_link, beta_link, n_threads, pool);
+            {
+                WaverMessageRefinement r(g, p_manager, bv_manager, d_oracle.current_W(), config,
+                                         alpha_end, beta_end, alpha_link, beta_link, n_threads);
+                r.run();
+            }
+            if (p_manager.get_k() >= 65536) { malloc_trim(0); }
         }
 
     private:
-        template<typename DistanceOracleT>
-        static void refine_parallel(graph_t &g,
-                                    p_manager_t &p_manager,
-                                    bv_manager_t &bv_manager,
-                                    const DistanceOracleT &d_oracle,
-                                    const WaverMessageRefinementConfiguration &config,
-                                    const f64 alpha_end,
-                                    const f64 beta_end,
-                                    const f64 alpha_link,
-                                    const f64 beta_link,
-                                    const int n_threads,
-                                    MemoryPool * /*pool*/ = nullptr) {
-            const partition_t k = p_manager.get_k();
+        graph_t &g;
+        p_manager_t &p_manager;
+        bv_manager_t &bv_manager;
+        const WaverMessageRefinementConfiguration &config;
+        const f64 alpha_end;
+        const f64 beta_end;
+        const f64 alpha_link;
+        const f64 beta_link;
+        const int n_threads;
+        const partition_t k;
+        const weight_t min_vw; // the smallest vertex weight
+        const GridIndex grid;
+        const bool can_prune_ub; // all cost weights are >= 0, so a bound on the gain can end an evaluation early
 
+        WaverQuotientRows quotient;
+        bv_manager_t::FlatView flat_bv;
+        WaverQuotientRows::FlatView flat_q;
+        std::vector<WaverMessageThreadScratch> t_sc;
+        std::vector<u64> last_touched;
+        std::vector<char> touched_prev;
+        std::vector<char> near_touched;
+        std::vector<u64> block_mod_stamp;
+        u64 wave_stamp_epoch = 0;
+        std::vector<WaverBlockRoom> block_room;
+        std::vector<u32> wave_batch;
+        std::vector<u32> conflict_queue;
+
+        // Builds the quotient rows of all blocks.
+        WaverMessageRefinement(graph_t &t_g,
+                               p_manager_t &t_p_manager,
+                               bv_manager_t &t_bv_manager,
+                               const u64 grid_width,
+                               const WaverMessageRefinementConfiguration &t_config,
+                               const f64 t_alpha_end,
+                               const f64 t_beta_end,
+                               const f64 t_alpha_link,
+                               const f64 t_beta_link,
+                               const int t_n_threads)
+            : g(t_g), p_manager(t_p_manager), bv_manager(t_bv_manager), config(t_config),
+              alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link),
+              n_threads(t_n_threads), k(t_p_manager.get_k()), min_vw(min_vertex_weight(t_g, t_n_threads)),
+              grid(grid_width),
+              can_prune_ub(t_alpha_end >= 0.0 && t_alpha_link >= 0.0 && t_beta_end >= 0.0 && t_beta_link >= 0.0),
+              t_sc(t_n_threads), last_touched(k, 0), touched_prev(k, 0), near_touched(k, 0), block_mod_stamp(k, 0),
+              block_room(k) {
+            quotient.initialize(g, p_manager, bv_manager, k);
+            bv_manager.build_flat_view(flat_bv, n_threads);
+
+            // Pre-build all quotient rows in parallel using flat_bv (chases linked list only ONCE for iter 0!)
+            quotient.build_all_parallel(n_threads, &flat_bv);
+        }
+
+        static weight_t min_vertex_weight(const graph_t &g, const int n_threads) {
             weight_t min_vw = 1;
             if (!g.uniform_v_weights && g.n > 0) {
                 min_vw = g.v_weight(0);
                 #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(min:min_vw) if(g.n >= 16384)
                 for (vertex_t u = 1; u < g.n; ++u) { min_vw = std::min(min_vw, g.v_weight(u)); }
             }
+            return min_vw;
+        }
 
-            {
-            WaverQuotientRows quotient;
-            quotient.initialize(g, p_manager, bv_manager, k);
-            bv_manager_t::FlatView flat_bv;
-            bv_manager.build_flat_view(flat_bv, n_threads);
-
-            // Pre-build all quotient rows in parallel using flat_bv (chases linked list only ONCE for iter 0!)
-            quotient.build_all_parallel(n_threads, &flat_bv);
-
-            std::vector<WaverMessageThreadScratch> t_sc(n_threads);
-            std::vector<std::pair<partition_t, weight_t>> commit_ext_buf;
-
-            const GridIndex grid(d_oracle.current_W());
-
-            std::vector<u64> last_touched(k, 0);
-            std::vector<char> touched_prev(k, 0);
-            std::vector<char> near_touched(k, 0);
-            std::vector<u64> block_mod_stamp(k, 0);
-            u64 wave_stamp_epoch = 0;
-            std::vector<WaverBlockRoom> block_room(k);
-            typename WaverQuotientRows::FlatView flat_q;
-            std::vector<u32> wave_batch;
-            std::vector<u32> conflict_queue;
-            const bool can_prune_ub = (alpha_end >= 0.0 && alpha_link >= 0.0 && beta_end >= 0.0 && beta_link >= 0.0);
-
+        void run() {
             using clock = std::chrono::steady_clock;
             const auto since = [](const clock::time_point t) {
                 return std::chrono::duration<f64, std::milli>(clock::now() - t).count();
@@ -1041,8 +1062,6 @@ namespace HeiProMap {
                               << ", committed moves " << n_moves << std::endl;
                 }
             }
-            }
-            if (k >= 65536) { malloc_trim(0); }
         }
 
     };
