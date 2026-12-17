@@ -48,6 +48,7 @@
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../utility/aligned_array.h"
+#include "../utility/grid_utils.h"
 #include "../utility/memory_pool.h"
 #include "../utility/profiler.h"
 
@@ -562,20 +563,7 @@ namespace HeiProMap {
             std::vector<ThreadScratch> t_sc(n_threads);
             std::vector<std::pair<partition_t, weight_t>> commit_ext_buf;
 
-            const partition_t grid_W = d_oracle.current_W();
-            const u64 grid_inv_W = (grid_W >= 2)
-                                       ? static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(grid_W) - 1) /
-                                                          static_cast<__uint128_t>(grid_W))
-                                       : 0;
-            auto grid_xy = [grid_W, grid_inv_W](const partition_t id, partition_t &x, partition_t &y) {
-                if (__builtin_expect(grid_W >= 2 && static_cast<u64>(id) < (u64{1} << 32), 1)) {
-                    y = static_cast<partition_t>((static_cast<__uint128_t>(id) * grid_inv_W) >> 64);
-                    x = id - y * grid_W;
-                } else {
-                    y = id / grid_W;
-                    x = id - y * grid_W;
-                }
-            };
+            const GridIndex grid(d_oracle.current_W());
             auto grid_dist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
                 return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
             };
@@ -787,12 +775,12 @@ namespace HeiProMap {
                         }
                         ++n_evaluated;
                         if (!row_coords_ready) {
-                            grid_xy(A, ax, ay);
+                            grid.xy(A, ax, ay);
                             sc.row_x.resize(r_sz);
                             sc.row_y.resize(r_sz);
                             sc.row_h.resize(r_sz);
                             for (size_t s = 0; s < r_sz; ++s) {
-                                grid_xy(row_A[s].target, sc.row_x[s], sc.row_y[s]);
+                                grid.xy(row_A[s].target, sc.row_x[s], sc.row_y[s]);
                                 sc.row_h[s] = grid_dist(ax, ay, sc.row_x[s], sc.row_y[s]);
                             }
                             sc.slot_w.assign(r_sz, 0);
@@ -884,7 +872,7 @@ namespace HeiProMap {
                             ++n_cands;
 
                             partition_t cx, cy;
-                            grid_xy(C, cx, cy);
+                            grid.xy(C, cx, cy);
                             weight_t w_C = 0;
                             bool c_in_ext = false;
                             bool pair_A_C_removed = false;
@@ -1132,8 +1120,8 @@ namespace HeiProMap {
                                              const std::pair<partition_t, weight_t> *e_ptr, const u32 e_len,
                                              const weight_t w_to_A) -> f64 {
                         partition_t ax, ay, cx, cy;
-                        grid_xy(A, ax, ay);
-                        grid_xy(C, cx, cy);
+                        grid.xy(A, ax, ay);
+                        grid.xy(C, cx, cy);
                         const auto &row_A = quotient.neighbors_const(A);
                         const auto &row_C = quotient.neighbors_const(C);
                         const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
@@ -1145,7 +1133,7 @@ namespace HeiProMap {
                             const partition_t D = e_ptr[ei].first;
                             const weight_t w = e_ptr[ei].second;
                             partition_t dx, dy;
-                            grid_xy(D, dx, dy);
+                            grid.xy(D, dx, dy);
                             const f64 h_ad = grid_dist(ax, ay, dx, dy);
                             while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                             const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
