@@ -388,6 +388,7 @@ namespace HeiProMap {
         std::vector<WaverBlockRoom> block_room;
         std::vector<u32> wave_batch;
         std::vector<u32> conflict_queue;
+        std::vector<WaverMessageCandidate> all_candidates; // the candidates of the current iteration
 
         // Builds the quotient rows of all blocks.
         WaverMessageRefinement(graph_t &t_g,
@@ -422,6 +423,215 @@ namespace HeiProMap {
                 for (vertex_t u = 1; u < g.n; ++u) { min_vw = std::min(min_vw, g.v_weight(u)); }
             }
             return min_vw;
+        }
+
+        // Moves the candidates found by the threads into all_candidates.
+        void gather_candidates() {
+            all_candidates.clear();
+            size_t total_cand_count = 0;
+            for (int t = 0; t < n_threads; ++t) {
+                total_cand_count += t_sc[t].local_moves.size();
+            }
+            all_candidates.reserve(total_cand_count);
+            for (int t = 0; t < n_threads; ++t) {
+                all_candidates.insert(all_candidates.end(),
+                                      t_sc[t].local_moves.begin(),
+                                      t_sc[t].local_moves.end());
+                t_sc[t].local_moves.clear();
+            }
+        }
+
+        // The (gain, index) pairs of all_candidates, best gain first. total_theoretical_gain: the sum of all gains.
+        std::vector<std::pair<f64, u32>> sort_candidates(f64 &total_theoretical_gain) const {
+            const size_t total_cand_count = all_candidates.size();
+            std::vector<std::pair<f64, u32>> order(total_cand_count);
+            total_theoretical_gain = 0.0;
+            #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:total_theoretical_gain) if(total_cand_count >= 16384)
+            for (size_t i = 0; i < total_cand_count; ++i) {
+                order[i] = {all_candidates[i].gain, static_cast<u32>(i)};
+                total_theoretical_gain += all_candidates[i].gain;
+            }
+            // Ties broken by (from, to, via), unique per candidate: the order of all_candidates depends on the
+            // thread schedule of phase 1, so without it the commit order varies from run to run.
+            auto cmp_ord = [this](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
+                if (a.first != b.first) { return a.first > b.first; }
+                const WaverMessageCandidate &x = all_candidates[a.second];
+                const WaverMessageCandidate &y = all_candidates[b.second];
+                if (x.from != y.from) { return x.from < y.from; }
+                if (x.to != y.to) { return x.to < y.to; }
+                return x.via < y.via;
+            };
+            if (n_threads > 1 && total_cand_count >= 16384) {
+                const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
+                for (int t = 0; t < n_threads; ++t) {
+                    const size_t lo = static_cast<size_t>(t) * chunk;
+                    const size_t hi = std::min(total_cand_count, lo + chunk);
+                    if (lo < hi) { std::sort(order.begin() + lo, order.begin() + hi, cmp_ord); }
+                }
+                std::vector<std::pair<f64, u32>> tmp(total_cand_count);
+                size_t width = chunk;
+                while (width < total_cand_count) {
+                    const size_t num_pairs = (total_cand_count + 2 * width - 1) / (2 * width);
+                    #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(num_pairs)))
+                    for (size_t p = 0; p < num_pairs; ++p) {
+                        const size_t lo = p * 2 * width;
+                        const size_t mid = std::min(total_cand_count, lo + width);
+                        const size_t hi = std::min(total_cand_count, lo + 2 * width);
+                        std::merge(order.begin() + lo, order.begin() + mid,
+                                   order.begin() + mid, order.begin() + hi,
+                                   tmp.begin() + lo, cmp_ord);
+                    }
+                    order.swap(tmp);
+                    width *= 2;
+                }
+            } else {
+                std::sort(order.begin(), order.end(), cmp_ord);
+            }
+            return order;
+        }
+
+        // Claims the blocks of a candidate (from, to and its external blocks) for the wave with stamp epoch, if none of
+        // them is claimed yet, and marks them touched in touch_epoch. A candidate that cannot be claimed still claims
+        // from and to, so that no later candidate of the wave moves into or out of them.
+        bool claim(const WaverMessageCandidate &cand, const u64 epoch, const u64 touch_epoch) {
+            const partition_t A = cand.from;
+            const partition_t C = cand.to;
+            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+            bool conflict = (block_mod_stamp[A] == epoch) || (block_mod_stamp[C] == epoch);
+            if (!conflict) {
+                for (u32 ei = 0; ei < cand.e_len; ++ei) {
+                    if (block_mod_stamp[e_ptr[ei].first] == epoch) {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (!conflict) {
+                block_mod_stamp[A] = block_mod_stamp[C] = epoch;
+                last_touched[A] = last_touched[C] = touch_epoch;
+                for (u32 ei = 0; ei < cand.e_len; ++ei) {
+                    const partition_t D = e_ptr[ei].first;
+                    block_mod_stamp[D] = epoch;
+                    last_touched[D] = touch_epoch;
+                }
+                return true;
+            }
+            block_mod_stamp[A] = block_mod_stamp[C] = epoch;
+            return false;
+        }
+
+        // Goes through the candidates by gain (up to the gain cutoff): those whose blocks can be claimed form the first
+        // wave (wave_batch), the others go to conflict_queue.
+        void select_first_wave(const std::vector<std::pair<f64, u32>> &order, const f64 total_theoretical_gain,
+                               const u64 touch_epoch) {
+            const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
+            f64 remaining_theoretical_gain = total_theoretical_gain;
+            const u64 mod_epoch = ++wave_stamp_epoch;
+            wave_batch.clear();
+            conflict_queue.clear();
+            for (const auto &[g_val, ci] : order) {
+                if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
+                    break;
+                }
+                remaining_theoretical_gain -= g_val;
+                if (claim(all_candidates[ci], mod_epoch, touch_epoch)) {
+                    wave_batch.push_back(static_cast<u32>(ci));
+                } else {
+                    conflict_queue.push_back(static_cast<u32>(ci));
+                }
+            }
+        }
+
+        // Moves the group of a candidate and updates the quotient rows.
+        void apply_candidate(const WaverMessageCandidate &cand) {
+            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
+            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+            for (u32 vi = 0; vi < cand.v_len; ++vi) {
+                const vertex_t u = v_ptr[vi];
+                apply_move(g, bv_manager, p_manager, u, g.v_weight(u), cand.from, cand.to);
+            }
+            quotient.apply_group_move(cand.from, cand.to, e_ptr, cand.e_len, cand.weight_to_from);
+        }
+
+        // Applies the candidates of wave_batch, in parallel if there are at least min_parallel of them (their blocks
+        // are disjoint). Returns the number of moves.
+        u64 apply_wave(const size_t min_parallel) {
+            const size_t wb_sz = wave_batch.size();
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(wb_sz >= min_parallel && n_threads > 1)
+            for (size_t wi = 0; wi < wb_sz; ++wi) {
+                apply_candidate(all_candidates[wave_batch[wi]]);
+            }
+            return wb_sz;
+        }
+
+        // Whether a candidate can still be applied on the current partition: both blocks keep their bounds, the group
+        // is still in its block and the exact gain is above kMinGain.
+        bool still_improves(const WaverMessageCandidate &cand) const {
+            const partition_t A = cand.from;
+            const partition_t C = cand.to;
+            if (p_manager.bweights[A] - cand.group_weight < p_manager.get_lmin(A)) { return false; }
+            if (p_manager.bweights[C] + cand.group_weight > p_manager.get_lmax(C)) { return false; }
+            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
+            for (u32 vi = 0; vi < cand.v_len; ++vi) {
+                if (p_manager[v_ptr[vi]] != A) { return false; }
+            }
+            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+            return exact_group_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from, quotient, grid,
+                                     alpha_end, beta_end, alpha_link, beta_link) > kMinGain;
+        }
+
+        // Up to 3 more parallel waves over conflict_queue: the candidates that still improve are rechecked in parallel,
+        // then claimed and applied as in the first wave. Returns the number of moves.
+        u64 recheck_waves(const u64 touch_epoch) {
+            u64 n_moves = 0;
+            std::vector<char> cq_valid;
+            std::vector<u32> next_cq;
+            for (int wave = 0; wave < 3 && conflict_queue.size() >= 1024 && n_threads > 1; ++wave) {
+                const size_t cq_sz = conflict_queue.size();
+                cq_valid.assign(cq_sz, 0);
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                for (size_t qi = 0; qi < cq_sz; ++qi) {
+                    if (still_improves(all_candidates[conflict_queue[qi]])) { cq_valid[qi] = 1; }
+                }
+
+                const u64 wave_epoch = ++wave_stamp_epoch;
+                wave_batch.clear();
+                next_cq.clear();
+                for (size_t qi = 0; qi < cq_sz; ++qi) {
+                    if (!cq_valid[qi]) { continue; }
+                    const u32 ci = conflict_queue[qi];
+                    if (claim(all_candidates[ci], wave_epoch, touch_epoch)) {
+                        wave_batch.push_back(ci);
+                    } else {
+                        next_cq.push_back(ci);
+                    }
+                }
+                if (wave_batch.empty()) {
+                    conflict_queue.swap(next_cq);
+                    break;
+                }
+                n_moves += apply_wave(256);
+                conflict_queue.swap(next_cq);
+            }
+            return n_moves;
+        }
+
+        // Rechecks and applies the rest of conflict_queue one by one. Returns the number of moves.
+        u64 commit_tail(const u64 touch_epoch) {
+            u64 n_moves = 0;
+            for (const u32 ci : conflict_queue) {
+                const auto &cand = all_candidates[ci];
+                if (!still_improves(cand)) { continue; }
+                ++n_moves;
+                apply_candidate(cand);
+                const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
+                last_touched[cand.from] = last_touched[cand.to] = touch_epoch;
+                for (u32 ei = 0; ei < cand.e_len; ++ei) {
+                    last_touched[e_ptr[ei].first] = touch_epoch;
+                }
+            }
+            return n_moves;
         }
 
         void run() {
@@ -811,242 +1021,15 @@ namespace HeiProMap {
                 // Phase 2: Parallel sort of lightweight (gain, index) pairs, then multi-wave parallel commit
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase2");
                 const auto t_p2_start = clock::now();
-                std::vector<WaverMessageCandidate> all_candidates;
-                size_t total_cand_count = 0;
-                for (int t = 0; t < n_threads; ++t) {
-                    total_cand_count += t_sc[t].local_moves.size();
-                }
-                if (total_cand_count > 0) {
-                    all_candidates.reserve(total_cand_count);
-                    for (int t = 0; t < n_threads; ++t) {
-                        all_candidates.insert(all_candidates.end(),
-                                              t_sc[t].local_moves.begin(),
-                                              t_sc[t].local_moves.end());
-                        t_sc[t].local_moves.clear();
-                    }
-                    std::vector<std::pair<f64, u32>> order(total_cand_count);
+                gather_candidates();
+                if (!all_candidates.empty()) {
                     f64 total_theoretical_gain = 0.0;
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:total_theoretical_gain) if(total_cand_count >= 16384)
-                    for (size_t i = 0; i < total_cand_count; ++i) {
-                        order[i] = {all_candidates[i].gain, static_cast<u32>(i)};
-                        total_theoretical_gain += all_candidates[i].gain;
-                    }
-                    // Ties broken by (from, to, via), unique per candidate: the order of all_candidates depends on the
-                    // thread schedule of phase 1, so without it the commit order varies from run to run.
-                    auto cmp_ord = [&all_candidates](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
-                        if (a.first != b.first) { return a.first > b.first; }
-                        const WaverMessageCandidate &x = all_candidates[a.second];
-                        const WaverMessageCandidate &y = all_candidates[b.second];
-                        if (x.from != y.from) { return x.from < y.from; }
-                        if (x.to != y.to) { return x.to < y.to; }
-                        return x.via < y.via;
-                    };
-                    if (n_threads > 1 && total_cand_count >= 16384) {
-                        const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
-                        #pragma omp parallel for schedule(static) num_threads(n_threads)
-                        for (int t = 0; t < n_threads; ++t) {
-                            const size_t lo = static_cast<size_t>(t) * chunk;
-                            const size_t hi = std::min(total_cand_count, lo + chunk);
-                            if (lo < hi) { std::sort(order.begin() + lo, order.begin() + hi, cmp_ord); }
-                        }
-                        std::vector<std::pair<f64, u32>> tmp(total_cand_count);
-                        size_t width = chunk;
-                        while (width < total_cand_count) {
-                            const size_t num_pairs = (total_cand_count + 2 * width - 1) / (2 * width);
-                            #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(num_pairs)))
-                            for (size_t p = 0; p < num_pairs; ++p) {
-                                const size_t lo = p * 2 * width;
-                                const size_t mid = std::min(total_cand_count, lo + width);
-                                const size_t hi = std::min(total_cand_count, lo + 2 * width);
-                                std::merge(order.begin() + lo, order.begin() + mid,
-                                           order.begin() + mid, order.begin() + hi,
-                                           tmp.begin() + lo, cmp_ord);
-                            }
-                            order.swap(tmp);
-                            width *= 2;
-                        }
-                    } else {
-                        std::sort(order.begin(), order.end(), cmp_ord);
-                    }
-
-                    const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
-                    f64 remaining_theoretical_gain = total_theoretical_gain;
-
-                    // Track which blocks had a move committed in this phase (reused monotonic stamp)
-                    const u64 mod_epoch = ++wave_stamp_epoch;
+                    const std::vector<std::pair<f64, u32>> order = sort_candidates(total_theoretical_gain);
                     const u64 touch_epoch = iter + 1;
-                    wave_batch.clear();
-                    conflict_queue.clear();
-
-                    // Partition candidates up to cutoff into a conflict-free parallel wave + serial conflict tail
-                    for (const auto &[g_val, ci] : order) {
-                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
-                            break;
-                        }
-                        const auto &cand = all_candidates[ci];
-                        remaining_theoretical_gain -= g_val;
-
-                        const partition_t A = cand.from;
-                        const partition_t C = cand.to;
-                        const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-
-                        bool conflict = (block_mod_stamp[A] == mod_epoch) || (block_mod_stamp[C] == mod_epoch);
-                        if (!conflict) {
-                            for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                                if (block_mod_stamp[e_ptr[ei].first] == mod_epoch) {
-                                    conflict = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!conflict) {
-                            block_mod_stamp[A] = block_mod_stamp[C] = mod_epoch;
-                            last_touched[A] = last_touched[C] = touch_epoch;
-                            for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                                const partition_t D = e_ptr[ei].first;
-                                block_mod_stamp[D] = mod_epoch;
-                                last_touched[D] = touch_epoch;
-                            }
-                            wave_batch.push_back(static_cast<u32>(ci));
-                        } else {
-                            block_mod_stamp[A] = block_mod_stamp[C] = mod_epoch;
-                            conflict_queue.push_back(static_cast<u32>(ci));
-                        }
-                    }
-
-                    // Execute conflict-free wave in parallel (disjoint {A, C} U ext -> 100% thread-safe)
-                    const size_t wb_sz = wave_batch.size();
-                    n_moves += wb_sz;
-                    #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(wb_sz >= 512 && n_threads > 1)
-                    for (size_t wi = 0; wi < wb_sz; ++wi) {
-                        const auto &cand = all_candidates[wave_batch[wi]];
-                        const partition_t A = cand.from;
-                        const partition_t C = cand.to;
-                        const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
-                        const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-                        for (u32 vi = 0; vi < cand.v_len; ++vi) {
-                            const vertex_t u = v_ptr[vi];
-                            apply_move(g, bv_manager, p_manager, u, g.v_weight(u), A, C);
-                        }
-                        quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
-                    }
-
-
-                    // Multi-wave parallel recheck + commit for conflicting candidates (up to 3 additional waves)
-                    std::vector<char> cq_valid;
-                    std::vector<u32> next_cq;
-                    for (int wave = 0; wave < 3 && conflict_queue.size() >= 1024 && n_threads > 1; ++wave) {
-                        const size_t cq_sz = conflict_queue.size();
-                        cq_valid.assign(cq_sz, 0);
-                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
-                        for (size_t qi = 0; qi < cq_sz; ++qi) {
-                            const auto &cand = all_candidates[conflict_queue[qi]];
-                            const partition_t A = cand.from;
-                            const partition_t C = cand.to;
-                            if (p_manager.bweights[A] - cand.group_weight < p_manager.get_lmin(A)) { continue; }
-                            if (p_manager.bweights[C] + cand.group_weight > p_manager.get_lmax(C)) { continue; }
-                            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
-                            bool ok = true;
-                            for (u32 vi = 0; vi < cand.v_len; ++vi) {
-                                if (p_manager[v_ptr[vi]] != A) { ok = false; break; }
-                            }
-                            if (!ok) { continue; }
-                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-                            if (exact_group_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from, quotient, grid,
-                                                  alpha_end, beta_end, alpha_link, beta_link) > kMinGain) {
-                                cq_valid[qi] = 1;
-                            }
-                        }
-
-                        const u64 wave_epoch = ++wave_stamp_epoch;
-                        wave_batch.clear();
-                        next_cq.clear();
-                        for (size_t qi = 0; qi < cq_sz; ++qi) {
-                            if (!cq_valid[qi]) { continue; }
-                            const u32 ci = conflict_queue[qi];
-                            const auto &cand = all_candidates[ci];
-                            const partition_t A = cand.from;
-                            const partition_t C = cand.to;
-                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-                            bool conflict = (block_mod_stamp[A] == wave_epoch) || (block_mod_stamp[C] == wave_epoch);
-                            if (!conflict) {
-                                for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                                    if (block_mod_stamp[e_ptr[ei].first] == wave_epoch) { conflict = true; break; }
-                                }
-                            }
-                            if (!conflict) {
-                                block_mod_stamp[A] = block_mod_stamp[C] = wave_epoch;
-                                last_touched[A] = last_touched[C] = touch_epoch;
-                                for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                                    const partition_t D = e_ptr[ei].first;
-                                    block_mod_stamp[D] = wave_epoch;
-                                    last_touched[D] = touch_epoch;
-                                }
-                                wave_batch.push_back(ci);
-                            } else {
-                                block_mod_stamp[A] = block_mod_stamp[C] = wave_epoch;
-                                next_cq.push_back(ci);
-                            }
-                        }
-                        if (wave_batch.empty()) {
-                            conflict_queue.swap(next_cq);
-                            break;
-                        }
-                        const size_t w2_sz = wave_batch.size();
-                        n_moves += w2_sz;
-                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(w2_sz >= 256)
-                        for (size_t wi = 0; wi < w2_sz; ++wi) {
-                            const auto &cand = all_candidates[wave_batch[wi]];
-                            const partition_t A = cand.from;
-                            const partition_t C = cand.to;
-                            const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
-                            const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-                            for (u32 vi = 0; vi < cand.v_len; ++vi) {
-                                const vertex_t u = v_ptr[vi];
-                                apply_move(g, bv_manager, p_manager, u, g.v_weight(u), A, C);
-                            }
-                            quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
-                        }
-                        conflict_queue.swap(next_cq);
-                    }
-
-                    // Serial recheck and commit for remaining tiny conflicting tail
-                    for (const u32 ci : conflict_queue) {
-                        const auto &cand = all_candidates[ci];
-                        const partition_t A = cand.from;
-                        const partition_t C = cand.to;
-
-                        if (p_manager.bweights[A] - cand.group_weight < p_manager.get_lmin(A)) { continue; }
-                        if (p_manager.bweights[C] + cand.group_weight > p_manager.get_lmax(C)) { continue; }
-
-                        const vertex_t *v_ptr = t_sc[cand.tid].cand_verts.data() + cand.v_off;
-                        const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-
-                        bool valid_group = true;
-                        for (u32 vi = 0; vi < cand.v_len; ++vi) {
-                            if (p_manager[v_ptr[vi]] != A) {
-                                valid_group = false;
-                                break;
-                            }
-                        }
-                        if (!valid_group) { continue; }
-
-                        const f64 rechecked = exact_group_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from, quotient, grid,
-                                                                alpha_end, beta_end, alpha_link, beta_link);
-                        if (rechecked <= kMinGain) { continue; }
-
-                        ++n_moves;
-                        for (u32 vi = 0; vi < cand.v_len; ++vi) {
-                            const vertex_t u = v_ptr[vi];
-                            apply_move(g, bv_manager, p_manager, u, g.v_weight(u), A, C);
-                        }
-                        quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
-                        last_touched[A] = last_touched[C] = touch_epoch;
-                        for (u32 ei = 0; ei < cand.e_len; ++ei) {
-                            last_touched[e_ptr[ei].first] = touch_epoch;
-                        }
-                    }
+                    select_first_wave(order, total_theoretical_gain, touch_epoch);
+                    n_moves += apply_wave(512);
+                    n_moves += recheck_waves(touch_epoch);
+                    n_moves += commit_tail(touch_epoch);
                 }
                 for (int t = 0; t < n_threads; ++t) {
                     t_sc[t].cand_verts.clear();
