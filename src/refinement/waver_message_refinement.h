@@ -67,6 +67,68 @@ namespace HeiProMap {
         }
     };
 
+    // No pending change of the quotient weights (see exact_group_delta).
+    struct WaverNoWeightChange {
+        weight_t operator()(const partition_t, const partition_t) const { return 0; }
+    };
+
+    // A move of a sender group found by the speculative phase of WaverMessageRefinement: the group's vertices and its
+    // external blocks are stored in the cand_verts / cand_exts of thread tid, at v_off / e_off.
+    struct WaverMessageCandidate {
+        partition_t from;
+        partition_t to;
+        weight_t group_weight;
+        weight_t weight_to_from;
+        f64 gain;
+        u32 v_off;
+        u32 v_len;
+        u32 e_off;
+        u32 e_len;
+        int tid;
+        partition_t via = 0; // the quotient neighbour B whose sender group this is: (from, via) is unique
+    };
+
+    // Per-thread buffers of WaverMessageRefinement, kept over the iterations.
+    struct WaverMessageThreadScratch {
+        std::vector<std::vector<u32>> groups;
+        std::vector<partition_t> targets;
+        std::vector<std::pair<partition_t, int32_t>> active_targets;
+        std::vector<char> group_valid;
+        std::vector<std::pair<partition_t, weight_t>> ext_neighbors;
+        std::vector<partition_t> ext_x;
+        std::vector<partition_t> ext_y;
+        std::vector<char> ext_removed;
+        // Single-pass L1-cached block boundary summary (slot-indexed into flat_q.row(A), zero DRAM rescans, zero sort)
+        std::vector<vertex_t> bnd_verts;
+        std::vector<std::pair<vertex_t, u32>> bnd_sorted;
+        std::vector<weight_t> bnd_vweight;
+        std::vector<weight_t> bnd_own_total;
+        std::vector<u32> bnd_ext_off;
+        std::vector<std::pair<u32, weight_t>> bnd_ext_data; // (slot in row_A, weight)
+        std::vector<u32> bnd_own_off;
+        std::vector<std::pair<u32, weight_t>> bnd_own_data;
+        std::vector<u8> local_in_grp;
+        std::vector<partition_t> row_x;
+        std::vector<partition_t> row_y;
+        std::vector<f64> row_h;
+        std::vector<weight_t> slot_w;
+        std::vector<u8> slot_active;
+        // Best candidate per block A
+        std::vector<std::pair<partition_t, weight_t>> best_A_exts;
+        std::vector<WaverMessageCandidate> local_moves;
+        std::vector<vertex_t> cand_verts;
+        std::vector<std::pair<partition_t, weight_t>> cand_exts;
+    };
+
+    // The free weight of a block (self) and the two largest free weights among its quotient neighbors (max1 of block
+    // id1, max2).
+    struct WaverBlockRoom {
+        weight_t self = 0;
+        weight_t max1 = 0;
+        weight_t max2 = 0;
+        partition_t id1 = NO_ID;
+    };
+
     // Message-group refinement.
     //
     // For each quotient edge (A, B), the "sender group" S_AB is the set of all
@@ -187,17 +249,12 @@ namespace HeiProMap {
             return delta;
         }
 
-        // No pending change of the quotient weights (see exact_group_delta).
-        struct NoWeightChange {
-            weight_t operator()(const partition_t, const partition_t) const { return 0; }
-        };
-
         // The exact message cost change of moving a group from block A to block C: the value of compute_group_delta,
         // summed in another order. One two-pointer pass over the group's external blocks `ext` (n_ext of them, sorted
         // by block) and the quotient rows of A and C. `change(X, Y)` is added to every quotient weight between X and Y
         // that is read: a change that is not applied to the quotient yet, such as an earlier move of the same chain.
         // A block missing from a row has weight 0 (rows hold no entries of weight 0).
-        template<typename WeightChange = NoWeightChange>
+        template<typename WeightChange = WaverNoWeightChange>
         static f64 exact_group_delta(const partition_t A, const partition_t C,
                                      const std::pair<partition_t, weight_t> *ext, const size_t n_ext,
                                      const weight_t weight_to_A, const WaverQuotientRows &quotient, const GridIndex &grid,
@@ -268,20 +325,6 @@ namespace HeiProMap {
         }
 
     private:
-        struct CandidateGroupMove {
-            partition_t from;
-            partition_t to;
-            weight_t group_weight;
-            weight_t weight_to_from;
-            f64 gain;
-            u32 v_off;
-            u32 v_len;
-            u32 e_off;
-            u32 e_len;
-            int tid;
-            partition_t via = 0; // the quotient neighbour B whose sender group this is: (from, via) is unique
-        };
-
         template<typename DistanceOracleT>
         static void refine_parallel(graph_t &g,
                                     p_manager_t &p_manager,
@@ -312,54 +355,17 @@ namespace HeiProMap {
             // Pre-build all quotient rows in parallel using flat_bv (chases linked list only ONCE for iter 0!)
             quotient.build_all_parallel(n_threads, &flat_bv);
 
-            struct ThreadScratch {
-                std::vector<std::vector<u32>> groups;
-                std::vector<partition_t> targets;
-                std::vector<std::pair<partition_t, int32_t>> active_targets;
-                std::vector<char> group_valid;
-                std::vector<std::pair<partition_t, weight_t>> ext_neighbors;
-                std::vector<partition_t> ext_x;
-                std::vector<partition_t> ext_y;
-                std::vector<char> ext_removed;
-                // Single-pass L1-cached block boundary summary (slot-indexed into flat_q.row(A), zero DRAM rescans, zero sort)
-                std::vector<vertex_t> bnd_verts;
-                std::vector<std::pair<vertex_t, u32>> bnd_sorted;
-                std::vector<weight_t> bnd_vweight;
-                std::vector<weight_t> bnd_own_total;
-                std::vector<u32> bnd_ext_off;
-                std::vector<std::pair<u32, weight_t>> bnd_ext_data; // (slot in row_A, weight)
-                std::vector<u32> bnd_own_off;
-                std::vector<std::pair<u32, weight_t>> bnd_own_data;
-                std::vector<u8> local_in_grp;
-                std::vector<partition_t> row_x;
-                std::vector<partition_t> row_y;
-                std::vector<f64> row_h;
-                std::vector<weight_t> slot_w;
-                std::vector<u8> slot_active;
-                // Best candidate per block A
-                std::vector<std::pair<partition_t, weight_t>> best_A_exts;
-                std::vector<CandidateGroupMove> local_moves;
-                std::vector<vertex_t> cand_verts;
-                std::vector<std::pair<partition_t, weight_t>> cand_exts;
-            };
-
-            std::vector<ThreadScratch> t_sc(n_threads);
+            std::vector<WaverMessageThreadScratch> t_sc(n_threads);
             std::vector<std::pair<partition_t, weight_t>> commit_ext_buf;
 
             const GridIndex grid(d_oracle.current_W());
 
-            struct BlockRoom {
-                weight_t self = 0;
-                weight_t max1 = 0;
-                weight_t max2 = 0;
-                partition_t id1 = NO_ID;
-            };
             std::vector<u64> last_touched(k, 0);
             std::vector<char> touched_prev(k, 0);
             std::vector<char> near_touched(k, 0);
             std::vector<u64> block_mod_stamp(k, 0);
             u64 wave_stamp_epoch = 0;
-            std::vector<BlockRoom> block_room(k);
+            std::vector<WaverBlockRoom> block_room(k);
             typename WaverQuotientRows::FlatView flat_q;
             std::vector<u32> wave_batch;
             std::vector<u32> conflict_queue;
@@ -436,7 +442,7 @@ namespace HeiProMap {
                     if (r_sz == 0) { continue; }
 
                     auto max_room_for = [&](const partition_t B) -> weight_t {
-                        const BlockRoom &br = block_room[B];
+                        const WaverBlockRoom &br = block_room[B];
                         const weight_t r1 = (br.id1 != A) ? br.max1 : br.max2;
                         return r1 > br.self ? r1 : br.self;
                     };
@@ -734,7 +740,7 @@ namespace HeiProMap {
 
                         // Use precomputed max1/max2_nbr_slack to skip scanning flat_q.row(B) when <= 1 neighbor fits!
                         try_candidate(B);
-                        const BlockRoom &br_B = block_room[B];
+                        const WaverBlockRoom &br_B = block_room[B];
                         if (br_B.max1 >= group_weight) {
                             if (br_B.max2 < group_weight) {
                                 try_candidate(br_B.id1);
@@ -751,7 +757,7 @@ namespace HeiProMap {
                         }
 
                         if (best_C != NO_ID) {
-                            CandidateGroupMove cand;
+                            WaverMessageCandidate cand;
                             cand.from = A;
                             cand.to = best_C;
                             cand.group_weight = group_weight;
@@ -774,7 +780,7 @@ namespace HeiProMap {
                 // Phase 2: Parallel sort of lightweight (gain, index) pairs, then multi-wave parallel commit
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase2");
                 const auto t_p2_start = clock::now();
-                std::vector<CandidateGroupMove> all_candidates;
+                std::vector<WaverMessageCandidate> all_candidates;
                 size_t total_cand_count = 0;
                 for (int t = 0; t < n_threads; ++t) {
                     total_cand_count += t_sc[t].local_moves.size();
@@ -798,8 +804,8 @@ namespace HeiProMap {
                     // thread schedule of phase 1, so without it the commit order varies from run to run.
                     auto cmp_ord = [&all_candidates](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
                         if (a.first != b.first) { return a.first > b.first; }
-                        const CandidateGroupMove &x = all_candidates[a.second];
-                        const CandidateGroupMove &y = all_candidates[b.second];
+                        const WaverMessageCandidate &x = all_candidates[a.second];
+                        const WaverMessageCandidate &y = all_candidates[b.second];
                         if (x.from != y.from) { return x.from < y.from; }
                         if (x.to != y.to) { return x.to < y.to; }
                         return x.via < y.via;
