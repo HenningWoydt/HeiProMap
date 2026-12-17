@@ -85,10 +85,12 @@ namespace HeiProMap {
     //
     class WaverGroupMoves;
     class WaverBusyRefinement;
+    class WaverChainRefinement;
 
     class WaverMessageRefinement {
         friend class WaverGroupMoves; // uses the quotient rows, the move and its cost delta
         friend class WaverBusyRefinement;
+        friend class WaverChainRefinement; // uses exact_group_delta
 
         // A move must gain more than the floating point noise of the delta, or zero-gain moves cycle.
         static constexpr f64 kMinGain = 1e-6;
@@ -457,6 +459,57 @@ namespace HeiProMap {
                 delta -= beta_link * w * static_cast<f64>(d_oracle.get(C, A));
             }
 
+            return delta;
+        }
+
+        // The exact message cost change of moving a group from block A to block C: the value of compute_group_delta,
+        // summed in another order. One two-pointer pass over the group's external blocks `ext` (n_ext of them, sorted
+        // by block) and the quotient rows of A and C.
+        static f64 exact_group_delta(const partition_t A, const partition_t C,
+                                     const std::pair<partition_t, weight_t> *ext, const size_t n_ext,
+                                     const weight_t weight_to_A, const QuotientRows &quotient, const GridIndex &grid,
+                                     const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link) {
+            partition_t ax, ay, cx, cy;
+            grid.xy(A, ax, ay);
+            grid.xy(C, cx, cy);
+            const auto &row_A = quotient.neighbors_const(A);
+            const auto &row_C = quotient.neighbors_const(C);
+            const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
+            size_t ra_i = 0, rc_i = 0;
+            f64 delta = 0.0;
+            bool pair_A_C_removed = false;
+            bool c_in_ext = false;
+            for (size_t ei = 0; ei < n_ext; ++ei) {
+                const partition_t D = ext[ei].first;
+                const weight_t w = ext[ei].second;
+                partition_t dx, dy;
+                grid.xy(D, dx, dy);
+                const f64 h_ad = grid_distance(ax, ay, dx, dy);
+                while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
+                const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
+                if (w_A_D > 0 && w_A_D == w) {
+                    delta += alpha_end + alpha_link * h_ad;
+                    if (D == C) { pair_A_C_removed = true; }
+                }
+                if (D == C) {
+                    c_in_ext = true;
+                    delta += (beta_end + beta_link * h_ad) * static_cast<f64>(w);
+                } else {
+                    while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
+                    const f64 h_cd = grid_distance(cx, cy, dx, dy);
+                    if (rc_i >= rc_sz || row_C[rc_i].target != D) {
+                        delta -= alpha_end + alpha_link * h_cd;
+                    }
+                    delta += beta_link * static_cast<f64>(w) * (h_ad - h_cd);
+                }
+            }
+            if (weight_to_A > 0) {
+                const f64 h_ca = grid_distance(cx, cy, ax, ay);
+                const f64 w = static_cast<f64>(weight_to_A);
+                const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                if (!has_C_A || pair_A_C_removed) { delta -= alpha_end + alpha_link * h_ca; }
+                delta -= (beta_end + beta_link * h_ca) * w;
+            }
             return delta;
         }
 
@@ -1112,53 +1165,6 @@ namespace HeiProMap {
                         quotient.apply_group_move(A, C, e_ptr, cand.e_len, cand.weight_to_from);
                     }
 
-                    // Fast two-pointer exact delta recheck on read-only quotient.neighbors_const (ext is sorted by D)
-                    auto recheck_delta = [&](const partition_t A, const partition_t C,
-                                             const std::pair<partition_t, weight_t> *e_ptr, const u32 e_len,
-                                             const weight_t w_to_A) -> f64 {
-                        partition_t ax, ay, cx, cy;
-                        grid.xy(A, ax, ay);
-                        grid.xy(C, cx, cy);
-                        const auto &row_A = quotient.neighbors_const(A);
-                        const auto &row_C = quotient.neighbors_const(C);
-                        const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
-                        size_t ra_i = 0, rc_i = 0;
-                        f64 delta = 0.0;
-                        bool pair_A_C_removed = false;
-                        bool c_in_ext = false;
-                        for (u32 ei = 0; ei < e_len; ++ei) {
-                            const partition_t D = e_ptr[ei].first;
-                            const weight_t w = e_ptr[ei].second;
-                            partition_t dx, dy;
-                            grid.xy(D, dx, dy);
-                            const f64 h_ad = grid_distance(ax, ay, dx, dy);
-                            while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
-                            const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
-                            if (w_A_D > 0 && w_A_D == w) {
-                                delta += alpha_end + alpha_link * h_ad;
-                                if (D == C) { pair_A_C_removed = true; }
-                            }
-                            if (D == C) {
-                                c_in_ext = true;
-                                delta += (beta_end + beta_link * h_ad) * static_cast<f64>(w);
-                            } else {
-                                while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
-                                const f64 h_cd = grid_distance(cx, cy, dx, dy);
-                                if (rc_i >= rc_sz || row_C[rc_i].target != D) {
-                                    delta -= alpha_end + alpha_link * h_cd;
-                                }
-                                delta += beta_link * static_cast<f64>(w) * (h_ad - h_cd);
-                            }
-                        }
-                        if (w_to_A > 0) {
-                            const f64 h_ca = grid_distance(cx, cy, ax, ay);
-                            const f64 w = static_cast<f64>(w_to_A);
-                            const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
-                            if (!has_C_A || pair_A_C_removed) { delta -= alpha_end + alpha_link * h_ca; }
-                            delta -= (beta_end + beta_link * h_ca) * w;
-                        }
-                        return delta;
-                    };
 
                     // Multi-wave parallel recheck + commit for conflicting candidates (up to 3 additional waves)
                     std::vector<char> cq_valid;
@@ -1180,7 +1186,8 @@ namespace HeiProMap {
                             }
                             if (!ok) { continue; }
                             const auto *e_ptr = t_sc[cand.tid].cand_exts.data() + cand.e_off;
-                            if (recheck_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from) > kMinGain) {
+                            if (exact_group_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from, quotient, grid,
+                                                  alpha_end, beta_end, alpha_link, beta_link) > kMinGain) {
                                 cq_valid[qi] = 1;
                             }
                         }
@@ -1258,7 +1265,8 @@ namespace HeiProMap {
                         }
                         if (!valid_group) { continue; }
 
-                        const f64 rechecked = recheck_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from);
+                        const f64 rechecked = exact_group_delta(A, C, e_ptr, cand.e_len, cand.weight_to_from, quotient, grid,
+                                                                alpha_end, beta_end, alpha_link, beta_link);
                         if (rechecked <= kMinGain) { continue; }
 
                         ++n_moves;

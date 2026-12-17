@@ -491,46 +491,9 @@ namespace HeiProMap {
                     std::sort(cand.ext.begin(), cand.ext.end(),
                               [](const auto &x, const auto &y) { return x.first < y.first; });
                 }
-                partition_t ax, ay, cx, cy;
-                ce_grid.xy(A, ax, ay);
-                ce_grid.xy(C, cx, cy);
-                const auto &row_A = quotient.neighbors_const(A);
-                const auto &row_C = quotient.neighbors_const(C);
-                const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
-                size_t ra_i = 0, rc_i = 0;
-                f64 d = 0.0;
-                bool pair_A_C_removed = false;
-                bool c_in_ext = false;
-                for (const auto &[D, w] : cand.ext) {
-                    partition_t dx, dy;
-                    ce_grid.xy(D, dx, dy);
-                    const f64 h_ad = grid_distance(ax, ay, dx, dy);
-                    while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
-                    const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
-                    if (w_A_D > 0 && w_A_D == w) {
-                        d += alpha_end + this->alpha_link * h_ad;
-                        if (D == C) { pair_A_C_removed = true; }
-                    }
-                    if (D == C) {
-                        c_in_ext = true;
-                        d += (beta_end + this->beta_link * h_ad) * static_cast<f64>(w);
-                    } else {
-                        while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
-                        const f64 h_cd = grid_distance(cx, cy, dx, dy);
-                        if (rc_i >= rc_sz || row_C[rc_i].target != D) {
-                            d -= alpha_end + this->alpha_link * h_cd;
-                        }
-                        d += this->beta_link * static_cast<f64>(w) * (h_ad - h_cd);
-                    }
-                }
-                if (cand.weight_to_own > 0) {
-                    const f64 h_ca = grid_distance(cx, cy, ax, ay);
-                    const f64 w = static_cast<f64>(cand.weight_to_own);
-                    const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
-                    if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }
-                    d -= (beta_end + this->beta_link * h_ca) * w;
-                }
-                return d;
+                return WaverMessageRefinement::exact_group_delta(A, C, cand.ext.data(), cand.ext.size(), cand.weight_to_own,
+                                                                 quotient, ce_grid, alpha_end, beta_end, this->alpha_link,
+                                                                 this->beta_link);
             }
 
             void init_fast_grid() {
