@@ -462,13 +462,22 @@ namespace HeiProMap {
             return delta;
         }
 
+        // No pending change of the quotient weights (see exact_group_delta).
+        struct NoWeightChange {
+            weight_t operator()(const partition_t, const partition_t) const { return 0; }
+        };
+
         // The exact message cost change of moving a group from block A to block C: the value of compute_group_delta,
         // summed in another order. One two-pointer pass over the group's external blocks `ext` (n_ext of them, sorted
-        // by block) and the quotient rows of A and C.
+        // by block) and the quotient rows of A and C. `change(X, Y)` is added to every quotient weight between X and Y
+        // that is read: a change that is not applied to the quotient yet, such as an earlier move of the same chain.
+        // A block missing from a row has weight 0 (rows hold no entries of weight 0).
+        template<typename WeightChange = NoWeightChange>
         static f64 exact_group_delta(const partition_t A, const partition_t C,
                                      const std::pair<partition_t, weight_t> *ext, const size_t n_ext,
                                      const weight_t weight_to_A, const QuotientRows &quotient, const GridIndex &grid,
-                                     const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link) {
+                                     const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
+                                     const WeightChange &change = WeightChange()) {
             partition_t ax, ay, cx, cy;
             grid.xy(A, ax, ay);
             grid.xy(C, cx, cy);
@@ -486,7 +495,7 @@ namespace HeiProMap {
                 grid.xy(D, dx, dy);
                 const f64 h_ad = grid_distance(ax, ay, dx, dy);
                 while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
-                const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
+                const weight_t w_A_D = ((ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0) + change(A, D);
                 if (w_A_D > 0 && w_A_D == w) {
                     delta += alpha_end + alpha_link * h_ad;
                     if (D == C) { pair_A_C_removed = true; }
@@ -496,8 +505,9 @@ namespace HeiProMap {
                     delta += (beta_end + beta_link * h_ad) * static_cast<f64>(w);
                 } else {
                     while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
+                    const weight_t w_C_D = ((rc_i < rc_sz && row_C[rc_i].target == D) ? row_C[rc_i].weight : 0) + change(C, D);
                     const f64 h_cd = grid_distance(cx, cy, dx, dy);
-                    if (rc_i >= rc_sz || row_C[rc_i].target != D) {
+                    if (w_C_D == 0) {
                         delta -= alpha_end + alpha_link * h_cd;
                     }
                     delta += beta_link * static_cast<f64>(w) * (h_ad - h_cd);
@@ -506,7 +516,7 @@ namespace HeiProMap {
             if (weight_to_A > 0) {
                 const f64 h_ca = grid_distance(cx, cy, ax, ay);
                 const f64 w = static_cast<f64>(weight_to_A);
-                const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
+                const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) + change(C, A) > 0);
                 if (!has_C_A || pair_A_C_removed) { delta -= alpha_end + alpha_link * h_ca; }
                 delta -= (beta_end + beta_link * h_ca) * w;
             }

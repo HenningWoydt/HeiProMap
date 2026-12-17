@@ -280,6 +280,31 @@ namespace HeiProMap {
                 std::vector<std::pair<partition_t, weight_t>> ext;
             };
 
+            // The change of the quotient weights by the first move of a chain (its group goes from `from` to `to`),
+            // while the second move is priced against the quotient from before the chain.
+            struct Move0WeightChange {
+                partition_t from, to;
+                const VerifiedMove &move;
+
+                // the weight from the group to block d
+                weight_t ext_weight(const partition_t d) const {
+                    for (const auto &[ed, ew] : move.ext) {
+                        if (ed == d) { return ew; }
+                        if (ed > d) { break; }
+                    }
+                    return 0;
+                }
+
+                weight_t operator()(const partition_t X, const partition_t Y) const {
+                    if ((X == from && Y == to) || (X == to && Y == from)) { return move.weight_to_own - ext_weight(to); }
+                    if (X == from) { return -ext_weight(Y); }
+                    if (Y == from) { return -ext_weight(X); }
+                    if (X == to) { return ext_weight(Y); }
+                    if (Y == to) { return ext_weight(X); }
+                    return 0;
+                }
+            };
+
             struct VerifiedChain {
                 u32 idx = 0;
                 bool ok = false;
@@ -374,73 +399,10 @@ namespace HeiProMap {
                 const weight_t w0 = vc.mv[0].weight;
                 if (pm.bweights[m0.from] - w0 < pm.get_lmin(m0.from)) { return; }
 
-                auto delta_ro = [&](const partition_t A, const partition_t C, const VerifiedMove &vm,
-                                    const bool has_m0, const partition_t m0f, const partition_t m0t,
-                                    const VerifiedMove &vm0) -> f64 {
-                    auto m0_ext_w = [&](const partition_t d) -> weight_t {
-                        for (const auto &[ed, ew] : vm0.ext) {
-                            if (ed == d) { return ew; }
-                            if (ed > d) { break; }
-                        }
-                        return 0;
-                    };
-                    auto q_delta = [&](const partition_t X, const partition_t Y) -> weight_t {
-                        if (!has_m0) { return 0; }
-                        if ((X == m0f && Y == m0t) || (X == m0t && Y == m0f)) {
-                            return vm0.weight_to_own - m0_ext_w(m0t);
-                        }
-                        if (X == m0f) { return -m0_ext_w(Y); }
-                        if (Y == m0f) { return -m0_ext_w(X); }
-                        if (X == m0t) { return m0_ext_w(Y); }
-                        if (Y == m0t) { return m0_ext_w(X); }
-                        return 0;
-                    };
-                    partition_t ax, ay, cx, cy;
-                    ce_grid.xy(A, ax, ay);
-                    ce_grid.xy(C, cx, cy);
-                    const auto &row_A = quotient.neighbors_const(A);
-                    const auto &row_C = quotient.neighbors_const(C);
-                    const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
-                    size_t ra_i = 0, rc_i = 0;
-                    f64 d = 0.0;
-                    bool pair_A_C_removed = false;
-                    bool c_in_ext = false;
-                    for (const auto &[D, w] : vm.ext) {
-                        partition_t dx, dy;
-                        ce_grid.xy(D, dx, dy);
-                        const f64 h_ad = grid_distance(ax, ay, dx, dy);
-                        while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
-                        const weight_t base_w_AD = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
-                        const weight_t w_A_D = base_w_AD + q_delta(A, D);
-                        if (w_A_D > 0 && w_A_D == w) {
-                            d += alpha_end + this->alpha_link * h_ad;
-                            if (D == C) { pair_A_C_removed = true; }
-                        }
-                        if (D == C) {
-                            c_in_ext = true;
-                            d += (beta_end + this->beta_link * h_ad) * static_cast<f64>(w);
-                        } else {
-                            while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
-                            const weight_t base_w_CD = (rc_i < rc_sz && row_C[rc_i].target == D) ? row_C[rc_i].weight : 0;
-                            const weight_t w_C_D = base_w_CD + q_delta(C, D);
-                            const f64 h_cd = grid_distance(cx, cy, dx, dy);
-                            if (w_C_D == 0) {
-                                d -= alpha_end + this->alpha_link * h_cd;
-                            }
-                            d += this->beta_link * static_cast<f64>(w) * (h_ad - h_cd);
-                        }
-                    }
-                    if (vm.weight_to_own > 0) {
-                        const f64 h_ca = grid_distance(cx, cy, ax, ay);
-                        const f64 w = static_cast<f64>(vm.weight_to_own);
-                        const bool has_C_A = c_in_ext ? true : ((quotient.weight_const(C, A) + q_delta(C, A)) > 0);
-                        if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }
-                        d -= (beta_end + this->beta_link * h_ca) * w;
-                    }
-                    return d;
-                };
 
-                const f64 d0 = delta_ro(m0.from, m0.to, vc.mv[0], false, NO_ID, NO_ID, vc.mv[0]);
+                const f64 d0 = WaverMessageRefinement::exact_group_delta(
+                    m0.from, m0.to, vc.mv[0].ext.data(), vc.mv[0].ext.size(), vc.mv[0].weight_to_own, quotient, ce_grid,
+                    alpha_end, beta_end, this->alpha_link, this->beta_link);
                 if (nm == 1) {
                     if (pm.bweights[m0.to] + w0 > pm.get_lmax(m0.to) ||
                         pm.bweights[m0.from] - w0 > pm.get_lmax(m0.from)) { return; }
@@ -468,7 +430,9 @@ namespace HeiProMap {
                     bw_final(m0.to) > pm.get_lmax(m0.to) ||
                     bw_final(m1.from) > pm.get_lmax(m1.from) ||
                     bw_final(m1.to) > pm.get_lmax(m1.to)) { return; }
-                const f64 d1 = delta_ro(m1.from, m1.to, vc.mv[1], true, m0.from, m0.to, vc.mv[0]);
+                const f64 d1 = WaverMessageRefinement::exact_group_delta(
+                    m1.from, m1.to, vc.mv[1].ext.data(), vc.mv[1].ext.size(), vc.mv[1].weight_to_own, quotient, ce_grid,
+                    alpha_end, beta_end, this->alpha_link, this->beta_link, Move0WeightChange{m0.from, m0.to, vc.mv[0]});
                 if (d0 + d1 <= cfg.min_gain) { return; }
                 vc.ok = true;
                 vc.gain = d0 + d1;
