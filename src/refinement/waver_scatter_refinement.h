@@ -88,41 +88,6 @@ namespace HeiProMap {
                           MemoryPool *t_pool = nullptr)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
-            void run() {
-                f64 first_gain = 0.0;
-                std::vector<partition_t> targets;
-                for (u64 round = 0; round < cfg.max_rounds; ++round) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverScatterRefinement", "round");
-                    const std::vector<partition_t> order = blocks_by_degree();
-                    u64 attempts = 0, committed = 0, rolled_back = 0;
-                    f64 gain = 0.0;
-                    for (const partition_t a: order) {
-                        targets.clear();
-                        for (const auto &he: quotient.neighbors(a)) { targets.push_back(he.target); }
-                        for (const partition_t b: targets) {
-                            if (quotient.weight(a, b) == 0) { continue; }
-                            f64 scatter_gain = 0.0;
-                            const int result = try_scatter(a, b, scatter_gain);
-                            if (result == 0) { continue; }
-                            ++attempts;
-                            if (result > 0) {
-                                ++committed;
-                                ++epoch;
-                                gain += scatter_gain;
-                            } else {
-                                ++rolled_back;
-                            }
-                        }
-                    }
-                    if (cfg.verbose) {
-                        std::cout << "[scatter] round " << round << ": " << attempts << " tried, " << committed
-                                  << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
-                    }
-                    if (committed == 0) { break; }
-                    if (round == 0) { first_gain = gain; }
-                    if (cfg.min_round_gain > 0.0 && gain < cfg.min_round_gain * first_gain) { break; }
-                }
-            }
 
             struct ScatterPart {
                 partition_t to;
@@ -213,65 +178,6 @@ namespace HeiProMap {
                 }
 
                 return (plan.gain > cfg.min_gain);
-            }
-
-            int try_scatter(const partition_t a, const partition_t b, f64 &total) {
-                const weight_t group_weight = weight_for(a, b);
-                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return 0; }
-                std::vector<partition_t> targets;
-                targets_of(a, b, targets);
-                const size_t nt = targets.size();
-                std::vector<weight_t> room(nt);
-                weight_t total_room = 0;
-                for (size_t t = 0; t < nt; ++t) {
-                    room[t] = std::max<weight_t>(0, pm.get_lmax(targets[t]) - pm.bweights[targets[t]]);
-                    total_room += room[t];
-                }
-                if (total_room < group_weight) { return 0; }
-                Candidate whole;
-                collect_group(a, b, whole.group);
-                if (whole.group.empty()) { return 0; }
-                measure(a, whole);
-                const size_t nv = whole.group.size();
-
-                std::vector<f64> affinity;
-                compute_affinity(whole.group, targets, affinity);
-
-                std::vector<f64> best_affinity(nv, 0.0);
-                for (size_t i = 0; i < nv; ++i) {
-                    for (size_t t = 0; t < nt; ++t) { best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]); }
-                }
-                std::vector<size_t> order(nv);
-                for (size_t i = 0; i < nv; ++i) { order[i] = i; }
-                std::stable_sort(order.begin(), order.end(),
-                                 [&](const size_t x, const size_t y) { return best_affinity[x] > best_affinity[y]; });
-
-                std::vector<std::vector<vertex_t> > parts(nt);
-                for (const size_t i: order) {
-                    const weight_t vw = g.v_weight(whole.group[i]);
-                    size_t best = nt;
-                    for (size_t t = 0; t < nt; ++t) {
-                        if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
-                        if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
-                    }
-                    if (best == nt) { return 0; }
-                    room[best] -= vw;
-                    parts[best].push_back(whole.group[i]);
-                }
-
-                std::vector<Move> chain;
-                total = 0.0;
-                for (size_t t = 0; t < nt; ++t) {
-                    if (parts[t].empty()) { continue; }
-                    Candidate part;
-                    part.group = std::move(parts[t]);
-                    measure(a, part);
-                    total += delta(a, targets[t], part);
-                    apply(part, a, targets[t]);
-                    for (const vertex_t u: part.group) { locked[u] = 1; }
-                    chain.push_back(Move{part.group, a, targets[t]});
-                }
-                return finish(chain, true, total, cfg.min_gain);
             }
 
             auto &get_quotient() { return quotient; }
@@ -594,13 +500,6 @@ namespace HeiProMap {
                            MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverScatterRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
-            if (n_threads <= 1) {
-                ScatterEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
-                                                     alpha_end, beta_end, alpha_link, beta_link, pool);
-                engine.run();
-                engine.release_memory();
-                return;
-            }
 
             const u32 K = p_manager.get_k();
             {
