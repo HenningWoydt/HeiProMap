@@ -984,7 +984,7 @@ namespace HeiProMap {
                         const partition_t e = he.target;
                         if (e == c) { continue; }
                         const WaverBlockRoom &br = (*base_room)[e];
-                        const weight_t r_nbr = (br.id1 != c) ? br.max1 : br.max2;
+                        const weight_t r_nbr = br.max_neighbor_room_without(c);
                         if (br.self >= over || r_nbr >= over) { return true; }
                     }
                     return false;
@@ -1034,7 +1034,7 @@ namespace HeiProMap {
                         bool ok = false;
                         if (base_room && !check_delta && !has_mod_row(e)) {
                             const WaverBlockRoom &br = (*base_room)[e];
-                            const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
+                            const weight_t r_nbr = br.max_neighbor_room_without(from);
                             ok = (br.self >= over || r_nbr >= over);
                         } else {
                             if (base_pm.get_lmax(e) - bweight(e) >= over) {
@@ -1174,7 +1174,7 @@ namespace HeiProMap {
                             bool room = false;
                             if (base_room && max_delta_room < group_weight && !has_mod_row(e)) {
                                 const WaverBlockRoom &br = (*base_room)[e];
-                                const weight_t r_nbr = (br.id1 != from) ? br.max1 : br.max2;
+                                const weight_t r_nbr = br.max_neighbor_room_without(from);
                                 room = (br.self >= group_weight || r_nbr >= group_weight);
                             } else {
                                 room = bweight(e) + group_weight <= base_pm.get_lmax(e);
@@ -1698,25 +1698,7 @@ namespace HeiProMap {
                     bv_manager.build_flat_view(flat_bv, n_threads);
                     primary.get_quotient().build_all_parallel(n_threads, &flat_bv);
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
-                    for (u32 x = 0; x < K; ++x) {
-                        const weight_t bw = p_manager.bweights[x];
-                        const weight_t lm = p_manager.get_lmax(x);
-                        block_room[x].self = (bw < lm) ? (lm - bw) : 0;
-                    }
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
-                    for (u32 e = 0; e < K; ++e) {
-                        weight_t m1 = 0, m2 = 0;
-                        partition_t id1 = NO_ID;
-                        for (const auto *it = flat_q.row_begin(e), *end = flat_q.row_end(e); it != end; ++it) {
-                            const weight_t s = block_room[it->target].self;
-                            if (s > m1) { m2 = m1; m1 = s; id1 = it->target; }
-                            else if (s > m2) { m2 = s; }
-                        }
-                        block_room[e].max1 = m1;
-                        block_room[e].max2 = m2;
-                        block_room[e].id1 = id1;
-                    }
+                    build_block_rooms(block_room, p_manager, flat_q, n_threads);
                 }
                 primary.reset_touched();
                 for (int t = 0; t < n_threads; ++t) {
@@ -2062,25 +2044,7 @@ namespace HeiProMap {
                         retry_fbv_ptr = &retry_flat_bv;
                     }
                     primary.get_quotient().build_flat_view(flat_q, n_threads);
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
-                    for (u32 x = 0; x < K; ++x) {
-                        const weight_t bw = p_manager.bweights[x];
-                        const weight_t lm = p_manager.get_lmax(x);
-                        block_room[x].self = (bw < lm) ? (lm - bw) : 0;
-                    }
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(K >= 4096)
-                    for (u32 e = 0; e < K; ++e) {
-                        weight_t m1 = 0, m2 = 0;
-                        partition_t id1 = NO_ID;
-                        for (const auto *it = flat_q.row_begin(e), *end = flat_q.row_end(e); it != end; ++it) {
-                            const weight_t s = block_room[it->target].self;
-                            if (s > m1) { m2 = m1; m1 = s; id1 = it->target; }
-                            else if (s > m2) { m2 = s; }
-                        }
-                        block_room[e].max1 = m1;
-                        block_room[e].max2 = m2;
-                        block_room[e].id1 = id1;
-                    }
+                    build_block_rooms(block_room, p_manager, flat_q, n_threads);
                     #pragma omp parallel num_threads(n_threads)
                     {
                         const int tid = omp_get_thread_num();

@@ -127,7 +127,40 @@ namespace HeiProMap {
         weight_t max1 = 0;
         weight_t max2 = 0;
         partition_t id1 = NO_ID;
+
+        // The largest free weight among the quotient neighbors other than block x.
+        weight_t max_neighbor_room_without(const partition_t x) const { return (id1 != x) ? max1 : max2; }
     };
+
+    // Fills the room of every block (rooms has one entry per block) from the block weights and the quotient rows.
+    inline void build_block_rooms(std::vector<WaverBlockRoom> &rooms, const PartitionManager &p_manager,
+                                  const WaverQuotientRows::FlatView &flat_q, const int n_threads) {
+        const partition_t k = static_cast<partition_t>(rooms.size());
+        #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
+        for (partition_t X = 0; X < k; ++X) {
+            const weight_t bw = p_manager.bweights[X];
+            const weight_t lm = p_manager.get_lmax(X);
+            rooms[X].self = (bw < lm) ? (lm - bw) : 0;
+        }
+        #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
+        for (partition_t B = 0; B < k; ++B) {
+            weight_t m1 = 0, m2 = 0;
+            partition_t id1 = NO_ID;
+            for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
+                const weight_t s = rooms[it->target].self;
+                if (s > m1) {
+                    m2 = m1;
+                    m1 = s;
+                    id1 = it->target;
+                } else if (s > m2) {
+                    m2 = s;
+                }
+            }
+            rooms[B].max1 = m1;
+            rooms[B].max2 = m2;
+            rooms[B].id1 = id1;
+        }
+    }
 
     // Message-group refinement.
     //
@@ -405,30 +438,7 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverMessageRefinement", "phase1");
                 if (iter > 0) { bv_manager.build_flat_view(flat_bv, n_threads); }
                 quotient.build_flat_view(flat_q, n_threads);
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
-                for (partition_t X = 0; X < k; ++X) {
-                    const weight_t bw = p_manager.bweights[X];
-                    const weight_t lm = p_manager.get_lmax(X);
-                    block_room[X].self = (bw < lm) ? (lm - bw) : 0;
-                }
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
-                for (partition_t B = 0; B < k; ++B) {
-                    weight_t m1 = 0, m2 = 0;
-                    partition_t id1 = NO_ID;
-                    for (const auto *it = flat_q.row_begin(B), *end = flat_q.row_end(B); it != end; ++it) {
-                        const weight_t s = block_room[it->target].self;
-                        if (s > m1) {
-                            m2 = m1;
-                            m1 = s;
-                            id1 = it->target;
-                        } else if (s > m2) {
-                            m2 = s;
-                        }
-                    }
-                    block_room[B].max1 = m1;
-                    block_room[B].max2 = m2;
-                    block_room[B].id1 = id1;
-                }
+                build_block_rooms(block_room, p_manager, flat_q, n_threads);
                 #pragma omp parallel for schedule(dynamic, 256) num_threads(n_threads) reduction(+:n_pairs, n_no_move, n_scans, n_no_room, n_evaluated, n_cands)
                 for (partition_t A = 0; A < k; ++A) {
                     const weight_t bw_A = p_manager.bweights[A];
@@ -443,7 +453,7 @@ namespace HeiProMap {
 
                     auto max_room_for = [&](const partition_t B) -> weight_t {
                         const WaverBlockRoom &br = block_room[B];
-                        const weight_t r1 = (br.id1 != A) ? br.max1 : br.max2;
+                        const weight_t r1 = br.max_neighbor_room_without(A);
                         return r1 > br.self ? r1 : br.self;
                     };
                     auto may_move = [&](const partition_t B) -> bool {
