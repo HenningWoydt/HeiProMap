@@ -144,55 +144,10 @@ namespace HeiProMap {
             }
 
             int64_t grid_W() const { return W; }
-            int64_t grid_H() const { return H; }
-
-            void set_cover(const std::vector<int64_t> &shared_cover) {
-                cover = shared_cover;
-            }
-
-            const std::vector<int64_t> &get_cover() const {
-                return cover;
-            }
 
             auto &get_quotient() { return quotient; }
 
             void set_degree_cap(size_t cap) { degree_cap = cap; }
-
-
-            // Speculatively evaluate move of sender group from x towards y
-            bool speculate_move(const partition_t x, const partition_t y, CrowdCandidate &cand) {
-                Base::Candidate group;
-                collect_group(x, y, group.group);
-                if (group.group.empty()) { return false; }
-                measure(x, group);
-                if (pm.bweights[x] - group.weight < pm.get_lmin(x)) { return false; }
-                std::vector<partition_t> targets;
-                targets_of(x, y, targets);
-
-                partition_t best = NO_ID;
-                int64_t best_overlap = 0;
-                bool any = false;
-                std::vector<std::pair<std::pair<partition_t, partition_t>, int>> applied;
-                for (const partition_t c: targets) {
-                    if (pm.bweights[c] + group.weight > pm.get_lmax(c)) { continue; }
-                    any = true;
-                    bool ok = true;
-                    const int64_t d = price(x, c, group, applied, ok);
-                    undo_boxes(applied);
-                    if (ok && static_cast<f64>(d) < -crowd.min_gain && d < best_overlap) {
-                        best_overlap = d;
-                        best = c;
-                    }
-                }
-                if (!any || best == NO_ID) { return false; }
-
-                cand.from = x;
-                cand.to = best;
-                cand.group_weight = group.weight;
-                cand.gain = -best_overlap;
-                cand.group = std::move(group.group);
-                return true;
-            }
 
             // Execute a committed move on the primary engine (updates quotient, cover, partition)
             WaverRegionLoad *ext_tracker = nullptr;
@@ -284,8 +239,7 @@ namespace HeiProMap {
 
             // Prices the move of `group` from x to c: updates the cover grid for the boxes that appear and disappear,
             // and returns the change of the overlap sum. `ok` is false if the move would create more messages than it
-            // removes or give some block too many neighbors. The grid is left as after the move; undo_boxes()
-            // restores it.
+            // removes or give some block too many neighbors. The grid is left as after the move.
             int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group,
                       std::vector<std::pair<std::pair<partition_t, partition_t>, int>> &applied, bool &ok) {
                 std::vector<PairChange> changes;
@@ -328,14 +282,6 @@ namespace HeiProMap {
                 }
                 return d_overlap;
             }
-
-            void undo_boxes(std::vector<std::pair<std::pair<partition_t, partition_t>, int>> &applied) {
-                for (size_t i = applied.size(); i-- > 0;) {
-                    change_box(applied[i].first.first, applied[i].first.second, -applied[i].second);
-                }
-                applied.clear();
-            }
-
         };
 
         // Lightweight thread-local worker (~4 KB) for O(1) prefix-sum crowd pricing.
