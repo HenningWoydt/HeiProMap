@@ -714,8 +714,7 @@ namespace HeiProMap {
                         for (auto &e: sc.around) {
                             e.cut_a = cut.get(pair_key(k, a, e.block));
                             grid.xy(e.block, e.bx, e.by);
-                            const int64_t dx = ax - e.bx, dy = ay - e.by;
-                            e.dist_a = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+                            e.dist_a = grid_distance(ax, ay, e.bx, e.by);
                         }
 
                         // Precompute symmetric cut(b, c) once per unordered pair (i < j) when at least one has room
@@ -761,8 +760,7 @@ namespace HeiProMap {
                                     const int64_t before_b = use_small_cache ? cut_bc_small[ci][oi] : cut.get(pair_key(k, b, other.block));
                                     const int64_t after_b = before_b + n_c;
                                     pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                                    const int64_t dx = cand.bx - other.bx, dy = cand.by - other.by;
-                                    const f64 d_bc = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+                                    const f64 d_bc = grid_distance(cand.bx, cand.by, other.bx, other.by);
                                     delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
                                 }
                             }
