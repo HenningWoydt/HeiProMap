@@ -43,6 +43,29 @@ namespace HeiProMap {
         if (c + 1 < W && b + 1 < k) nbrs[cnt++] = b + 1;
         return cnt;
     }
+
+    // Splits a cell id of a row-major grid of width W into (x, y) = (id % W, id / W). Instead of dividing it
+    // multiplies by the precomputed reciprocal inv_W = ceil(2^64 / W), which is exact for W >= 2 and id < 2^32;
+    // otherwise it falls back to plain division.
+    struct GridIndex {
+        u64 W = 1;
+        u64 inv_W = 0;
+
+        GridIndex() = default;
+        explicit GridIndex(const u64 width)
+            : W(width),
+              inv_W(width >= 2 ? static_cast<u64>(((__uint128_t{1} << 64) + width - 1) / width) : 0) {}
+
+        template<typename T>
+        inline void xy(const partition_t id, T &x, T &y) const {
+            if (__builtin_expect(W >= 2 && static_cast<u64>(id) < (u64{1} << 32), 1)) {
+                y = static_cast<T>((static_cast<__uint128_t>(id) * inv_W) >> 64);
+            } else {
+                y = static_cast<T>(static_cast<u64>(id) / W);
+            }
+            x = static_cast<T>(id) - y * static_cast<T>(W);
+        }
+    };
 }
 
 #endif //HEIPROMAP_GRID_UTILS_H

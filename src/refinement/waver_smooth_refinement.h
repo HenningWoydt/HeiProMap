@@ -18,6 +18,7 @@
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 #include "waver_region_load.h"
 
@@ -158,18 +159,6 @@ namespace HeiProMap {
         static inline u64 pair_key(const partition_t k, const partition_t x, const partition_t y) {
             const u64 lo = std::min(x, y), hi = std::max(x, y);
             return lo * static_cast<u64>(k) + hi + 1; // +1 ensures key is never 0 (empty sentinel)
-        }
-
-        /// Computes 2D grid coordinates (x, y) for PE `p` using precomputed Barrett reciprocal `inv_W`.
-        static inline void grid_xy(const partition_t p, const int64_t W, const u64 inv_W, int64_t &x, int64_t &y) {
-            if (__builtin_expect(W >= 2 && static_cast<u64>(p) < (u64{1} << 32), 1)) {
-                const u64 ry = static_cast<u64>((static_cast<__uint128_t>(p) * inv_W) >> 64);
-                y = static_cast<int64_t>(ry);
-                x = static_cast<int64_t>(p) - y * W;
-            } else {
-                y = static_cast<int64_t>(p) / W;
-                x = static_cast<int64_t>(p) - y * W;
-            }
         }
 
         /// Returns Manhattan distance between PE `p` and PE `q` on a grid of width `W`.
@@ -524,10 +513,7 @@ namespace HeiProMap {
                 tracker.initialize(g, p_manager, k, weights, pool, capacity);
             }
 
-            const u64 inv_W = (W >= 2)
-                                  ? static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(W) - 1) /
-                                                     static_cast<__uint128_t>(W))
-                                  : 0;
+            const GridIndex grid(static_cast<u64>(W));
 
             // Keep flat CSR of boundary vertices directly (eliminates 862k block_boundary std::vector allocations!)
             // plus a small flat extra_bnd list for newly created boundary vertices between rounds.
@@ -684,7 +670,7 @@ namespace HeiProMap {
                     const int tid = omp_get_thread_num();
                     auto &sc = t_sc[tid];
                     int64_t ax, ay;
-                    grid_xy(a, W, inv_W, ax, ay);
+                    grid.xy(a, ax, ay);
 
                     const size_t total_v = (end - beg) + (e_end - e_beg);
                     for (size_t idx = 0; idx < total_v; ++idx) {
@@ -727,7 +713,7 @@ namespace HeiProMap {
                         const size_t n_ar = sc.around.size();
                         for (auto &e: sc.around) {
                             e.cut_a = cut.get(pair_key(k, a, e.block));
-                            grid_xy(e.block, W, inv_W, e.bx, e.by);
+                            grid.xy(e.block, e.bx, e.by);
                             const int64_t dx = ax - e.bx, dy = ay - e.by;
                             e.dist_a = static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
                         }
