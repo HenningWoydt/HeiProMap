@@ -39,6 +39,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <cstdlib>
+#include <omp.h>
 
 #include "utils.h"
 
@@ -150,6 +151,10 @@ namespace HeiProMap {
                  const char *kernel_name,
                  double milliseconds) {
             #if ENABLE_PROFILER
+            // Timers that stop inside an active parallel region (worker threads of a loop or of concurrent tasks, e.g. the
+            // matcher called by the parallel initial partitioning) would add the time of every thread to the same rows:
+            // the rows must be wall-clock times of sequential code, so they are skipped.
+            if (omp_in_parallel()) { return; }
             std::unique_lock<std::shared_mutex> lock(mutex_);
             stats_[{group_name, function_name, kernel_name}].add(milliseconds);
             total_.add(milliseconds);

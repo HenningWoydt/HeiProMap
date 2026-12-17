@@ -872,10 +872,12 @@ namespace HeiProMap {
             HEAVYASSERT(assert_no_double_edges(graphs.back(), ac.threads));
         }
 
+        std::vector<std::vector<std::vector<vertex_t> > > m_thread_boundaries; // per thread, per block: boundary vertices found while uncontracting
+
         void uncontraction([[maybe_unused]] const u64 level) {
             auto sp = get_time_point();
 
-            p_manager.uncontract(mappings.back());
+            p_manager.uncontract(mappings.back(), ac.threads);
 
             HEIPROMAP_PROFILE_SCOPE("uncontraction", "misc", "compute_from_scratch");
             const graph_t &g_uncontracted = graphs[graphs.size() - 2];
@@ -884,11 +886,15 @@ namespace HeiProMap {
                 bv_manager.parallel_reset(ac.threads);
                 if (!ac.simple_refinement) { block_conn.parallel_initialize_offsets(g_uncontracted, ac.threads); }
 
-                std::vector<std::vector<std::vector<vertex_t> > > thread_boundaries(ac.threads, std::vector<std::vector<vertex_t> >(ac.k));
+                // kept between the levels: the buffers only grow (no allocation and no regrowth per level)
+                m_thread_boundaries.resize(ac.threads);
+                std::vector<std::vector<std::vector<vertex_t> > > &thread_boundaries = m_thread_boundaries;
 
                 #pragma omp parallel num_threads(ac.threads)
                 {
                     u64 tid = omp_get_thread_num();
+                    thread_boundaries[tid].resize(ac.k);
+                    for (auto &buffer: thread_boundaries[tid]) { buffer.clear(); }
                     vertex_t chunk = (g_uncontracted.n + ac.threads - 1) / ac.threads;
                     vertex_t start_u = std::min(g_uncontracted.n, tid * chunk);
                     vertex_t end_u = std::min(g_uncontracted.n, start_u + chunk);
@@ -897,6 +903,18 @@ namespace HeiProMap {
                         const partition_t u_id = p_manager[u];
                         size_t n_different = 0;
                         weight_t own_weight = 0;
+
+                        if (ac.simple_refinement) {
+                            // only the number of arcs into other blocks is needed: do not read the edge weights
+                            for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
+                                n_different += (u_id != p_manager[g_uncontracted.edges_v[i]]);
+                            }
+                            if (n_different > 0) {
+                                bv_manager.set_boundary_edges_count(u, n_different);
+                                thread_boundaries[tid][u_id].push_back(u);
+                            }
+                            continue;
+                        }
 
                         for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
                             const vertex_t v = g_uncontracted.edges_v[i];
@@ -935,6 +953,14 @@ namespace HeiProMap {
                 for (vertex_t u = 0; u < g_uncontracted.n; ++u) {
                     const partition_t u_id = p_manager[u];
                     size_t n_different = 0;
+
+                    if (ac.simple_refinement) {
+                        for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
+                            n_different += (u_id != p_manager[g_uncontracted.edges_v[i]]);
+                        }
+                        bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
+                        continue;
+                    }
 
                     if (!ac.simple_refinement) { block_conn.begin_vertex(g_uncontracted, u); }
                     weight_t own_weight = 0;

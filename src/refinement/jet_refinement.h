@@ -54,6 +54,8 @@ namespace HeiProMap {
         static constexpr f64 GAMMA = 1.0;         // a move with loss L is kept if L < GAMMA * (current cost of u)
 
         static constexpr size_t PARALLEL_MIN = 4096; // shorter loops stay serial
+        static constexpr size_t FILTER_BLOCKS_PER_THREAD = 8;
+        static constexpr size_t RB_CHUNKS_PER_THREAD = 4;
 
         // grow-only array without initialization: no serial zero-fill, pages are first touched by the parallel loops
         template<typename T>
@@ -102,22 +104,30 @@ namespace HeiProMap {
                 for (size_t i = 0; i < n; ++i) if (const vertex_t u = get(i); take(u)) out.push_back(u);
                 return;
             }
-            m_chunks.resize(m_threads);
-            for (auto &chunk: m_chunks) chunk.clear();
-            std::vector<size_t> offset(m_threads + 1, 0);
+            // blocks of consecutive elements, handed out dynamically (the cost per element varies a lot); the results are
+            // concatenated in block order, so the output does not depend on the number of threads
+            const size_t blocks = m_threads * FILTER_BLOCKS_PER_THREAD;
+            const size_t block_size = (n + blocks - 1) / blocks;
+            m_chunks.resize(blocks);
+            std::vector<size_t> offset(blocks + 1, 0);
             #pragma omp parallel num_threads(m_threads)
             {
-                const size_t tid = omp_get_thread_num();
-                std::vector<vertex_t> &chunk = m_chunks[tid];
-                #pragma omp for schedule(static)
-                for (size_t i = 0; i < n; ++i) if (const vertex_t u = get(i); take(u)) chunk.push_back(u);
+                std::vector<vertex_t> local; // private: the headers of m_chunks share cache lines
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t b = 0; b < blocks; ++b) {
+                    local.swap(m_chunks[b]);
+                    local.clear();
+                    const size_t hi = std::min(n, (b + 1) * block_size);
+                    for (size_t i = std::min(n, b * block_size); i < hi; ++i) if (const vertex_t u = get(i); take(u)) local.push_back(u);
+                    m_chunks[b].swap(local);
+                }
                 #pragma omp single
                 {
-                    for (size_t t = 0; t < m_threads; ++t) offset[t + 1] = offset[t] + m_chunks[t].size();
-                    out.resize(offset[m_threads]);
+                    for (size_t b = 0; b < blocks; ++b) offset[b + 1] = offset[b] + m_chunks[b].size();
+                    out.resize(offset[blocks]);
                 }
                 #pragma omp for schedule(static, 1)
-                for (size_t t = 0; t < m_threads; ++t) std::copy(m_chunks[t].begin(), m_chunks[t].end(), out.begin() + offset[t]);
+                for (size_t b = 0; b < blocks; ++b) std::copy(m_chunks[b].begin(), m_chunks[b].end(), out.begin() + offset[b]);
             }
         }
 
@@ -311,30 +321,45 @@ namespace HeiProMap {
             }
             {
             HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "2_border_candidates");
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "2a_filter_border");
             filter(m_active.size(), [&](const size_t i) { return m_active[i]; }, m_candidates, [&](const vertex_t u) { return excess[m_part[u]] > 0 && !is_inner(g, u); });
+            }
             const size_t n_border = m_candidates.size();
             weight_t *border_ptr = border.data();
+            {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "2b_border_weight");
             #pragma omp parallel for num_threads(m_threads) schedule(static) reduction(+ : border_ptr[:m_k]) if (n_border >= PARALLEL_MIN)
             for (size_t i = 0; i < n_border; ++i) {
                 const vertex_t u = m_candidates[i];
                 border_ptr[m_part[u]] += g.uniform_v_weights ? 1 : g.v_weight(u);
             }
+            }
             bool short_of_weight = false;
             for (u32 b = 0; b < k; ++b) short_of_weight |= excess[b] > 0 && border[b] < 2 * excess[b];
-            if (short_of_weight) filter(n, [](const size_t i) { return static_cast<vertex_t>(i); }, m_candidates, [&](const vertex_t u) { return excess[m_part[u]] > 0; });
+            if (short_of_weight) {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "2c_filter_all");
+                filter(n, [](const size_t i) { return static_cast<vertex_t>(i); }, m_candidates, [&](const vertex_t u) { return excess[m_part[u]] > 0; });
+            }
             }
 
             const size_t nc = m_candidates.size();
-            const u64 T = nc >= PARALLEL_MIN ? m_threads : 1;
+            const u64 T = nc >= PARALLEL_MIN ? m_threads * RB_CHUNKS_PER_THREAD : 1; // chunks, not threads
             const size_t chunk = (nc + T - 1) / std::max<u64>(T, 1);
             const weight_t opt = m_rb_opt;
             m_rb_bucket.resize(nc);
             m_rb_dest.resize(nc);
             m_rb_local.resize(nc);
-            m_rb_hist.assign(static_cast<size_t>(T) * NB, 0);
+            m_rb_hist.resize(static_cast<size_t>(T) * NB);
+            {
+                weight_t *h = m_rb_hist.data();
+                const size_t nh = static_cast<size_t>(T) * NB;
+                #pragma omp parallel for num_threads(m_threads) schedule(static) if (nh >= PARALLEL_MIN)
+                for (size_t i = 0; i < nh; ++i) h[i] = 0;
+            }
             auto for_chunks = [&](auto &&body) {
-                #pragma omp parallel num_threads(T)
-                for (size_t t = omp_get_thread_num(); t < T; t += omp_get_num_threads()) body(t, t * chunk, std::min(nc, (t + 1) * chunk));
+                #pragma omp parallel for num_threads(T > 1 ? m_threads : 1) schedule(dynamic, 1)
+                for (size_t t = 0; t < T; ++t) body(t, std::min(nc, t * chunk), std::min(nc, (t + 1) * chunk));
             };
             {
             HEIPROMAP_PROFILE_SCOPE("refinement", "JetRb", "3_score");
@@ -479,7 +504,10 @@ namespace HeiProMap {
             weight_t delta = 0;
             HEIPROMAP_PROFILE_SCOPE("refinement", "JetPm", "2_delta_wake_parallel");
             std::vector<std::vector<vertex_t> > woken(m_threads);
-            #pragma omp parallel for num_threads(m_threads) schedule(dynamic, 256) reduction(+ : delta)
+            #pragma omp parallel num_threads(m_threads)
+            {
+            std::vector<vertex_t> woken_local; // private: the headers of woken share cache lines
+            #pragma omp for schedule(dynamic, 256) reduction(+ : delta)
             for (size_t c = 0; c < nm; ++c) {
                 const vertex_t u = m_moves[c];
                 const u32 from = m_old[u], to = m_part[u];
@@ -492,9 +520,12 @@ namespace HeiProMap {
                     // both directions of an edge to an unmoved vertex are counted here
                     delta += (v_moved ? 1 : 2) * w * (d_oracle.get(to, v_to) - d_oracle.get(from, v_from));
 
-                    __atomic_store_n(&m_cache[v], NO_PART, __ATOMIC_RELAXED);
-                    if (!__atomic_exchange_n(&m_is_active[v], 1, __ATOMIC_RELAXED)) woken[omp_get_thread_num()].push_back(v);
+                    // read first: an unconditional store / exchange takes the cache line exclusively on every edge
+                    if (__atomic_load_n(&m_cache[v], __ATOMIC_RELAXED) != NO_PART) __atomic_store_n(&m_cache[v], NO_PART, __ATOMIC_RELAXED);
+                    if (!__atomic_load_n(&m_is_active[v], __ATOMIC_RELAXED) && !__atomic_exchange_n(&m_is_active[v], 1, __ATOMIC_RELAXED)) woken_local.push_back(v);
                 }
+            }
+            woken[omp_get_thread_num()] = std::move(woken_local);
             }
             for (const vertex_t u: m_moves) m_in_moves[u] = 0;
             for (const auto &w: woken) m_active.insert(m_active.end(), w.begin(), w.end());
@@ -579,9 +610,11 @@ namespace HeiProMap {
         void write_back(const graph_t &g, bv_manager_t &bv_manager, p_manager_t &p_manager) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "Jet", "write_back");
             const vertex_t n = g.n;
-            for (vertex_t u = 0; u < n; ++u) {
+            filter(n, [](const size_t i) { return static_cast<vertex_t>(i); }, m_scratch,
+                   [&](const vertex_t u) { return static_cast<u32>(p_manager[u]) != m_best[u]; });
+            for (const vertex_t u: m_scratch) {
                 const partition_t from = p_manager[u];
-                if (from != m_best[u]) p_manager.move_serial(u, g.uniform_v_weights ? 1 : g.v_weight(u), from, m_best[u]);
+                p_manager.move_serial(u, g.uniform_v_weights ? 1 : g.v_weight(u), from, m_best[u]);
             }
             bv_manager.parallel_reset(m_threads);
             std::vector<std::vector<std::vector<vertex_t> > > boundaries(m_threads, std::vector<std::vector<vertex_t> >(m_k));

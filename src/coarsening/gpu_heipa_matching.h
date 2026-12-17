@@ -83,6 +83,32 @@ namespace HeiProMap {
             return x ^ (x >> 16);
         }
 
+        // next_active = the vertices of active[0 .. na) that are still unmatched and have a pick, in order
+        void compact_active(const size_t na, const u64 threads) {
+            auto keep = [&](const vertex_t u) { return mate[u] == NONE && hn[u] != NONE; };
+            const u64 T = (threads > 1 && na >= 65536) ? threads : 1;
+            if (T == 1) {
+                next_active.clear();
+                for (size_t i = 0; i < na; ++i) if (keep(active[i])) next_active.push_back(active[i]);
+                return;
+            }
+            std::vector<size_t> off(T + 1, 0);
+            auto lo = [&](const u64 t) -> size_t { return na * t / T; };
+            #pragma omp parallel for num_threads(T) schedule(static, 1)
+            for (u64 t = 0; t < T; ++t) {
+                size_t c = 0;
+                for (size_t i = lo(t); i < lo(t + 1); ++i) c += keep(active[i]);
+                off[t + 1] = c;
+            }
+            for (u64 t = 0; t < T; ++t) off[t + 1] += off[t];
+            next_active.resize(off[T]); // no clear: shrinking is free, only the first (largest) round initializes
+            #pragma omp parallel for num_threads(T) schedule(static, 1)
+            for (u64 t = 0; t < T; ++t) {
+                size_t w = off[t];
+                for (size_t i = lo(t); i < lo(t + 1); ++i) if (keep(active[i])) next_active[w++] = active[i];
+            }
+        }
+
         template<bool UV, bool UE, EdgeRatingFunction R>
         void pick(const graph_t &g, const p_manager_t &p_manager, vertex_t u, u32 seed, weight_t lmax) {
             const weight_t uw = UV ? 1 : g.v_weight(u);
@@ -137,6 +163,7 @@ namespace HeiProMap {
 
             HEIPROMAP_PROFILE_SCOPE("coarsening", "GpuHeiPaMatching", "rounds");
             active.resize(n);
+            #pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1 && n >= 65536)
             for (vertex_t u = 0; u < n; ++u) active[u] = u;
 
             u32 round = 0, stalled = 0;
@@ -189,11 +216,7 @@ namespace HeiProMap {
                 }
 
                 HEIPROMAP_PROFILE_SCOPE("coarsening", "GpuHeiPaMatching", "rounds_compact");
-                next_active.clear();
-                for (size_t i = 0; i < na; ++i) {
-                    const vertex_t u = active[i];
-                    if (mate[u] == NONE && hn[u] != NONE) next_active.push_back(u);
-                }
+                compact_active(na, threads);
                 active.swap(next_active);
 
                 stalled = active.size() == na ? stalled + 1 : 0;
@@ -220,8 +243,10 @@ namespace HeiProMap {
                 m_first_fit.match(g, p_manager, mapping, lmax, threads);
                 return;
             }
-            mate.assign(n, NONE);
-            hn.assign(n, NONE);
+            mate.resize(n);
+            hn.resize(n);
+            #pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1 && n >= 65536)
+            for (vertex_t u = 0; u < n; ++u) { mate[u] = NONE; hn[u] = NONE; }
 
             const u32 seed = mix(static_cast<u32>(random_seed) ^ static_cast<u32>(random_seed >> 32));
 
@@ -246,12 +271,7 @@ namespace HeiProMap {
             }
 
             HEIPROMAP_PROFILE_SCOPE("coarsening", "GpuHeiPaMatching", "build_mapping");
-            Matching matching;
-            matching.initialize(n);
-            for (vertex_t u = 0; u < n; ++u) if (mate[u] != NONE && mate[u] > u) matching.add(u, mate[u]);
-            matching.set_translation();
-            mapping.set_coarse_n(matching.get_n_coarse_nodes());
-            for (vertex_t u = 0; u < matching.get_n(); ++u) mapping.set(u, matching.get_n(u));
+            mapping.build_from_mates(mate.data(), NONE, threads);
         }
     };
 }

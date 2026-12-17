@@ -50,10 +50,10 @@ int main(const int argc, char *argv[]) {
     if (argc == 1) {
         HEIPROMAP_PROFILE_SCOPE("io", "main", "read_args");
         std::vector<std::pair<std::string, std::string> > input = {
-            {"--graph", "../../ProMapRepo/data/mapping/rgg_n_2_22_s0.graph"},
-            {"--mapping", "../data/out/partition/rgg_n_2_22_s0.graph.txt"},
-            {"--hierarchy", "4:8:6"},
-            {"--distance", "1:10:100"},
+            {"--graph", "../../GraphRepo/graphs/nlpkkt80.graph"},
+            {"--mapping", "../data/out/partition/nlpkkt80.txt"},
+            {"--hierarchy", "24:2:72"},
+            {"--distance", "1:2:3"},
             {"--imbalance", "0.03"},
             {"--config", "fast"},
             {"--seed", "0"},

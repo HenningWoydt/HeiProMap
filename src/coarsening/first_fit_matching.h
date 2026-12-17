@@ -28,8 +28,10 @@ namespace HeiProMap {
         // With one thread this is exactly the sequential first-fit matching.
         void match(const graph_t &g, const p_manager_t &p_manager, Mapping &mapping, weight_t lmax, u64 threads) {
             const vertex_t n = g.n;
-            mate.assign(n, NONE);
-            taken.assign(n, 0);
+            mate.resize(n);
+            taken.resize(n);
+            #pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1 && n >= 65536)
+            for (vertex_t u = 0; u < n; ++u) { mate[u] = NONE; taken[u] = 0; }
             const vertex_t n_chunks = (n + CHUNK - 1) / CHUNK;
 
             #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
@@ -50,12 +52,7 @@ namespace HeiProMap {
             }
 
             m_two_hop.match(g, p_manager, mate, lmax, threads);
-            Matching matching;
-            matching.initialize(n);
-            for (vertex_t u = 0; u < n; ++u) if (mate[u] != NONE && mate[u] > u) matching.add(u, mate[u]);
-            matching.set_translation();
-            mapping.set_coarse_n(matching.get_n_coarse_nodes());
-            for (vertex_t u = 0; u < matching.get_n(); ++u) mapping.set(u, matching.get_n(u));
+            mapping.build_from_mates(mate.data(), NONE, threads);
         }
     };
 }

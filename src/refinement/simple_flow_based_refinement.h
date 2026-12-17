@@ -209,6 +209,8 @@ namespace HeiProMap {
 
                 if (static_matchings.empty()) break;
 
+                // wall-clock time of the parallel rounds; the kernel timers inside the loop sum over threads
+                const auto t_rounds_start = get_time_point();
                 for (size_t round = 0; round < static_matchings.size(); ++round) {
                     const auto &matching = static_matchings[round];
                     if (matching.empty()) continue;
@@ -229,6 +231,9 @@ namespace HeiProMap {
                         }
                     }
                 }
+
+                Profiler::instance().add("refinement", "SimpleFlowRefinement", "wall_parallel_rounds",
+                                         get_milli_seconds(t_rounds_start, get_time_point()));
 
                 if (!any_positive_move) break;
                 active_block_scheduling.next_round();
@@ -289,7 +294,6 @@ namespace HeiProMap {
                 right_region.clear();
 
                 // Find boundary vertices between left_id and right_id
-                HeiProMap::ScopedTimer t_bnd("refinement", "SimpleFlowRefinement", "pair_boundary");
                 if (!boundary_valid) {
                 left_boundary.clear();
                 right_boundary.clear();
@@ -325,7 +329,6 @@ namespace HeiProMap {
 
                 boundary_valid = true;
                 }
-                t_bnd.stop();
                 if (left_boundary.empty() || right_boundary.empty()) break;
 
                 weight_t adapt_lmax_left = (weight_t) std::ceil(avg_weight + alpha * ((f64) p_manager.lmax[left_id] - avg_weight));
@@ -347,13 +350,11 @@ namespace HeiProMap {
                 u32 right_mark = region_mark;
                 seen_mark += 2;
 
-                HeiProMap::ScopedTimer t_reg("refinement", "SimpleFlowRefinement", "determine_region");
                 weight_t left_region_weight = determine_region<t_uniform_v_weights>(
                     g, p_manager, left_id, left_mark, left_max_weight, left_boundary, left_region, seen, seen_mark, region_marker, queue);
                 weight_t right_region_weight = determine_region<t_uniform_v_weights>(
                     g, p_manager, right_id, right_mark, right_max_weight, right_boundary, right_region, seen, seen_mark, region_marker, queue);
 
-                t_reg.stop();
                 if (left_region.empty() && right_region.empty()) {
                     if (alpha >= alpha_upper_bound) break;
                     alpha = std::min(alpha_modifier * alpha, alpha_upper_bound);
@@ -365,7 +366,6 @@ namespace HeiProMap {
                 for (size_t i = 0; i < right_region.size(); ++i) translation_table.add(right_region[i], new_u++);
 
                 // Build flow network with or without tree penalties
-                HeiProMap::ScopedTimer t_net("refinement", "SimpleFlowRefinement", "build_network");
                 if (!d_oracle.last_level_pair(left_id, right_id) || !config->use_edge_cut) {
                     build_flow_network_with_penalties<t_uniform_e_weights>(
                         g, d_oracle, p_manager, left_id, right_id, left_region, right_region,
@@ -376,11 +376,7 @@ namespace HeiProMap {
                         pr, pr_mem, translation_table, region_marker, region_mark, s_connected, t_connected);
                 }
 
-                t_net.stop();
-                HeiProMap::ScopedTimer t_flow("refinement", "SimpleFlowRefinement", "maxflow");
                 pr.maxflow();
-                t_flow.stop();
-                HeiProMap::ScopedTimer t_val("refinement", "SimpleFlowRefinement", "cut_valid");
 
                 size_t flow_n = left_region.size() + right_region.size();
                 is_left.resize(flow_n);
@@ -391,10 +387,8 @@ namespace HeiProMap {
                 bool is_valid = cut_is_valid<t_uniform_v_weights>(
                     g, p_manager, left_id, right_id, is_left, left_region, right_region, translation_table);
 
-                t_val.stop();
                 bool pierce_tried = false;
                 if (!is_valid && config->pierce_steps > 0) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "pierce");
                     pierce_tried = true;
                     // The imbalanced min cut is repaired by a branch-and-bound over lock sets (like the bnb bisection):
                     // boundary vertices of the overweight side are locked to the other terminal and the flow is continued
@@ -521,7 +515,6 @@ namespace HeiProMap {
                 }
 
                 if (!is_valid) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "closure");
                     build_residual_from_cut(
                         g, pr, left_region, right_region, translation_table, region_marker, region_mark, s_connected, t_connected, residual_flow_network);
                     residual_flow_network.finalize();
@@ -557,7 +550,6 @@ namespace HeiProMap {
                 }
 
                 // Check if cut changes partition
-                HeiProMap::ScopedTimer t_gain("refinement", "SimpleFlowRefinement", "gain_check");
                 bool cut_changed = false;
                 for (size_t i = 0; i < left_region.size(); ++i) {
                     if (is_left[translation_table.get_n(left_region[i])] == 0) { cut_changed = true; break; }
@@ -582,8 +574,6 @@ namespace HeiProMap {
                     continue;
                 }
 
-                t_gain.stop();
-                HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "apply_moves");
                 // Apply cut moves to p_manager and bv_manager
                 for (size_t i = 0; i < left_region.size(); ++i) {
                     vertex_t u = left_region[i];

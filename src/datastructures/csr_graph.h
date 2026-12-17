@@ -411,11 +411,9 @@ namespace HeiProMap {
             temp_edges_w.initialize(overest_neighborhood[n]);
             sizes.initialize(n, 0);
 
-            #pragma omp parallel for schedule(static) num_threads(threads)
-            for (size_t i = 0; i < overest_neighborhood[n]; ++i) {
-                temp_edges_v[i] = g.n;
-                // do not zero temp_edges_w to save memory bandwidth
-            }
+            // temp_edges_v is not initialized here: the slice of a coarse vertex is set to the empty marker g.n right
+            // before its insertion (a pass over all slices would write the whole array once more, to memory)
+            // do not zero temp_edges_w to save memory bandwidth
 
 
             HEIPROMAP_PROFILE_SCOPE("contraction", "CSRGraph", "insert_edges");
@@ -438,6 +436,10 @@ namespace HeiProMap {
                     vertex_t end = overest_neighborhood[map_u + 1];
                     vertex_t len = end - beg;
                     if (len == 0) continue;
+
+                    if (len <= 256) {
+                        for (vertex_t q = beg; q < end; ++q) { temp_edges_v[q] = g.n; }
+                    }
 
                     if (len > 256) {
                         // High degree: collect edges and sort+dedup to avoid pathological open-addressing collisions

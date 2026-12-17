@@ -28,6 +28,7 @@
 #define HEIPROMAP_PARTITION_MANAGER_H
 
 #include <algorithm>
+#include <omp.h>
 #include <vector>
 
 #include "../definitions.h"
@@ -231,18 +232,34 @@ namespace HeiProMap {
             }
         }
 
-        void uncontract(const Mapping &mapping) {
+        void uncontract(const Mapping &mapping, const u64 threads = 1) {
             HEIPROMAP_PROFILE_SCOPE("uncontraction", "PartitionManager", "uncontract");
 
-            for (vertex_t u = 0; u < mapping.get_old_n(); ++u) {
-                vertex_t map_u = mapping.get(u);
-                partition_temp[u] = partition[map_u];
+            const vertex_t n = mapping.get_old_n();
+            const u64 T = (threads > 1 && n >= (1u << 16)) ? threads : 1;
+            n_vertices.initialize(k, 0);
+            if (T == 1) {
+                for (vertex_t u = 0; u < n; ++u) { partition_temp[u] = partition[mapping.get(u)]; }
+                std::swap(partition, partition_temp);
+                for (vertex_t u = 0; u < n; ++u) { n_vertices[partition[u]] += 1; }
+                return;
+            }
+            // per-thread block counts on separate cache lines, summed afterwards
+            std::vector<std::vector<size_t> > counts(T, std::vector<size_t>(k, 0));
+            #pragma omp parallel num_threads(T)
+            {
+                const u64 t = omp_get_thread_num();
+                auto &local = counts[t];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < n; ++u) {
+                    const partition_t id = partition[mapping.get(u)];
+                    partition_temp[u] = id;
+                    local[id] += 1;
+                }
             }
             std::swap(partition, partition_temp);
-
-            n_vertices.initialize(k, 0);
-            for (vertex_t u = 0; u < mapping.get_old_n(); ++u) {
-                n_vertices[partition[u]] += 1;
+            for (u64 t = 0; t < T; ++t) {
+                for (partition_t id = 0; id < k; ++id) { n_vertices[id] += counts[t][id]; }
             }
         }
 
