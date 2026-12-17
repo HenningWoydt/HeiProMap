@@ -44,6 +44,7 @@
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../utility/aligned_array.h"
+#include "../utility/grid_utils.h"
 #include "../utility/memory_pool.h"
 #include "waver_message_refinement.h"
 
@@ -256,20 +257,17 @@ namespace HeiProMap {
                 std::sort(ext_sorted.begin(), ext_sorted.end());
                 const size_t ne = ext_sorted.size();
                 // grid coordinates, so that a distance is two subtractions instead of four divisions
-                const partition_t W = oracle.current_W();
-                const auto dist = [W](const partition_t xp, const partition_t yp, const partition_t xq, const partition_t yq) {
-                    return static_cast<f64>((xp > xq ? xp - xq : xq - xp) + (yp > yq ? yp - yq : yq - yp));
-                };
-                const partition_t from_x = from % W, from_y = from / W;
+                const GridIndex grid(oracle.current_W());
+                partition_t from_x, from_y;
+                grid.xy(from, from_x, from_y);
                 ext_x.resize(ne);
                 ext_y.resize(ne);
                 f64 removed = 0.0, beta_from = 0.0;
                 vanishes.assign(ne, 0);
                 for (size_t i = 0; i < ne; ++i) {
                     const auto &[d, w] = ext_sorted[i];
-                    ext_x[i] = d % W;
-                    ext_y[i] = d / W;
-                    const f64 dist_a = dist(from_x, from_y, ext_x[i], ext_y[i]);
+                    grid.xy(d, ext_x[i], ext_y[i]);
+                    const f64 dist_a = grid_distance(from_x, from_y, ext_x[i], ext_y[i]);
                     const weight_t w_a_d = quotient.weight(from, d);
                     if (w_a_d > 0 && w_a_d == w) {
                         vanishes[i] = 1;
@@ -280,7 +278,8 @@ namespace HeiProMap {
                 out.resize(targets.size());
                 for (size_t t = 0; t < targets.size(); ++t) {
                     const partition_t to = targets[t];
-                    const partition_t to_x = to % W, to_y = to / W;
+                    partition_t to_x, to_y;
+                    grid.xy(to, to_x, to_y);
                     const auto &row = quotient.neighbors(to);
                     f64 delta = removed + beta_from;
                     bool pair_removed = false;
@@ -293,13 +292,13 @@ namespace HeiProMap {
                             continue;
                         }
                         while (j < row.size() && row[j].target < d) { ++j; }
-                        const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                        const f64 dist_c = grid_distance(to_x, to_y, ext_x[i], ext_y[i]);
                         if (j >= row.size() || row[j].target != d) { delta -= alpha_end + alpha_link * dist_c; }
                         delta -= beta_link * static_cast<f64>(w) * dist_c;
                     }
                     if (c.weight_to_own > 0) {
                         const f64 w = static_cast<f64>(c.weight_to_own);
-                        const f64 dist_ca = dist(to_x, to_y, from_x, from_y);
+                        const f64 dist_ca = grid_distance(to_x, to_y, from_x, from_y);
                         if (quotient.weight(to, from) == 0 || pair_removed) { delta -= alpha_end + alpha_link * dist_ca; }
                         delta -= beta_end * w + beta_link * w * dist_ca;
                     }
