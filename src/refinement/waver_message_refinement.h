@@ -260,15 +260,6 @@ namespace HeiProMap {
                 }
             }
 
-            // Requests the row of x, if it is built: the vector header, then the entries (a row has a few lines of them).
-            void prefetch(const partition_t x) const {
-                if (!valid[x]) { return; }
-                const Entry *data = rows[x].data();
-                __builtin_prefetch(data);
-                __builtin_prefetch(data + 8);
-                __builtin_prefetch(data + 16);
-            }
-
             // Edge weight between the blocks x and y (x != y), 0 if they exchange no message.
             weight_t weight(const partition_t x, const partition_t y) {
                 const std::vector<Entry> &row = neighbors(x);
