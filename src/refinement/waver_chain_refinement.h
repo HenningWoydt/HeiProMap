@@ -366,9 +366,6 @@ namespace HeiProMap {
                     }
                 };
 
-                auto gdist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
-                    return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
-                };
 
                 // Move 0
                 const SpecMove &m0 = sc.moves[0];
@@ -411,7 +408,7 @@ namespace HeiProMap {
                     for (const auto &[D, w] : vm.ext) {
                         partition_t dx, dy;
                         ce_grid.xy(D, dx, dy);
-                        const f64 h_ad = gdist(ax, ay, dx, dy);
+                        const f64 h_ad = grid_distance(ax, ay, dx, dy);
                         while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                         const weight_t base_w_AD = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
                         const weight_t w_A_D = base_w_AD + q_delta(A, D);
@@ -426,7 +423,7 @@ namespace HeiProMap {
                             while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
                             const weight_t base_w_CD = (rc_i < rc_sz && row_C[rc_i].target == D) ? row_C[rc_i].weight : 0;
                             const weight_t w_C_D = base_w_CD + q_delta(C, D);
-                            const f64 h_cd = gdist(cx, cy, dx, dy);
+                            const f64 h_cd = grid_distance(cx, cy, dx, dy);
                             if (w_C_D == 0) {
                                 d -= alpha_end + this->alpha_link * h_cd;
                             }
@@ -434,7 +431,7 @@ namespace HeiProMap {
                         }
                     }
                     if (vm.weight_to_own > 0) {
-                        const f64 h_ca = gdist(cx, cy, ax, ay);
+                        const f64 h_ca = grid_distance(cx, cy, ax, ay);
                         const f64 w = static_cast<f64>(vm.weight_to_own);
                         const bool has_C_A = c_in_ext ? true : ((quotient.weight_const(C, A) + q_delta(C, A)) > 0);
                         if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }
@@ -497,9 +494,6 @@ namespace HeiProMap {
                 partition_t ax, ay, cx, cy;
                 ce_grid.xy(A, ax, ay);
                 ce_grid.xy(C, cx, cy);
-                auto gdist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
-                    return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
-                };
                 const auto &row_A = quotient.neighbors_const(A);
                 const auto &row_C = quotient.neighbors_const(C);
                 const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
@@ -510,7 +504,7 @@ namespace HeiProMap {
                 for (const auto &[D, w] : cand.ext) {
                     partition_t dx, dy;
                     ce_grid.xy(D, dx, dy);
-                    const f64 h_ad = gdist(ax, ay, dx, dy);
+                    const f64 h_ad = grid_distance(ax, ay, dx, dy);
                     while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                     const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
                     if (w_A_D > 0 && w_A_D == w) {
@@ -522,7 +516,7 @@ namespace HeiProMap {
                         d += (beta_end + this->beta_link * h_ad) * static_cast<f64>(w);
                     } else {
                         while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
-                        const f64 h_cd = gdist(cx, cy, dx, dy);
+                        const f64 h_cd = grid_distance(cx, cy, dx, dy);
                         if (rc_i >= rc_sz || row_C[rc_i].target != D) {
                             d -= alpha_end + this->alpha_link * h_cd;
                         }
@@ -530,7 +524,7 @@ namespace HeiProMap {
                     }
                 }
                 if (cand.weight_to_own > 0) {
-                    const f64 h_ca = gdist(cx, cy, ax, ay);
+                    const f64 h_ca = grid_distance(cx, cy, ax, ay);
                     const f64 w = static_cast<f64>(cand.weight_to_own);
                     const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
                     if (!has_C_A || pair_A_C_removed) { d -= alpha_end + this->alpha_link * h_ca; }

@@ -564,9 +564,6 @@ namespace HeiProMap {
             std::vector<std::pair<partition_t, weight_t>> commit_ext_buf;
 
             const GridIndex grid(d_oracle.current_W());
-            auto grid_dist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
-                return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
-            };
 
             struct BlockRoom {
                 weight_t self = 0;
@@ -781,7 +778,7 @@ namespace HeiProMap {
                             sc.row_h.resize(r_sz);
                             for (size_t s = 0; s < r_sz; ++s) {
                                 grid.xy(row_A[s].target, sc.row_x[s], sc.row_y[s]);
-                                sc.row_h[s] = grid_dist(ax, ay, sc.row_x[s], sc.row_y[s]);
+                                sc.row_h[s] = grid_distance(ax, ay, sc.row_x[s], sc.row_y[s]);
                             }
                             sc.slot_w.assign(r_sz, 0);
                             row_coords_ready = true;
@@ -888,7 +885,7 @@ namespace HeiProMap {
                             }
                             f64 d = removal_gain + hop_base + beta_end * static_cast<f64>(w_C);
                             if (weight_to_A > 0) {
-                                const f64 h_ca = grid_dist(cx, cy, ax, ay);
+                                const f64 h_ca = grid_distance(cx, cy, ax, ay);
                                 const f64 w = static_cast<f64>(weight_to_A);
                                 d -= beta_end * w + beta_link * w * h_ca;
                                 bool has_C_A = c_in_ext;
@@ -914,7 +911,7 @@ namespace HeiProMap {
                                 for (size_t i = 0; i < n_ext; ++i) {
                                     const auto &[D, w] = sc.ext_neighbors[i];
                                     if (D == C) { h_buf[i] = 0.0; continue; }
-                                    const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
+                                    const f64 h = grid_distance(cx, cy, sc.ext_x[i], sc.ext_y[i]);
                                     h_buf[i] = h;
                                     d -= beta_link * static_cast<f64>(w) * h;
                                 }
@@ -940,7 +937,7 @@ namespace HeiProMap {
                                     const auto &[D, w] = sc.ext_neighbors[i];
                                     if (D == C) { continue; }
                                     while (rc_idx < rc_sz && row_C[rc_idx].target < D) { ++rc_idx; }
-                                    const f64 h = grid_dist(cx, cy, sc.ext_x[i], sc.ext_y[i]);
+                                    const f64 h = grid_distance(cx, cy, sc.ext_x[i], sc.ext_y[i]);
                                     if (rc_idx >= rc_sz || row_C[rc_idx].target != D) { d -= alpha_end + alpha_link * h; }
                                     d -= beta_link * static_cast<f64>(w) * h;
                                     if (can_prune_ub && d <= best_delta + kMinGain) { return; }
@@ -1134,7 +1131,7 @@ namespace HeiProMap {
                             const weight_t w = e_ptr[ei].second;
                             partition_t dx, dy;
                             grid.xy(D, dx, dy);
-                            const f64 h_ad = grid_dist(ax, ay, dx, dy);
+                            const f64 h_ad = grid_distance(ax, ay, dx, dy);
                             while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                             const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
                             if (w_A_D > 0 && w_A_D == w) {
@@ -1146,7 +1143,7 @@ namespace HeiProMap {
                                 delta += (beta_end + beta_link * h_ad) * static_cast<f64>(w);
                             } else {
                                 while (rc_i < rc_sz && row_C[rc_i].target < D) { ++rc_i; }
-                                const f64 h_cd = grid_dist(cx, cy, dx, dy);
+                                const f64 h_cd = grid_distance(cx, cy, dx, dy);
                                 if (rc_i >= rc_sz || row_C[rc_i].target != D) {
                                     delta -= alpha_end + alpha_link * h_cd;
                                 }
@@ -1154,7 +1151,7 @@ namespace HeiProMap {
                             }
                         }
                         if (w_to_A > 0) {
-                            const f64 h_ca = grid_dist(cx, cy, ax, ay);
+                            const f64 h_ca = grid_distance(cx, cy, ax, ay);
                             const f64 w = static_cast<f64>(w_to_A);
                             const bool has_C_A = c_in_ext ? true : (quotient.weight_const(C, A) > 0);
                             if (!has_C_A || pair_A_C_removed) { delta -= alpha_end + alpha_link * h_ca; }
