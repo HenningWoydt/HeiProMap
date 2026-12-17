@@ -47,6 +47,7 @@
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../utility/aligned_array.h"
+#include "../utility/grid_utils.h"
 #include "../utility/memory_pool.h"
 #include "../utility/profiler.h"
 
@@ -117,6 +118,7 @@ namespace HeiProMap {
                                 MemoryPool           *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "swap_refine");
             const size_t W = static_cast<size_t>(d_oracle.current_W());
+            const GridIndex grid(W);
             const size_t H = (p_manager.get_k() + W - 1) / W;
             const partition_t k = p_manager.get_k();
             const int n_threads = std::max(1, static_cast<int>(config.threads));
@@ -222,7 +224,8 @@ namespace HeiProMap {
 
             auto add_grid_nbrs = [&](partition_t center, partition_t skip_p,
                                      std::vector<partition_t> &nbrs, AlignedArray<u8> &seen) {
-                const size_t cx = center % W, cy = center / W;
+                size_t cx, cy;
+                grid.xy(center, cx, cy);
                 if (config.radius == 1) {
                     auto try_q = [&](partition_t q) {
                         if (q < k && q != skip_p && !seen[q]) {
@@ -273,7 +276,8 @@ namespace HeiProMap {
 
             // cost before minus cost after of exchanging the contents of the blocks p and q
             auto swap_gain = [&](partition_t p, int32_t px, int32_t py, partition_t q) -> f64 {
-                const int32_t qx = static_cast<int32_t>(q % W), qy = static_cast<int32_t>(q / W);
+                int32_t qx, qy;
+                grid.xy(q, qx, qy);
                 f64 gain = 0.0;
                 for (const QEntry &e : quot[p]) {
                     if (e.block == q) continue;
@@ -333,7 +337,8 @@ namespace HeiProMap {
                     #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 1024)
                     for (size_t ci = 0; ci < changed_list.size(); ++ci) {
                         const partition_t y = changed_list[ci];
-                        const size_t cy = y / W, cx = y % W;
+                        size_t cx, cy;
+                        grid.xy(y, cx, cy);
                         if (config.radius == 1) {
                             if (cx + 1 < W && y + 1 < k) near_changed[y + 1] = 1;
                             if (cx > 0)                  near_changed[y - 1] = 1;
@@ -379,7 +384,8 @@ namespace HeiProMap {
 
                     get_candidates(p, sc.nbrs, sc.seen);
 
-                    const int32_t px = static_cast<int32_t>(p % W), py = static_cast<int32_t>(p / W);
+                    int32_t px, py;
+                    grid.xy(p, px, py);
                     partition_t best_q = NO_ID;
                     f64 best_gain = config.min_gain;
 
@@ -521,8 +527,7 @@ namespace HeiProMap {
                             if (swapped[e.block]) {
                                 const partition_t nb = partner[e.block];
                                 e.block = nb;
-                                e.x = static_cast<int32_t>(nb % W);
-                                e.y = static_cast<int32_t>(nb / W);
+                                grid.xy(nb, e.x, e.y);
                             }
                         }
                     }
