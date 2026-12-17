@@ -50,6 +50,7 @@
 #include "../utility/aligned_array.h"
 #include "../utility/grid_utils.h"
 #include "../utility/memory_pool.h"
+#include "../utility/parallel_sort.h"
 #include "../utility/profiler.h"
 #include "waver_quotient_rows.h"
 
@@ -934,33 +935,7 @@ namespace HeiProMap {
             // Ties broken by (from, to, via), unique per candidate: the order of all_candidates depends on the
             // thread schedule of phase 1, so without it the commit order varies from run to run.
             const WaverMessageCandidateOrder cmp_ord{all_candidates};
-            if (n_threads > 1 && total_cand_count >= 16384) {
-                const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
-                #pragma omp parallel for schedule(static) num_threads(n_threads)
-                for (int t = 0; t < n_threads; ++t) {
-                    const size_t lo = static_cast<size_t>(t) * chunk;
-                    const size_t hi = std::min(total_cand_count, lo + chunk);
-                    if (lo < hi) { std::sort(order.begin() + lo, order.begin() + hi, cmp_ord); }
-                }
-                std::vector<std::pair<f64, u32>> tmp(total_cand_count);
-                size_t width = chunk;
-                while (width < total_cand_count) {
-                    const size_t num_pairs = (total_cand_count + 2 * width - 1) / (2 * width);
-                    #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(num_pairs)))
-                    for (size_t p = 0; p < num_pairs; ++p) {
-                        const size_t lo = p * 2 * width;
-                        const size_t mid = std::min(total_cand_count, lo + width);
-                        const size_t hi = std::min(total_cand_count, lo + 2 * width);
-                        std::merge(order.begin() + lo, order.begin() + mid,
-                                   order.begin() + mid, order.begin() + hi,
-                                   tmp.begin() + lo, cmp_ord);
-                    }
-                    order.swap(tmp);
-                    width *= 2;
-                }
-            } else {
-                std::sort(order.begin(), order.end(), cmp_ord);
-            }
+            parallel_sort(order, cmp_ord, n_threads);
             return order;
         }
 
