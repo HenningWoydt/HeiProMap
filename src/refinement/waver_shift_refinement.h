@@ -151,8 +151,9 @@ namespace HeiProMap {
             // The cells of an L-shaped path from t to s (inclusive); false if it leaves the grid.
             auto make_path = [&](const partition_t t, const partition_t s, const bool horizontal_first) -> bool {
                 path.clear();
-                int64_t x = static_cast<int64_t>(t) % W, y = static_cast<int64_t>(t) / W;
-                const int64_t sx = static_cast<int64_t>(s) % W, sy = static_cast<int64_t>(s) / W;
+                int64_t x, y, sx, sy;
+                grid.xy(t, x, y);
+                grid.xy(s, sx, sy);
                 auto push = [&]() {
                     const int64_t c = y * W + x;
                     if (c < 0 || c >= static_cast<int64_t>(k)) { return false; }
@@ -192,7 +193,8 @@ namespace HeiProMap {
                         const partition_t b = side == 0 ? entry.second.second : entry.second.first;
                         if (grid.distance(pos[a], pos[b]) <= 1.0) { break; }
                         // move b next to a
-                        const int64_t ax = static_cast<int64_t>(pos[a]) % W, ay = static_cast<int64_t>(pos[a]) / W;
+                        int64_t ax, ay;
+                        grid.xy(pos[a], ax, ay);
                         const int64_t dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
                         f64 best_gain = config.min_gain;
                         std::vector<partition_t> best_path;
