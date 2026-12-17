@@ -148,6 +148,21 @@ namespace HeiProMap {
         f64 best_delta = 0.0;
     };
 
+    // The commit order of the (gain, index) pairs of the candidates: higher gain first, ties broken by (from, to, via),
+    // which is unique per candidate.
+    struct WaverMessageCandidateOrder {
+        const std::vector<WaverMessageCandidate> &candidates;
+
+        bool operator()(const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) const {
+            if (a.first != b.first) { return a.first > b.first; }
+            const WaverMessageCandidate &x = candidates[a.second];
+            const WaverMessageCandidate &y = candidates[b.second];
+            if (x.from != y.from) { return x.from < y.from; }
+            if (x.to != y.to) { return x.to < y.to; }
+            return x.via < y.via;
+        }
+    };
+
     // The free weight of a block (self) and the two largest free weights among its quotient neighbors (max1 of block
     // id1, max2).
     struct WaverBlockRoom {
@@ -485,6 +500,17 @@ namespace HeiProMap {
             for (partition_t A = 0; A < k; ++A) { explore_block(A, iter); }
         }
 
+        // The milliseconds since t.
+        static f64 elapsed_ms(const std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
+        }
+
+        // The orders of the (vertex, slot) pairs of bnd_sorted: by vertex.
+        static bool vertex_less(const std::pair<vertex_t, u32> &a, const std::pair<vertex_t, u32> &b) {
+            return a.first < b.first;
+        }
+        static bool vertex_before(const std::pair<vertex_t, u32> &p, const vertex_t t) { return p.first < t; }
+
         // The largest free weight among block B and its quotient neighbors other than A.
         weight_t max_room_for(const partition_t A, const partition_t B) const {
             const WaverBlockRoom &br = block_room[B];
@@ -557,7 +583,7 @@ namespace HeiProMap {
             sc.bnd_ext_data.clear();
 
             for (size_t vi = 0; vi < nb; ++vi) {
-                prefetch_ahead(g, p_manager, vi, nb, [&](const size_t at) { return bnd_ptr[at]; });
+                prefetch_ahead(g, p_manager, vi, nb, bnd_ptr);
                 const vertex_t u = bnd_ptr[vi];
                 const u32 vi32 = static_cast<u32>(vi);
                 const u32 ext_beg = static_cast<u32>(sc.bnd_ext_data.size());
@@ -584,9 +610,7 @@ namespace HeiProMap {
                                 if (row_A[s].target == D) { slot = static_cast<u32>(s); break; }
                             }
                         } else {
-                            const auto *it = std::lower_bound(
-                                row_A, row_A + r_sz, D,
-                                [](const auto &e, const partition_t t) { return e.target < t; });
+                            const auto *it = std::lower_bound(row_A, row_A + r_sz, D, WaverQuotientRows::target_before);
                             if (it != row_A + r_sz && it->target == D) { slot = static_cast<u32>(it - row_A); }
                         }
                         last_D = D;
@@ -659,8 +683,7 @@ namespace HeiProMap {
                             }
                             const bool use_bs = (gsz > 16);
                             if (use_bs) {
-                                std::sort(sc.bnd_sorted.begin(), sc.bnd_sorted.end(),
-                                          [](const auto &x, const auto &y) { return x.first < y.first; });
+                                std::sort(sc.bnd_sorted.begin(), sc.bnd_sorted.end(), vertex_less);
                             }
                             for (size_t gi = 0; gi < gsz; ++gi) {
                                 const vertex_t u = sc.bnd_sorted[gi].first;
@@ -672,9 +695,8 @@ namespace HeiProMap {
                                             if (sc.bnd_sorted[k_i].first == v) { in_g = true; break; }
                                         }
                                     } else {
-                                        const auto it = std::lower_bound(
-                                            sc.bnd_sorted.begin(), sc.bnd_sorted.end(), v,
-                                            [](const auto &p, const vertex_t t) { return p.first < t; });
+                                        const auto it = std::lower_bound(sc.bnd_sorted.begin(), sc.bnd_sorted.end(), v,
+                                                                         vertex_before);
                                         in_g = (it != sc.bnd_sorted.end() && it->first == v);
                                     }
                                     if (in_g) { weight_to_A -= g.edge_w(j); }
@@ -831,9 +853,7 @@ namespace HeiProMap {
                                         if (row_A[s].target == C) { has_C_A = true; break; }
                                     }
                                 } else {
-                                    const auto *it = std::lower_bound(
-                                        row_A, row_A + r_sz, C,
-                                        [](const auto &e, const partition_t t) { return e.target < t; });
+                                    const auto *it = std::lower_bound(row_A, row_A + r_sz, C, WaverQuotientRows::target_before);
                                     has_C_A = (it != row_A + r_sz && it->target == C);
                                 }
                             }
@@ -913,14 +933,7 @@ namespace HeiProMap {
             }
             // Ties broken by (from, to, via), unique per candidate: the order of all_candidates depends on the
             // thread schedule of phase 1, so without it the commit order varies from run to run.
-            auto cmp_ord = [this](const std::pair<f64, u32> &a, const std::pair<f64, u32> &b) {
-                if (a.first != b.first) { return a.first > b.first; }
-                const WaverMessageCandidate &x = all_candidates[a.second];
-                const WaverMessageCandidate &y = all_candidates[b.second];
-                if (x.from != y.from) { return x.from < y.from; }
-                if (x.to != y.to) { return x.to < y.to; }
-                return x.via < y.via;
-            };
+            const WaverMessageCandidateOrder cmp_ord{all_candidates};
             if (n_threads > 1 && total_cand_count >= 16384) {
                 const size_t chunk = (total_cand_count + n_threads - 1) / n_threads;
                 #pragma omp parallel for schedule(static) num_threads(n_threads)
@@ -1096,9 +1109,6 @@ namespace HeiProMap {
 
         void run() {
             using clock = std::chrono::steady_clock;
-            const auto since = [](const clock::time_point t) {
-                return std::chrono::duration<f64, std::milli>(clock::now() - t).count();
-            };
 
             bool any_move = true;
             for (u64 iter = 0; iter < config.max_iters && any_move; ++iter) {
@@ -1134,8 +1144,8 @@ namespace HeiProMap {
                     t_sc[t].cand_verts.clear();
                     t_sc[t].cand_exts.clear();
                 }
-                const f64 t_p2 = since(t_p2_start);
-                const f64 t_total = since(iter_start);
+                const f64 t_p2 = elapsed_ms(t_p2_start);
+                const f64 t_total = elapsed_ms(iter_start);
                 const f64 t_p1 = t_total - t_p2;
                 if (n_moves > 0) { any_move = true; }
                 if (config.verbose) {

@@ -44,18 +44,17 @@ namespace HeiProMap {
     // The scans over the edges of a list of vertices read the neighbor list of a vertex and the block of each neighbor,
     // at random places of arrays that are far larger than the cache. While vertex i is worked on, the data of the next
     // ones is requested: the start of the neighbor list of vertex i + 8, the neighbor list of vertex i + 4, the
-    // blocks of the neighbors of vertex i + 2. vertex(j) gives the j-th vertex of the list of n.
-    template<typename VertexAt>
-    void prefetch_ahead(const CSRGraph &g, const PartitionManager &pm, const size_t i, const size_t n,
-                        const VertexAt &vertex) {
-        if (i + 8 < n) { __builtin_prefetch(&g.neighborhoods[vertex(i + 8)]); }
+    // blocks of the neighbors of vertex i + 2. verts: the list of n vertices.
+    inline void prefetch_ahead(const CSRGraph &g, const PartitionManager &pm, const size_t i, const size_t n,
+                               const vertex_t *verts) {
+        if (i + 8 < n) { __builtin_prefetch(&g.neighborhoods[verts[i + 8]]); }
         if (i + 4 < n) {
-            const vertex_t u = vertex(i + 4);
+            const vertex_t u = verts[i + 4];
             __builtin_prefetch(&g.edges_v[g.neighborhoods[u]]);
             if (!g.uniform_e_weights) { __builtin_prefetch(&g.edges_w[g.neighborhoods[u]]); }
         }
         if (i + 2 < n) {
-            const vertex_t u = vertex(i + 2);
+            const vertex_t u = verts[i + 2];
             for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
                 __builtin_prefetch(&pm[g.edges_v[j]]);
             }
@@ -71,6 +70,10 @@ namespace HeiProMap {
             partition_t target;
             weight_t weight;
         };
+
+        // The orders of a row: by target block.
+        static bool target_before(const Entry &e, const partition_t t) { return e.target < t; }
+        static bool target_less(const Entry &a, const Entry &b) { return a.target < b.target; }
 
         void initialize(const CSRGraph &t_g, const PartitionManager &t_pm, const BoundaryVertexManager &t_bv, const partition_t k) {
             g = &t_g;
@@ -94,8 +97,7 @@ namespace HeiProMap {
             inline weight_t weight(const partition_t x, const partition_t y) const {
                 const Entry *beg = data.data() + off[x];
                 const Entry *end = data.data() + off[x + 1];
-                const Entry *it = std::lower_bound(beg, end, y,
-                                                   [](const Entry &e, const partition_t t) { return e.target < t; });
+                const Entry *it = std::lower_bound(beg, end, y, target_before);
                 return (it != end && it->target == y) ? it->weight : 0;
             }
 
@@ -134,8 +136,7 @@ namespace HeiProMap {
 
         weight_t weight_const(const partition_t x, const partition_t y) const {
             const std::vector<Entry> &row = rows[x];
-            const auto it = std::lower_bound(row.begin(), row.end(), y,
-                                             [](const Entry &e, const partition_t t) { return e.target < t; });
+            const auto it = std::lower_bound(row.begin(), row.end(), y, target_before);
             return it != row.end() && it->target == y ? it->weight : 0;
         }
 
@@ -169,7 +170,7 @@ namespace HeiProMap {
                         nb = local_bnd.size();
                     }
                     for (size_t bi = 0; bi < nb; ++bi) {
-                        prefetch_ahead(*g, *pm, bi, nb, [&](const size_t at) { return bptr[at]; });
+                        prefetch_ahead(*g, *pm, bi, nb, bptr);
                         const vertex_t u = bptr[bi];
                         for (size_t j = g->neighborhoods[u]; j < g->neighborhoods[u + 1]; ++j) {
                             const partition_t d = (*pm)[g->edges_v[j]];
@@ -185,8 +186,7 @@ namespace HeiProMap {
                     std::vector<Entry> &row = rows[x];
                     row.clear();
                     if (!local_tmp.empty()) {
-                        std::sort(local_tmp.begin(), local_tmp.end(),
-                                  [](const Entry &a, const Entry &b) { return a.target < b.target; });
+                        std::sort(local_tmp.begin(), local_tmp.end(), target_less);
                         size_t wr = 0;
                         for (size_t rd = 1; rd < local_tmp.size(); ++rd) {
                             if (local_tmp[rd].target == local_tmp[wr].target) {
@@ -205,8 +205,7 @@ namespace HeiProMap {
         // Edge weight between the blocks x and y (x != y), 0 if they exchange no message.
         weight_t weight(const partition_t x, const partition_t y) {
             const std::vector<Entry> &row = neighbors(x);
-            const auto it = std::lower_bound(row.begin(), row.end(), y,
-                                             [](const Entry &e, const partition_t t) { return e.target < t; });
+            const auto it = std::lower_bound(row.begin(), row.end(), y, target_before);
             return it != row.end() && it->target == y ? it->weight : 0;
         }
 
@@ -215,8 +214,7 @@ namespace HeiProMap {
         void add(const partition_t x, const partition_t y, const weight_t delta) {
             if (!valid[x]) { return; }
             std::vector<Entry> &row = rows[x];
-            auto it = std::lower_bound(row.begin(), row.end(), y,
-                                       [](const Entry &e, const partition_t t) { return e.target < t; });
+            auto it = std::lower_bound(row.begin(), row.end(), y, target_before);
             if (it != row.end() && it->target == y) {
                 it->weight += delta;
                 if (it->weight == 0) { row.erase(it); }
