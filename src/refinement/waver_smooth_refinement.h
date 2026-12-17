@@ -161,13 +161,6 @@ namespace HeiProMap {
             return lo * static_cast<u64>(k) + hi + 1; // +1 ensures key is never 0 (empty sentinel)
         }
 
-        /// Returns Manhattan distance between PE `p` and PE `q` on a grid of width `W`.
-        static inline f64 grid_dist(const partition_t p, const partition_t q, const int64_t W) {
-            const int64_t dx = static_cast<int64_t>(p) % W - static_cast<int64_t>(q) % W;
-            const int64_t dy = static_cast<int64_t>(p) / W - static_cast<int64_t>(q) / W;
-            return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
-        }
-
         /// Returns elapsed milliseconds since `t`.
         static inline f64 elapsed_ms(const std::chrono::steady_clock::time_point t) {
             return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -327,7 +320,7 @@ namespace HeiProMap {
                                       const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
                                       const size_t capacity = 0, WaverRegionLoad *ext_tracker = nullptr) {
             const partition_t k = p_manager.get_k();
-            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+            const GridIndex grid(d_oracle.current_W());
             const WaverRegionLoad::Weights &weights = config.costs;
 
             WaverRegionLoad local_tracker;
@@ -409,7 +402,7 @@ namespace HeiProMap {
 
                     for (auto &e: around) {
                         e.cut_a = cut.get(pair_key(k, a, e.block));
-                        e.dist_a = grid_dist(a, e.block, W);
+                        e.dist_a = grid.distance(a, e.block);
                     }
 
                     f64 best_delta = -config.min_gain;
@@ -432,7 +425,7 @@ namespace HeiProMap {
                             const int64_t before_a = other.cut_a, after_a = before_a - n_c;
                             const int64_t before_b = cut.get(pair_key(k, b, c)), after_b = before_b + n_c;
                             pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                            delta += config.hop_weight * static_cast<f64>(n_c) * (grid_dist(b, c, W) - other.dist_a);
+                            delta += config.hop_weight * static_cast<f64>(n_c) * (grid.distance(b, c) - other.dist_a);
                         }
                         delta += 2.0 * weights.message * static_cast<f64>(pairs);
 

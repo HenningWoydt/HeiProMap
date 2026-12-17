@@ -18,6 +18,7 @@
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 
 namespace HeiProMap {
@@ -129,11 +130,7 @@ namespace HeiProMap {
             // pos[block]: the cell of a block; occ[cell]: the block in it (or NO_ID)
             std::vector<partition_t> pos(k), occ(k);
             for (partition_t x = 0; x < k; ++x) { pos[x] = x; occ[x] = x; }
-            auto dist = [&](const partition_t p, const partition_t q) -> f64 {
-                const int64_t dx = static_cast<int64_t>(p) % W - static_cast<int64_t>(q) % W;
-                const int64_t dy = static_cast<int64_t>(p) / W - static_cast<int64_t>(q) / W;
-                return static_cast<f64>((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
-            };
+            const GridIndex grid(static_cast<u64>(W));
 
             std::vector<char> in_set(k, 0);
             // The hop cost of the blocks in `set` at their current cells, with the others fixed.
@@ -142,7 +139,7 @@ namespace HeiProMap {
                 for (const partition_t x: set) { in_set[x] = 1; }
                 for (const partition_t x: set) {
                     for (const Row &r: rows[x]) {
-                        const f64 d = r.weight * dist(pos[x], pos[r.target]);
+                        const f64 d = r.weight * grid.distance(pos[x], pos[r.target]);
                         c += in_set[r.target] ? 0.5 * d : d;
                     }
                 }
@@ -180,8 +177,8 @@ namespace HeiProMap {
                 std::vector<std::pair<f64, std::pair<partition_t, partition_t> > > msgs;
                 for (partition_t x = 0; x < k; ++x) {
                     for (const Row &r: rows[x]) {
-                        if (x < r.target && dist(pos[x], pos[r.target]) > 1.0) {
-                            msgs.push_back({r.weight * dist(pos[x], pos[r.target]), {x, r.target}});
+                        if (x < r.target && grid.distance(pos[x], pos[r.target]) > 1.0) {
+                            msgs.push_back({r.weight * grid.distance(pos[x], pos[r.target]), {x, r.target}});
                         }
                     }
                 }
@@ -193,7 +190,7 @@ namespace HeiProMap {
                     for (int side = 0; side < 2; ++side) {
                         const partition_t a = side == 0 ? entry.second.first : entry.second.second;
                         const partition_t b = side == 0 ? entry.second.second : entry.second.first;
-                        if (dist(pos[a], pos[b]) <= 1.0) { break; }
+                        if (grid.distance(pos[a], pos[b]) <= 1.0) { break; }
                         // move b next to a
                         const int64_t ax = static_cast<int64_t>(pos[a]) % W, ay = static_cast<int64_t>(pos[a]) / W;
                         const int64_t dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};

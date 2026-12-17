@@ -65,12 +65,22 @@ namespace HeiProMap {
             }
             x = static_cast<T>(id) - y * static_cast<T>(W);
         }
+
+        // Manhattan distance between cells p and q.
+        inline f64 distance(const partition_t p, const partition_t q) const;
     };
 
     // Manhattan distance between grid cells (x1, y1) and (x2, y2).
     template<typename T>
     inline f64 grid_distance(const T x1, const T y1, const T x2, const T y2) {
         return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
+    }
+
+    inline f64 GridIndex::distance(const partition_t p, const partition_t q) const {
+        int64_t px, py, qx, qy;
+        xy(p, px, py);
+        xy(q, qx, qy);
+        return grid_distance(px, py, qx, qy);
     }
 }
 
