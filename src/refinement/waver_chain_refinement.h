@@ -129,42 +129,6 @@ namespace HeiProMap {
                         MemoryPool *t_pool = nullptr)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
 
-            void run() {
-                f64 first_gain = 0.0;
-                std::vector<partition_t> targets;
-                for (u64 round = 0; round < cfg.max_rounds; ++round) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "round");
-                    const std::vector<partition_t> order = blocks_by_degree();
-                    u64 attempts = 0, committed = 0, rolled_back = 0;
-                    f64 gain = 0.0;
-                    for (const partition_t a: order) {
-                        targets.clear();
-                        for (const auto &he: quotient.neighbors(a)) { targets.push_back(he.target); }
-                        for (const partition_t b: targets) {
-                            if (quotient.weight(a, b) == 0) { continue; }
-                            f64 chain_gain = 0.0;
-                            const int result = try_chain(a, b, chain_gain);
-                            if (result == 0) { continue; }
-                            ++attempts;
-                            if (result > 0) {
-                                ++committed;
-                                ++epoch;
-                                gain += chain_gain;
-                            } else {
-                                ++rolled_back;
-                            }
-                        }
-                    }
-                    if (cfg.verbose) {
-                        std::cout << "[chain] round " << round << ": " << attempts << " chains tried, " << committed
-                                  << " kept, " << rolled_back << " undone, gain " << gain << std::endl;
-                    }
-                    if (committed == 0) { break; }
-                    if (round == 0) { first_gain = gain; }
-                    if (cfg.min_round_gain > 0.0 && gain < cfg.min_round_gain * first_gain) { break; }
-                }
-            }
-
             bool can_resolve(const partition_t a, const partition_t c, const weight_t group_weight) {
                 const weight_t over = pm.bweights[c] + group_weight - pm.get_lmax(c);
                 if (over <= 0) { return true; }
@@ -184,44 +148,6 @@ namespace HeiProMap {
                 return false;
             }
 
-            int try_chain(const partition_t a, const partition_t b, f64 &total) {
-                const weight_t group_weight = weight_for(a, b);
-                if (group_weight == 0 || pm.bweights[a] - group_weight < pm.get_lmin(a)) { return 0; }
-                Candidate first;
-                collect_group(a, b, first.group);
-                if (first.group.empty()) { return 0; }
-                measure(a, first);
-
-                std::vector<partition_t> targets;
-                targets_of(a, b, targets);
-                partition_t best_c = NO_ID;
-                f64 best_delta = cfg.min_gain;
-                deltas(a, targets, first, target_deltas);
-                for (size_t t = 0; t < targets.size(); ++t) {
-                    if (target_deltas[t] > best_delta) {
-                        best_delta = target_deltas[t];
-                        best_c = targets[t];
-                    }
-                }
-                if (best_c == NO_ID) { return 0; }
-                if (!can_resolve(a, best_c, first.weight)) { return 0; }
-
-                std::vector<Move> chain;
-                total = best_delta;
-                apply(first, a, best_c);
-                for (const vertex_t u: first.group) { locked[u] = 1; }
-                chain.push_back(Move{first.group, a, best_c});
-
-                partition_t cur = best_c;
-                bool resolved = pm.bweights[cur] <= pm.get_lmax(cur);
-                for (u64 depth = 1; !resolved && depth < cfg.max_depth; ++depth) {
-                    const bool last = depth + 1 == cfg.max_depth;
-                    if (!eject(cur, last, chain, total, cur, cfg.partial)) { break; }
-                    resolved = pm.bweights[cur] <= pm.get_lmax(cur);
-                }
-
-                return finish(chain, resolved, total, cfg.min_gain);
-            }
 
             auto &get_quotient() { return quotient; }
 
@@ -1901,11 +1827,6 @@ namespace HeiProMap {
                            MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "refine");
             const int n_threads = std::max(1, static_cast<int>(config.threads));
-            if (n_threads <= 1) {
-                ChainEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                             alpha_end, beta_end, alpha_link, beta_link, pool).run();
-                return;
-            }
 
             // Two-phase with zero-copy shared QuotientRows + lightweight thread-local overlays:
             // (1) Pre-build ONE shared QuotientRows in parallel; worker threads speculate chains using tiny overlays.
