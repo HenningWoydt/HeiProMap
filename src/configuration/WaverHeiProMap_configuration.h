@@ -160,7 +160,6 @@ namespace HeiProMap {
             {"--corner-tau", "", "Corner refinement: a contact of w cut edges counts as 1 - exp(-w / tau) messages.", "", "", false},
             {"--corner-top", "", "Corner refinement: the share of PEs, busiest first, whose vertices are tried in a round.", "", "", false},
             {"--corner-swap-top", "", "Corner refinement: a swap into a full PE is only tried for this share of the (vertex, PE) pairs whose single move raises the objective least (1: all).", "", "", false},
-            {"--corner-pair", "", "Corner refinement: the objective is the sum over message pairs of (load_a + load_b)^power instead of sum(load^power), since a message needs both engines (0/1).", "", "", false},
             {"--corner-swaps", "", "Corner refinement: neighbors in a full PE a vertex may be swapped with.", "", "", false},
             {"--corner-cutoff-fraction", "", "Corner refinement: stop serial commit when remaining theoretical gain drops below this fraction (0.0 to disable).", "0.30", "", false},
             {"--corner-round-gain", "", "Corner refinement: stop when a round lowers the objective by less than this share (0: run all rounds).", "", "", false},
@@ -832,7 +831,6 @@ namespace HeiProMap {
             if (is_set("--corner-tau")) waver_corner_refinement_config.tau = std::stod(get("--corner-tau"));
             if (is_set("--corner-top")) waver_corner_refinement_config.top_fraction = std::stod(get("--corner-top"));
             if (is_set("--corner-swap-top")) waver_corner_refinement_config.swap_top = std::stod(get("--corner-swap-top"));
-            if (is_set("--corner-pair")) waver_corner_refinement_config.pair_objective = std::stoull(get("--corner-pair")) != 0;
             if (is_set("--corner-swaps")) waver_corner_refinement_config.swap_tries = std::stoull(get("--corner-swaps"));
             if (is_set("--corner-cutoff-fraction")) waver_corner_refinement_config.gain_cutoff_fraction = std::stod(get("--corner-cutoff-fraction"));
             if (is_set("--corner-round-gain")) waver_corner_refinement_config.round_gain = std::stod(get("--corner-round-gain"));

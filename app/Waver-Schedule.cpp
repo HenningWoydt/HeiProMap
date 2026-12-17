@@ -21,7 +21,6 @@ int main(int argc, char *argv[]) {
     std::string graph, topology, mapping, costs;
     u64 seed = 0, chain_print = 20, top_pes = 0, drop_hops = 0, drop_values = 0, seeds = 1, remap_rounds = 0, crit_orders = 0, remap_iters = 1;
     f64 imbalance = 0.03, power = 6.0, tau = 2.0, crit_lambda = 4.0;
-    bool pair_objective = false;
     std::string remap_out, order_name = "random", analysis_out;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string key = argv[i], value = argv[i + 1];
@@ -31,7 +30,6 @@ int main(int argc, char *argv[]) {
         else if (key == "--costs") costs = value;
         else if (key == "--schedule-seed") seed = std::stoull(value);
         else if (key == "--chain") chain_print = std::stoull(value);
-        else if (key == "--remap-pair") pair_objective = value != "0";
         else if (key == "--analysis-out") analysis_out = value;
         else if (key == "--crit-orders") crit_orders = std::stoull(value);
         else if (key == "--crit-lambda") crit_lambda = std::stod(value);
@@ -75,7 +73,6 @@ int main(int argc, char *argv[]) {
         rc.max_rounds = remap_rounds;
         rc.power = power;
         rc.tau = tau;
-        rc.pair_objective = pair_objective;
         rc.verbose = false;
         std::cout << "makespan before (median of " << seeds << "): " << median_makespan(part) << std::endl;
         const weight_t lmax = static_cast<weight_t>(std::ceil((1.0 + imbalance) * static_cast<f64>(g.n) / K));
