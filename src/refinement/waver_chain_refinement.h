@@ -45,6 +45,7 @@
 
 #include <malloc.h>
 #include "../definitions.h"
+#include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 #include "../utility/memory_pool.h"
 #include "waver_group_moves.h"
@@ -398,8 +399,8 @@ namespace HeiProMap {
                         return 0;
                     };
                     partition_t ax, ay, cx, cy;
-                    ce_grid_xy(A, ax, ay);
-                    ce_grid_xy(C, cx, cy);
+                    ce_grid.xy(A, ax, ay);
+                    ce_grid.xy(C, cx, cy);
                     const auto &row_A = quotient.neighbors_const(A);
                     const auto &row_C = quotient.neighbors_const(C);
                     const size_t ra_sz = row_A.size(), rc_sz = row_C.size();
@@ -409,7 +410,7 @@ namespace HeiProMap {
                     bool c_in_ext = false;
                     for (const auto &[D, w] : vm.ext) {
                         partition_t dx, dy;
-                        ce_grid_xy(D, dx, dy);
+                        ce_grid.xy(D, dx, dy);
                         const f64 h_ad = gdist(ax, ay, dx, dy);
                         while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                         const weight_t base_w_AD = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
@@ -485,17 +486,7 @@ namespace HeiProMap {
             }
 
             // Fast two-pointer exact delta using quotient.neighbors_const + reciprocal grid_xy
-            partition_t ce_grid_W = 1;
-            u64 ce_inv_W = 0;
-            inline void ce_grid_xy(const partition_t id, partition_t &x, partition_t &y) const {
-                if (__builtin_expect(ce_grid_W >= 2 && static_cast<u64>(id) < (u64{1} << 32), 1)) {
-                    y = static_cast<partition_t>((static_cast<__uint128_t>(id) * ce_inv_W) >> 64);
-                    x = id - y * ce_grid_W;
-                } else {
-                    y = id / ce_grid_W;
-                    x = id - y * ce_grid_W;
-                }
-            }
+            GridIndex ce_grid;
 
             f64 fast_delta(const partition_t A, const partition_t C, Candidate &cand) const {
                 if (cand.ext.size() > 1) {
@@ -503,8 +494,8 @@ namespace HeiProMap {
                               [](const auto &x, const auto &y) { return x.first < y.first; });
                 }
                 partition_t ax, ay, cx, cy;
-                ce_grid_xy(A, ax, ay);
-                ce_grid_xy(C, cx, cy);
+                ce_grid.xy(A, ax, ay);
+                ce_grid.xy(C, cx, cy);
                 auto gdist = [](const partition_t x1, const partition_t y1, const partition_t x2, const partition_t y2) -> f64 {
                     return static_cast<f64>((x1 > x2 ? x1 - x2 : x2 - x1) + (y1 > y2 ? y1 - y2 : y2 - y1));
                 };
@@ -517,7 +508,7 @@ namespace HeiProMap {
                 bool c_in_ext = false;
                 for (const auto &[D, w] : cand.ext) {
                     partition_t dx, dy;
-                    ce_grid_xy(D, dx, dy);
+                    ce_grid.xy(D, dx, dy);
                     const f64 h_ad = gdist(ax, ay, dx, dy);
                     while (ra_i < ra_sz && row_A[ra_i].target < D) { ++ra_i; }
                     const weight_t w_A_D = (ra_i < ra_sz && row_A[ra_i].target == D) ? row_A[ra_i].weight : 0;
@@ -548,11 +539,7 @@ namespace HeiProMap {
             }
 
             void init_fast_grid() {
-                ce_grid_W = this->oracle.current_W();
-                if (ce_grid_W >= 2) {
-                    ce_inv_W = static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(ce_grid_W) - 1) /
-                                                static_cast<__uint128_t>(ce_grid_W));
-                }
+                ce_grid = GridIndex(this->oracle.current_W());
             }
 
             bool replay(const SpecChain &sc, f64 &total, std::vector<DeltaMove> *out_moves = nullptr) {
@@ -689,18 +676,7 @@ namespace HeiProMap {
             }
 
             // Fast reciprocal for grid division (same as GridDistanceOracle)
-            partition_t grid_W = 1;
-            u64 grid_inv_W = 0;
-
-            inline void grid_xy(const partition_t id, partition_t &x, partition_t &y) const {
-                if (__builtin_expect(grid_W >= 2 && static_cast<u64>(id) < (u64{1} << 32), 1)) {
-                    y = static_cast<partition_t>((static_cast<__uint128_t>(id) * grid_inv_W) >> 64);
-                    x = id - y * grid_W;
-                } else {
-                    y = id / grid_W;
-                    x = id - y * grid_W;
-                }
-            }
+            GridIndex grid;
 
             // Reusable scratch vectors (zero per-call heap allocations)
             Candidate spec_first;
@@ -1065,7 +1041,7 @@ namespace HeiProMap {
                     return static_cast<f64>((xp > xq ? xp - xq : xq - xp) + (yp > yq ? yp - yq : yq - yp));
                 };
                 partition_t from_x, from_y;
-                grid_xy(from, from_x, from_y);
+                grid.xy(from, from_x, from_y);
                 ext_x.resize(ne);
                 ext_y.resize(ne);
                 f64 removed = 0.0, beta_from = 0.0;
@@ -1078,7 +1054,7 @@ namespace HeiProMap {
                     for (size_t i = 0; i < ne; ++i) {
                         const auto &[d, w] = ext_sorted[i];
                         if (w > max_ext_w) { max_ext_w = w; }
-                        grid_xy(d, ext_x[i], ext_y[i]);
+                        grid.xy(d, ext_x[i], ext_y[i]);
                         const f64 dist_a = dist(from_x, from_y, ext_x[i], ext_y[i]);
                         while (rf_j < rf_sz && row_from[rf_j].target < d) { ++rf_j; }
                         const weight_t w_a_d = (rf_j < rf_sz && row_from[rf_j].target == d) ? row_from[rf_j].weight : 0;
@@ -1102,7 +1078,7 @@ namespace HeiProMap {
                 for (size_t t = 0; t < targets.size(); ++t) {
                     const partition_t to = targets[t];
                     partition_t to_x, to_y;
-                    grid_xy(to, to_x, to_y);
+                    grid.xy(to, to_x, to_y);
                     weight_t w_to = 0;
                     bool to_in_ext = false;
                     bool pair_removed = false;
@@ -1217,7 +1193,7 @@ namespace HeiProMap {
                 for (size_t t = 0; t < nt; ++t) {
                     const partition_t to = targets[t];
                     partition_t to_x, to_y;
-                    grid_xy(to, to_x, to_y);
+                    grid.xy(to, to_x, to_y);
                     weight_t w_to = 0;
                     bool to_in_ext = false;
                     bool pair_removed = false;
@@ -1715,11 +1691,7 @@ namespace HeiProMap {
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl),
                   can_prune_ub(t_ae >= 0.0 && t_be >= 0.0 && t_al >= 0.0 && t_bl >= 0.0),
                   ext_arena(t_ext_arena), worker_tid(t_tid) {
-                grid_W = oracle.current_W();
-                if (grid_W >= 2) {
-                    grid_inv_W = static_cast<u64>(((__uint128_t{1} << 64) + static_cast<__uint128_t>(grid_W) - 1) /
-                                                  static_cast<__uint128_t>(grid_W));
-                }
+                grid = GridIndex(oracle.current_W());
             }
 
             // Explore block a in ONE DRAM pass over bv(a) (L1-cached per-vertex summary),
@@ -1729,7 +1701,7 @@ namespace HeiProMap {
                 const size_t nn = row.size();
                 if (nn == 0) { return; }
                 partition_t ax, ay;
-                grid_xy(a, ax, ay);
+                grid.xy(a, ax, ay);
                 outer_nbrs.resize(nn);
                 outer_x.resize(nn);
                 outer_y.resize(nn);
@@ -1739,7 +1711,7 @@ namespace HeiProMap {
                     const partition_t nb_id = row[i].target;
                     outer_nbrs[i] = nb_id;
                     outer_row_w[i] = row[i].weight;
-                    grid_xy(nb_id, outer_x[i], outer_y[i]);
+                    grid.xy(nb_id, outer_x[i], outer_y[i]);
                     outer_h[i] = static_cast<f64>((ax > outer_x[i] ? ax - outer_x[i] : outer_x[i] - ax) +
                                                   (ay > outer_y[i] ? ay - outer_y[i] : outer_y[i] - ay));
                 }
