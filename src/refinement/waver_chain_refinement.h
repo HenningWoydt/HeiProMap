@@ -49,6 +49,7 @@
 #include "../utility/profiler.h"
 #include "../utility/memory_pool.h"
 #include "../utility/parallel_sort.h"
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
 
 namespace HeiProMap {
@@ -113,9 +114,8 @@ namespace HeiProMap {
         using Candidate = Base::Candidate;
         using Move = Base::Move;
 
-        template<typename DistanceOracleT>
-        class ChainEngine : public Base::Engine<DistanceOracleT> {
-            using E = Base::Engine<DistanceOracleT>;
+        class ChainEngine : public Base::Engine<GridDistanceOracle> {
+            using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked; using E::target_deltas;
             using E::collect_group; using E::measure; using E::targets_of; using E::deltas;
             using E::apply; using E::eject; using E::finish; using E::alpha_end; using E::beta_end;
@@ -127,7 +127,7 @@ namespace HeiProMap {
             Candidate spec_first;
             std::vector<Move> spec_chain;
 
-            ChainEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
+            ChainEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
                         const WaverChainRefinementConfiguration &t_cfg,
                         const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                         MemoryPool *t_pool = nullptr)
@@ -424,7 +424,6 @@ namespace HeiProMap {
         // Lightweight thread-local read-only + tiny overlay worker for parallel chain speculation.
         // Eliminates n_threads full copies of PartitionManager, QuotientRows, in_group(g.n), and locked(g.n),
         // saving ~16 GB on L4 (~13.5 GB on crmhl-level-c) and all redundant quotient builds / memcpys.
-        template<typename DistanceOracleT>
         class SpecWorker {
             using QuotientRows = Base::Quotient;
             using FlatView = typename QuotientRows::FlatView;
@@ -437,7 +436,7 @@ namespace HeiProMap {
             const FlatView &base_q;
             const std::vector<WaverBlockRoom> *base_room;
             const char *touched_filter = nullptr;
-            const DistanceOracleT &oracle;
+            const GridDistanceOracle &oracle;
             const WaverChainRefinementConfiguration &cfg;
             const f64 alpha_end, beta_end, alpha_link, beta_link;
             const bool can_prune_ub;
@@ -1367,7 +1366,7 @@ namespace HeiProMap {
 
         public:
             SpecWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
-                       const FlatView &t_q, const DistanceOracleT &t_oracle,
+                       const FlatView &t_q, const GridDistanceOracle &t_oracle,
                        const WaverChainRefinementConfiguration &t_cfg,
                        const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl,
                        std::vector<std::pair<partition_t, weight_t> > *t_ext_arena = nullptr,
@@ -1651,11 +1650,10 @@ namespace HeiProMap {
         };
 
     public:
-        template<typename DistanceOracleT>
         static void refine(graph_t &g,
                            p_manager_t &p_manager,
                            bv_manager_t &bv_manager,
-                           const DistanceOracleT &d_oracle,
+                           const GridDistanceOracle &d_oracle,
                            const WaverChainRefinementConfiguration &config,
                            const f64 alpha_end,
                            const f64 beta_end,
@@ -1670,7 +1668,7 @@ namespace HeiProMap {
             // (2) Serial replay on primary engine (whose QuotientRows is already warm), best gain first.
             const u32 K = p_manager.get_k();
             {
-            ChainEngine<DistanceOracleT> primary(g, p_manager, bv_manager, d_oracle, config,
+            ChainEngine primary(g, p_manager, bv_manager, d_oracle, config,
                                                  alpha_end, beta_end, alpha_link, beta_link, pool);
             primary.init_fast_grid();
 
@@ -1703,7 +1701,7 @@ namespace HeiProMap {
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
-                    SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
+                    SpecWorker worker(g, p_manager, bv_manager, flat_q,
                                                        d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
                                                        &t_exts[tid], tid, &block_room, &flat_bv);
                     auto &local_found = found[tid];
@@ -1821,7 +1819,7 @@ namespace HeiProMap {
                 if (n_threads > 1 && serial_queue.size() >= 512) {
                     std::vector<u32> next_serial;
                     std::vector<u32> cand_batch;
-                    std::vector<typename ChainEngine<DistanceOracleT>::VerifiedChain> verified;
+                    std::vector<ChainEngine::VerifiedChain> verified;
                     std::vector<u32> commit_batch;
                     for (int wave = 1; wave < 6 && serial_queue.size() >= 512; ++wave) {
                         ++wave_epoch;
@@ -2008,7 +2006,7 @@ namespace HeiProMap {
                     #pragma omp parallel num_threads(n_threads)
                     {
                         const int tid = omp_get_thread_num();
-                        SpecWorker<DistanceOracleT> worker(g, p_manager, bv_manager, flat_q,
+                        SpecWorker worker(g, p_manager, bv_manager, flat_q,
                                                            d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
                                                            &t_exts[tid], tid, &block_room, retry_fbv_ptr,
                                                            primary.touched_blocks.data());
