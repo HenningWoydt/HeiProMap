@@ -105,6 +105,13 @@ namespace HeiProMap {
         }
     };
 
+    // Counters of the serial replay of chain refinement, for the verbose output.
+    struct WaverChainSerialStats {
+        u64 touched = 0; // skipped because a block was touched by an earlier chain
+        u64 ok = 0;      // replayed
+        u64 fail = 0;    // replay rejected
+    };
+
     // Chain refinement: combines messages by moving a sender group into a block that has no room for it.
     class WaverChainRefinement {
         using Base = WaverGroupMoves;
@@ -1692,6 +1699,8 @@ namespace HeiProMap {
         std::vector<WaverBlockRoom> block_room;
         std::vector<u32> wave_stamp;
         u32 wave_epoch = 0;
+        u64 committed = 0; // the chains committed in the current round
+        f64 gain = 0.0;    // their summed gain
 
         WaverChainRefinement(graph_t &t_g,
                              p_manager_t &t_p_manager,
@@ -1783,322 +1792,22 @@ namespace HeiProMap {
                 const f64 t0 = omp_get_wtime();
                 typename Base::Quotient::FlatView flat_q;
                 {
-                bv_manager_t::FlatView flat_bv;
-                {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "build_q");
-                    bv_manager.build_flat_view(flat_bv, n_threads);
-                    primary.get_quotient().build_all_parallel(n_threads, &flat_bv);
-                    primary.get_quotient().build_flat_view(flat_q, n_threads);
-                    build_block_rooms(block_room, p_manager, flat_q, n_threads);
-                }
-                primary.reset_touched();
-                for (int t = 0; t < n_threads; ++t) {
-                    found[t].clear();
-                    t_exts[t].clear();
-                }
-
-                {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase1");
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    SpecWorker worker(g, p_manager, bv_manager, flat_q,
-                                                       d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
-                                                       &t_exts[tid], tid, &block_room, &flat_bv);
-                    auto &local_found = found[tid];
-                    #pragma omp for schedule(dynamic, 128)
-                    for (u32 a = 0; a < K; ++a) {
-                        if (flat_bv.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
-                            continue;
-                        }
-                        worker.explore_block(a, local_found);
-                    }
-                }
-                }
+                    bv_manager_t::FlatView flat_bv;
+                    build_quotient(flat_q, flat_bv);
+                    speculate(flat_q, flat_bv);
                 } // free flat_bv immediately after phase1
                 const f64 t1 = t0;
                 const f64 t2 = omp_get_wtime();
-                u64 committed = 0, rolled_back = 0;
-                f64 gain = 0.0;
+                committed = 0;
+                gain = 0.0;
                 std::vector<WaverChainSpecChain> all;
                 std::vector<const WaverChainSpecChain *> retry;
-                {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase2");
-                const f64 tp2_0 = omp_get_wtime();
-                const size_t total_found = gather_chains(found, all);
-                // Sort lightweight (gain, index) pairs in parallel instead of moving heavy WaverChainSpecChain objects
-                std::vector<std::pair<f64, u32>> order(total_found);
-                f64 remaining = 0.0;
-                #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:remaining) if(total_found >= 16384)
-                for (size_t i = 0; i < total_found; ++i) {
-                    order[i] = {all[i].gain, static_cast<u32>(i)};
-                    remaining += all[i].gain;
-                }
-                // Ties broken by the start pair (a, b), unique per chain: the order of `all` depends on the thread
-                // schedule of phase 1, so without it the commit order varies from run to run.
-                const WaverChainSpecChainOrder cmp_ord{all};
-                parallel_sort(order, cmp_ord, n_threads);
-                const f64 tp2_sort = omp_get_wtime();
-                const f64 cutoff = config.gain_cutoff_fraction * remaining;
-
-                // Conflict-free parallel wave (disjoint {from, to} U ext across all moves) + serial replay tail
-                ++wave_epoch;
-                std::vector<u32> wave_batch;
-                std::vector<u32> serial_queue;
-                wave_batch.reserve(std::min<size_t>(total_found, K / 4 + 64));
-
-                for (const auto &[g_val, idx] : order) {
-                    if (remaining < cutoff) { break; }
-                    remaining -= g_val;
-                    const auto &c = all[idx];
-                    if (primary.is_touched(c)) {
-                        retry.push_back(&c);
-                        continue;
-                    }
-                    if (!chain_conflicts(c)) {
-                        stamp_chain(c, true);
-                        wave_batch.push_back(idx);
-                        ++committed;
-                        gain += c.gain;
-                        ++primary.diag[0][0];
-                    } else {
-                        stamp_endpoints(c);
-                        serial_queue.push_back(idx);
-                    }
-                }
-
-                const f64 tp2_sel = omp_get_wtime();
-                const size_t wb_sz = wave_batch.size();
-                apply_chain_wave(wave_batch, all);
-                const f64 tp2_wave = omp_get_wtime();
-
-                // Additional parallel waves (Waves 2..6): pre-filter by disjoint {from, to} U phase1_ext,
-                // verify read-only against live state (ZERO flat_q rebuild!), confirm disjoint current_ext, and commit in parallel!
-                if (n_threads > 1 && serial_queue.size() >= 512) {
-                    std::vector<u32> next_serial;
-                    std::vector<u32> cand_batch;
-                    std::vector<ChainEngine::VerifiedChain> verified;
-                    std::vector<u32> commit_batch;
-                    for (int wave = 1; wave < 6 && serial_queue.size() >= 512; ++wave) {
-                        ++wave_epoch;
-                        cand_batch.clear();
-                        next_serial.clear();
-                        for (const u32 idx : serial_queue) {
-                            const auto &c = all[idx];
-                            if (primary.is_touched(c)) {
-                                retry.push_back(&c);
-                                continue;
-                            }
-                            if (c.moves.size() > 2) {
-                                next_serial.push_back(idx);
-                                continue;
-                            }
-                            if (!chain_conflicts(c)) {
-                                stamp_chain(c, false);
-                                cand_batch.push_back(idx);
-                            } else {
-                                next_serial.push_back(idx);
-                            }
-                        }
-                        const size_t cb_sz = cand_batch.size();
-                        if (cb_sz < 256) {
-                            // Restore cand_batch into next_serial and finish serially
-                            next_serial.insert(next_serial.begin(), cand_batch.begin(), cand_batch.end());
-                            serial_queue.swap(next_serial);
-                            break;
-                        }
-                        if (verified.size() < cb_sz) { verified.resize(cb_sz); }
-                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
-                        for (size_t vi = 0; vi < cb_sz; ++vi) {
-                            const u32 idx = cand_batch[vi];
-                            verified[vi].idx = idx;
-                            primary.verify_chain_ro(all[idx], verified[vi]);
-                        }
-                        ++wave_epoch;
-                        commit_batch.clear();
-                        for (size_t vi = 0; vi < cb_sz; ++vi) {
-                            const auto &vc = verified[vi];
-                            const auto &c = all[vc.idx];
-                            if (!vc.ok) {
-                                retry.push_back(&c);
-                                continue;
-                            }
-                            bool conflict = false;
-                            for (u8 mi = 0; mi < vc.n_moves; ++mi) {
-                                const WaverChainSpecMove &m = c.moves[mi];
-                                if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
-                                    conflict = true;
-                                    break;
-                                }
-                                for (const auto &[ed, ew] : vc.mv[mi].ext) {
-                                    (void)ew;
-                                    if (wave_stamp[ed] == wave_epoch) {
-                                        conflict = true;
-                                        break;
-                                    }
-                                }
-                                if (conflict) { break; }
-                            }
-                            if (!conflict) {
-                                for (u8 mi = 0; mi < vc.n_moves; ++mi) {
-                                    const WaverChainSpecMove &m = c.moves[mi];
-                                    wave_stamp[m.from] = wave_epoch;
-                                    wave_stamp[m.to] = wave_epoch;
-                                    primary.touched_blocks[m.from] = 1;
-                                    primary.touched_blocks[m.to] = 1;
-                                    for (const auto &[ed, ew] : vc.mv[mi].ext) {
-                                        (void)ew;
-                                        wave_stamp[ed] = wave_epoch;
-                                    }
-                                }
-                                commit_batch.push_back(static_cast<u32>(vi));
-                                ++committed;
-                                gain += vc.gain;
-                                ++primary.diag[0][0];
-                            } else {
-                                next_serial.push_back(vc.idx);
-                            }
-                        }
-                        const size_t cm_sz = commit_batch.size();
-                        #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(cm_sz >= 256)
-                        for (size_t ci = 0; ci < cm_sz; ++ci) {
-                            const auto &vc = verified[commit_batch[ci]];
-                            const auto &c = all[vc.idx];
-                            for (u8 mi = 0; mi < vc.n_moves; ++mi) {
-                                primary.apply_verified_move(c.moves[mi], vc.mv[mi]);
-                            }
-                        }
-                        serial_queue.swap(next_serial);
-                        if (cm_sz < 256) { break; }
-                    }
-                }
-
-                u64 ser_touched = 0, ser_ok = 0, ser_fail = 0;
-                for (const u32 idx : serial_queue) {
-                    const auto &c = all[idx];
-                    if (primary.is_touched(c)) {
-                        ++ser_touched;
-                        retry.push_back(&c);
-                        continue;
-                    }
-                    f64 g_real = 0.0;
-                    if (primary.replay(c, g_real)) {
-                        ++committed;
-                        ++ser_ok;
-                        gain += g_real;
-                    } else {
-                        ++ser_fail;
-                        retry.push_back(&c);
-                    }
-                }
-                const f64 tp2_end = omp_get_wtime();
-                if (config.verbose && K >= 100000) {
-                    std::cout << "[chain-p2] tot=" << total_found << " sort=" << tp2_sort - tp2_0
-                              << "s sel=" << tp2_sel - tp2_sort << "s wave=" << tp2_wave - tp2_sel
-                              << "s(wb=" << wb_sz << ") ser=" << tp2_end - tp2_wave
-                              << "s(sq=" << serial_queue.size() << " tch=" << ser_touched
-                              << " ok=" << ser_ok << " fail=" << ser_fail << ") retry_in=" << retry.size() << std::endl;
-                }
-                for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
-                }
+                commit_chains(all, retry);
 
                 // Step 2: Retry conflicting chains on the already-updated shared p_manager & primary.quotient
                 u64 retried_ok = 0;
-                if (config.retry_conflicts && !retry.empty()) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "retry");
-                    std::vector<std::pair<partition_t, partition_t> > unique_pairs;
-                    unique_pairs.reserve(retry.size());
-                    for (const WaverChainSpecChain *c : retry) {
-                        if (primary.touched_blocks[c->a] || p_manager.bweights[c->a] <= p_manager.get_lmin(c->a)) {
-                            continue;
-                        }
-                        unique_pairs.emplace_back(c->a, c->b);
-                    }
-                    std::sort(unique_pairs.begin(), unique_pairs.end());
-                    unique_pairs.erase(std::unique(unique_pairs.begin(), unique_pairs.end()), unique_pairs.end());
-
-                    std::vector<std::pair<partition_t, partition_t> > cand_edges;
-                    cand_edges.reserve(unique_pairs.size());
-                    partition_t last_a = NO_ID;
-                    for (const auto &[a, b] : unique_pairs) {
-                        if (a == last_a) continue;
-                        cand_edges.emplace_back(a, b);
-                        last_a = a;
-                    }
-
-                    std::vector<std::vector<WaverChainSpecChain> > retry_found(n_threads);
-                    const size_t n_cands = cand_edges.size();
-
-                    if (n_cands > 0) {
-                    bv_manager_t::FlatView retry_flat_bv;
-                    const bv_manager_t::FlatView *retry_fbv_ptr = nullptr;
-                    if (n_cands >= 256) {
-                        bv_manager.build_flat_view(retry_flat_bv, n_threads);
-                        retry_fbv_ptr = &retry_flat_bv;
-                    }
-                    primary.get_quotient().build_flat_view(flat_q, n_threads);
-                    build_block_rooms(block_room, p_manager, flat_q, n_threads);
-                    #pragma omp parallel num_threads(n_threads)
-                    {
-                        const int tid = omp_get_thread_num();
-                        SpecWorker worker(g, p_manager, bv_manager, flat_q,
-                                                           d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
-                                                           &t_exts[tid], tid, &block_room, retry_fbv_ptr,
-                                                           primary.touched_blocks.data());
-                        #pragma omp for schedule(dynamic, 128)
-                        for (size_t i = 0; i < n_cands; ++i) {
-                            const auto &[a, b] = cand_edges[i];
-                            if (flat_q.weight(a, b) == 0) continue;
-                            WaverChainSpecChain sc;
-                            if (worker.speculate_chain(a, b, sc)) {
-                                retry_found[tid].push_back(std::move(sc));
-                            }
-                        }
-                    }
-                    }
-
-                    std::vector<WaverChainSpecChain> retry_all;
-                    const size_t total_rf = gather_chains(retry_found, retry_all);
-                    std::vector<std::pair<f64, u32>> r_order(total_rf);
-                    for (size_t i = 0; i < total_rf; ++i) { r_order[i] = {retry_all[i].gain, static_cast<u32>(i)}; }
-                    std::sort(r_order.begin(), r_order.end(), WaverChainSpecChainOrder{retry_all});
-
-                    ++wave_epoch;
-                    std::vector<u32> r_wave;
-                    std::vector<u32> r_serial;
-                    for (const auto &[g_val, idx] : r_order) {
-                        const auto &rc = retry_all[idx];
-                        if (primary.is_touched(rc)) continue;
-                        if (!chain_conflicts(rc)) {
-                            stamp_chain(rc, true);
-                            r_wave.push_back(idx);
-                            ++committed;
-                            ++retried_ok;
-                            gain += rc.gain;
-                        } else {
-                            r_serial.push_back(idx);
-                        }
-                    }
-                    const size_t rw_sz = r_wave.size();
-                    apply_chain_wave(r_wave, retry_all);
-                    for (const u32 idx : r_serial) {
-                        const auto &rc = retry_all[idx];
-                        if (primary.is_touched(rc)) continue;
-                        f64 g_real = 0.0;
-                        if (primary.replay(rc, g_real)) {
-                            ++committed;
-                            ++retried_ok;
-                            gain += g_real;
-                        }
-                    }
-                    for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
-                    if (config.verbose && K >= 100000) {
-                        std::cout << "[chain-retry] in=" << retry.size() << " cands=" << n_cands
-                                  << " found=" << total_rf << " rw=" << rw_sz << " rs=" << r_serial.size()
-                                  << " ok=" << retried_ok << std::endl;
-                    }
-                }
-                rolled_back = retry.size() - retried_ok;
+                if (config.retry_conflicts && !retry.empty()) { retried_ok = retry_conflicts(retry, flat_q); }
+                const u64 rolled_back = retry.size() - retried_ok;
                 const f64 t3 = omp_get_wtime();
                 if (config.verbose) {
                     std::cout << "[chain-diag] kept " << primary.diag[0][0] + primary.diag[0][1]
@@ -2117,6 +1826,364 @@ namespace HeiProMap {
             }
 
             primary.release_memory();
+        }
+
+        // Builds the flat boundary view, the quotient rows of primary, their flat view and the block rooms.
+        void build_quotient(typename Base::Quotient::FlatView &flat_q, bv_manager_t::FlatView &flat_bv) {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "build_q");
+            bv_manager.build_flat_view(flat_bv, n_threads);
+            primary.get_quotient().build_all_parallel(n_threads, &flat_bv);
+            primary.get_quotient().build_flat_view(flat_q, n_threads);
+            build_block_rooms(block_room, p_manager, flat_q, n_threads);
+        }
+
+        // Phase 1: every thread speculates chains from the blocks it explores into found[tid] and t_exts[tid].
+        void speculate(const typename Base::Quotient::FlatView &flat_q, const bv_manager_t::FlatView &flat_bv) {
+            primary.reset_touched();
+            for (int t = 0; t < n_threads; ++t) {
+                found[t].clear();
+                t_exts[t].clear();
+            }
+
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase1");
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                SpecWorker worker(g, p_manager, bv_manager, flat_q,
+                                                   d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
+                                                   &t_exts[tid], tid, &block_room, &flat_bv);
+                auto &local_found = found[tid];
+                #pragma omp for schedule(dynamic, 128)
+                for (u32 a = 0; a < K; ++a) {
+                    if (flat_bv.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                        continue;
+                    }
+                    worker.explore_block(a, local_found);
+                }
+            }
+        }
+
+        // Phase 2: commits the chains of phase 1 best gain first (first wave, waves 2..6, serial tail); chains
+        // that could not be committed go to retry.
+        void commit_chains(std::vector<WaverChainSpecChain> &all, std::vector<const WaverChainSpecChain *> &retry) {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase2");
+            const f64 tp2_0 = omp_get_wtime();
+            const size_t total_found = gather_chains(found, all);
+            std::vector<std::pair<f64, u32>> order(total_found);
+            const f64 remaining = sort_chains(all, order);
+            const f64 tp2_sort = omp_get_wtime();
+
+            std::vector<u32> wave_batch;
+            std::vector<u32> serial_queue;
+            select_first_wave(all, order, remaining, wave_batch, serial_queue, retry);
+            const f64 tp2_sel = omp_get_wtime();
+            const size_t wb_sz = wave_batch.size();
+            apply_chain_wave(wave_batch, all);
+            const f64 tp2_wave = omp_get_wtime();
+
+            if (n_threads > 1 && serial_queue.size() >= 512) { extra_waves(all, serial_queue, retry); }
+
+            WaverChainSerialStats ser;
+            serial_tail(all, serial_queue, retry, ser);
+            const f64 tp2_end = omp_get_wtime();
+            if (config.verbose && K >= 100000) {
+                std::cout << "[chain-p2] tot=" << total_found << " sort=" << tp2_sort - tp2_0
+                          << "s sel=" << tp2_sel - tp2_sort << "s wave=" << tp2_wave - tp2_sel
+                          << "s(wb=" << wb_sz << ") ser=" << tp2_end - tp2_wave
+                          << "s(sq=" << serial_queue.size() << " tch=" << ser.touched
+                          << " ok=" << ser.ok << " fail=" << ser.fail << ") retry_in=" << retry.size() << std::endl;
+            }
+            for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
+        }
+
+        // Fills order with (gain, index) of all chains, best first; returns the summed gain.
+        f64 sort_chains(const std::vector<WaverChainSpecChain> &all, std::vector<std::pair<f64, u32>> &order) const {
+            // Sort lightweight (gain, index) pairs in parallel instead of moving heavy WaverChainSpecChain objects
+            const size_t total_found = all.size();
+            f64 remaining = 0.0;
+            #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:remaining) if(total_found >= 16384)
+            for (size_t i = 0; i < total_found; ++i) {
+                order[i] = {all[i].gain, static_cast<u32>(i)};
+                remaining += all[i].gain;
+            }
+            // Ties broken by the start pair (a, b), unique per chain: the order of `all` depends on the thread
+            // schedule of phase 1, so without it the commit order varies from run to run.
+            const WaverChainSpecChainOrder cmp_ord{all};
+            parallel_sort(order, cmp_ord, n_threads);
+            return remaining;
+        }
+
+        // First wave: walks the chains best first until the cutoff; the chains without conflict go to wave_batch
+        // (committed), the others to serial_queue, and chains on touched blocks to retry.
+        void select_first_wave(const std::vector<WaverChainSpecChain> &all,
+                               const std::vector<std::pair<f64, u32>> &order,
+                               f64 remaining,
+                               std::vector<u32> &wave_batch,
+                               std::vector<u32> &serial_queue,
+                               std::vector<const WaverChainSpecChain *> &retry) {
+            const f64 cutoff = config.gain_cutoff_fraction * remaining;
+
+            // Conflict-free parallel wave (disjoint {from, to} U ext across all moves) + serial replay tail
+            ++wave_epoch;
+            wave_batch.reserve(std::min<size_t>(all.size(), K / 4 + 64));
+
+            for (const auto &[g_val, idx] : order) {
+                if (remaining < cutoff) { break; }
+                remaining -= g_val;
+                const auto &c = all[idx];
+                if (primary.is_touched(c)) {
+                    retry.push_back(&c);
+                    continue;
+                }
+                if (!chain_conflicts(c)) {
+                    stamp_chain(c, true);
+                    wave_batch.push_back(idx);
+                    ++committed;
+                    gain += c.gain;
+                    ++primary.diag[0][0];
+                } else {
+                    stamp_endpoints(c);
+                    serial_queue.push_back(idx);
+                }
+            }
+        }
+
+        // Additional parallel waves (Waves 2..6): pre-filter by disjoint {from, to} U phase1_ext,
+        // verify read-only against live state (ZERO flat_q rebuild!), confirm disjoint current_ext, and commit in parallel!
+        void extra_waves(const std::vector<WaverChainSpecChain> &all,
+                         std::vector<u32> &serial_queue,
+                         std::vector<const WaverChainSpecChain *> &retry) {
+            std::vector<u32> next_serial;
+            std::vector<u32> cand_batch;
+            std::vector<ChainEngine::VerifiedChain> verified;
+            std::vector<u32> commit_batch;
+            for (int wave = 1; wave < 6 && serial_queue.size() >= 512; ++wave) {
+                ++wave_epoch;
+                cand_batch.clear();
+                next_serial.clear();
+                for (const u32 idx : serial_queue) {
+                    const auto &c = all[idx];
+                    if (primary.is_touched(c)) {
+                        retry.push_back(&c);
+                        continue;
+                    }
+                    if (c.moves.size() > 2) {
+                        next_serial.push_back(idx);
+                        continue;
+                    }
+                    if (!chain_conflicts(c)) {
+                        stamp_chain(c, false);
+                        cand_batch.push_back(idx);
+                    } else {
+                        next_serial.push_back(idx);
+                    }
+                }
+                const size_t cb_sz = cand_batch.size();
+                if (cb_sz < 256) {
+                    // Restore cand_batch into next_serial and finish serially
+                    next_serial.insert(next_serial.begin(), cand_batch.begin(), cand_batch.end());
+                    serial_queue.swap(next_serial);
+                    break;
+                }
+                if (verified.size() < cb_sz) { verified.resize(cb_sz); }
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+                for (size_t vi = 0; vi < cb_sz; ++vi) {
+                    const u32 idx = cand_batch[vi];
+                    verified[vi].idx = idx;
+                    primary.verify_chain_ro(all[idx], verified[vi]);
+                }
+                ++wave_epoch;
+                commit_batch.clear();
+                for (size_t vi = 0; vi < cb_sz; ++vi) {
+                    const auto &vc = verified[vi];
+                    const auto &c = all[vc.idx];
+                    if (!vc.ok) {
+                        retry.push_back(&c);
+                        continue;
+                    }
+                    bool conflict = false;
+                    for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                        const WaverChainSpecMove &m = c.moves[mi];
+                        if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
+                            conflict = true;
+                            break;
+                        }
+                        for (const auto &[ed, ew] : vc.mv[mi].ext) {
+                            (void)ew;
+                            if (wave_stamp[ed] == wave_epoch) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (conflict) { break; }
+                    }
+                    if (!conflict) {
+                        for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                            const WaverChainSpecMove &m = c.moves[mi];
+                            wave_stamp[m.from] = wave_epoch;
+                            wave_stamp[m.to] = wave_epoch;
+                            primary.touched_blocks[m.from] = 1;
+                            primary.touched_blocks[m.to] = 1;
+                            for (const auto &[ed, ew] : vc.mv[mi].ext) {
+                                (void)ew;
+                                wave_stamp[ed] = wave_epoch;
+                            }
+                        }
+                        commit_batch.push_back(static_cast<u32>(vi));
+                        ++committed;
+                        gain += vc.gain;
+                        ++primary.diag[0][0];
+                    } else {
+                        next_serial.push_back(vc.idx);
+                    }
+                }
+                const size_t cm_sz = commit_batch.size();
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(cm_sz >= 256)
+                for (size_t ci = 0; ci < cm_sz; ++ci) {
+                    const auto &vc = verified[commit_batch[ci]];
+                    const auto &c = all[vc.idx];
+                    for (u8 mi = 0; mi < vc.n_moves; ++mi) {
+                        primary.apply_verified_move(c.moves[mi], vc.mv[mi]);
+                    }
+                }
+                serial_queue.swap(next_serial);
+                if (cm_sz < 256) { break; }
+            }
+        }
+
+        // Serial tail: replays the remaining chains one by one on the live state.
+        void serial_tail(const std::vector<WaverChainSpecChain> &all,
+                         const std::vector<u32> &serial_queue,
+                         std::vector<const WaverChainSpecChain *> &retry,
+                         WaverChainSerialStats &ser) {
+            for (const u32 idx : serial_queue) {
+                const auto &c = all[idx];
+                if (primary.is_touched(c)) {
+                    ++ser.touched;
+                    retry.push_back(&c);
+                    continue;
+                }
+                f64 g_real = 0.0;
+                if (primary.replay(c, g_real)) {
+                    ++committed;
+                    ++ser.ok;
+                    gain += g_real;
+                } else {
+                    ++ser.fail;
+                    retry.push_back(&c);
+                }
+            }
+        }
+
+        // One start edge (a, b) per untouched start block a of the chains in retry, smallest b first.
+        void collect_retry_edges(const std::vector<const WaverChainSpecChain *> &retry,
+                                 std::vector<std::pair<partition_t, partition_t> > &cand_edges) const {
+            std::vector<std::pair<partition_t, partition_t> > unique_pairs;
+            unique_pairs.reserve(retry.size());
+            for (const WaverChainSpecChain *c : retry) {
+                if (primary.touched_blocks[c->a] || p_manager.bweights[c->a] <= p_manager.get_lmin(c->a)) {
+                    continue;
+                }
+                unique_pairs.emplace_back(c->a, c->b);
+            }
+            std::sort(unique_pairs.begin(), unique_pairs.end());
+            unique_pairs.erase(std::unique(unique_pairs.begin(), unique_pairs.end()), unique_pairs.end());
+
+            cand_edges.reserve(unique_pairs.size());
+            partition_t last_a = NO_ID;
+            for (const auto &[a, b] : unique_pairs) {
+                if (a == last_a) continue;
+                cand_edges.emplace_back(a, b);
+                last_a = a;
+            }
+        }
+
+        // Speculates a chain from every candidate edge on the updated quotient, into retry_found[tid].
+        void speculate_retry(const std::vector<std::pair<partition_t, partition_t> > &cand_edges,
+                             typename Base::Quotient::FlatView &flat_q,
+                             std::vector<std::vector<WaverChainSpecChain> > &retry_found) {
+            const size_t n_cands = cand_edges.size();
+            bv_manager_t::FlatView retry_flat_bv;
+            const bv_manager_t::FlatView *retry_fbv_ptr = nullptr;
+            if (n_cands >= 256) {
+                bv_manager.build_flat_view(retry_flat_bv, n_threads);
+                retry_fbv_ptr = &retry_flat_bv;
+            }
+            primary.get_quotient().build_flat_view(flat_q, n_threads);
+            build_block_rooms(block_room, p_manager, flat_q, n_threads);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                SpecWorker worker(g, p_manager, bv_manager, flat_q,
+                                                   d_oracle, config, alpha_end, beta_end, alpha_link, beta_link,
+                                                   &t_exts[tid], tid, &block_room, retry_fbv_ptr,
+                                                   primary.touched_blocks.data());
+                #pragma omp for schedule(dynamic, 128)
+                for (size_t i = 0; i < n_cands; ++i) {
+                    const auto &[a, b] = cand_edges[i];
+                    if (flat_q.weight(a, b) == 0) continue;
+                    WaverChainSpecChain sc;
+                    if (worker.speculate_chain(a, b, sc)) {
+                        retry_found[tid].push_back(std::move(sc));
+                    }
+                }
+            }
+        }
+
+        // Retry: speculates new chains from the start blocks of the chains in retry and commits them (one wave plus
+        // serial replay). Returns the number of committed chains.
+        u64 retry_conflicts(const std::vector<const WaverChainSpecChain *> &retry,
+                            typename Base::Quotient::FlatView &flat_q) {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "retry");
+            std::vector<std::pair<partition_t, partition_t> > cand_edges;
+            collect_retry_edges(retry, cand_edges);
+
+            std::vector<std::vector<WaverChainSpecChain> > retry_found(n_threads);
+            const size_t n_cands = cand_edges.size();
+            if (n_cands > 0) { speculate_retry(cand_edges, flat_q, retry_found); }
+
+            std::vector<WaverChainSpecChain> retry_all;
+            const size_t total_rf = gather_chains(retry_found, retry_all);
+            std::vector<std::pair<f64, u32>> r_order(total_rf);
+            for (size_t i = 0; i < total_rf; ++i) { r_order[i] = {retry_all[i].gain, static_cast<u32>(i)}; }
+            std::sort(r_order.begin(), r_order.end(), WaverChainSpecChainOrder{retry_all});
+
+            u64 retried_ok = 0;
+            ++wave_epoch;
+            std::vector<u32> r_wave;
+            std::vector<u32> r_serial;
+            for (const auto &[g_val, idx] : r_order) {
+                const auto &rc = retry_all[idx];
+                if (primary.is_touched(rc)) continue;
+                if (!chain_conflicts(rc)) {
+                    stamp_chain(rc, true);
+                    r_wave.push_back(idx);
+                    ++committed;
+                    ++retried_ok;
+                    gain += rc.gain;
+                } else {
+                    r_serial.push_back(idx);
+                }
+            }
+            const size_t rw_sz = r_wave.size();
+            apply_chain_wave(r_wave, retry_all);
+            for (const u32 idx : r_serial) {
+                const auto &rc = retry_all[idx];
+                if (primary.is_touched(rc)) continue;
+                f64 g_real = 0.0;
+                if (primary.replay(rc, g_real)) {
+                    ++committed;
+                    ++retried_ok;
+                    gain += g_real;
+                }
+            }
+            for (int t = 0; t < n_threads; ++t) { t_exts[t].clear(); }
+            if (config.verbose && K >= 100000) {
+                std::cout << "[chain-retry] in=" << retry.size() << " cands=" << n_cands
+                          << " found=" << total_rf << " rw=" << rw_sz << " rs=" << r_serial.size()
+                          << " ok=" << retried_ok << std::endl;
+            }
+            return retried_ok;
         }
     };
 } // namespace HeiProMap
