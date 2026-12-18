@@ -1712,6 +1712,72 @@ namespace HeiProMap {
             primary.init_fast_grid();
         }
 
+        // Moves the chains found by the threads into one vector; returns their number.
+        size_t gather_chains(std::vector<std::vector<WaverChainSpecChain> > &per_thread,
+                             std::vector<WaverChainSpecChain> &out) const {
+            size_t total = 0;
+            for (int t = 0; t < n_threads; ++t) { total += per_thread[t].size(); }
+            out.reserve(total);
+            for (int t = 0; t < n_threads; ++t) {
+                out.insert(out.end(),
+                           std::make_move_iterator(per_thread[t].begin()),
+                           std::make_move_iterator(per_thread[t].end()));
+                per_thread[t].clear();
+            }
+            return total;
+        }
+
+        // True if a block of c (from, to or a phase-1 ext block) is already stamped in the current wave.
+        bool chain_conflicts(const WaverChainSpecChain &c) const {
+            const auto *base_ext = t_exts[c.tid].data();
+            for (const WaverChainSpecMove &m : c.moves) {
+                if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) { return true; }
+                const auto *ep = base_ext + m.e_off;
+                for (u32 ei = 0; ei < m.e_len; ++ei) {
+                    if (wave_stamp[ep[ei].first] == wave_epoch) { return true; }
+                }
+            }
+            return false;
+        }
+
+        // Stamps all blocks of c in the current wave; mark_touched also marks from and to as touched.
+        void stamp_chain(const WaverChainSpecChain &c, const bool mark_touched) {
+            const auto *base_ext = t_exts[c.tid].data();
+            for (const WaverChainSpecMove &m : c.moves) {
+                wave_stamp[m.from] = wave_epoch;
+                wave_stamp[m.to] = wave_epoch;
+                if (mark_touched) {
+                    primary.touched_blocks[m.from] = 1;
+                    primary.touched_blocks[m.to] = 1;
+                }
+                const auto *ep = base_ext + m.e_off;
+                for (u32 ei = 0; ei < m.e_len; ++ei) {
+                    wave_stamp[ep[ei].first] = wave_epoch;
+                }
+            }
+        }
+
+        // Stamps only from and to of every move of c in the current wave.
+        void stamp_endpoints(const WaverChainSpecChain &c) {
+            for (const WaverChainSpecMove &m : c.moves) {
+                wave_stamp[m.from] = wave_epoch;
+                wave_stamp[m.to] = wave_epoch;
+            }
+        }
+
+        // Applies the conflict-free chains chains[batch[i]] with their phase-1 ext, in parallel for large batches.
+        void apply_chain_wave(const std::vector<u32> &batch, const std::vector<WaverChainSpecChain> &chains) {
+            const size_t sz = batch.size();
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(sz >= 256 && n_threads > 1)
+            for (size_t wi = 0; wi < sz; ++wi) {
+                const auto &c = chains[batch[wi]];
+                const auto *base_ext = t_exts[c.tid].data();
+                for (const WaverChainSpecMove &m : c.moves) {
+                    primary.apply_committed_move(m, base_ext + m.e_off);
+                }
+            }
+        }
+
         void run() {
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
@@ -1759,15 +1825,7 @@ namespace HeiProMap {
                 {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "phase2");
                 const f64 tp2_0 = omp_get_wtime();
-                size_t total_found = 0;
-                for (int t = 0; t < n_threads; ++t) { total_found += found[t].size(); }
-                all.reserve(total_found);
-                for (int t = 0; t < n_threads; ++t) {
-                    all.insert(all.end(),
-                               std::make_move_iterator(found[t].begin()),
-                               std::make_move_iterator(found[t].end()));
-                    found[t].clear();
-                }
+                const size_t total_found = gather_chains(found, all);
                 // Sort lightweight (gain, index) pairs in parallel instead of moving heavy WaverChainSpecChain objects
                 std::vector<std::pair<f64, u32>> order(total_found);
                 f64 remaining = 0.0;
@@ -1797,56 +1855,21 @@ namespace HeiProMap {
                         retry.push_back(&c);
                         continue;
                     }
-                    const auto *base_ext = t_exts[c.tid].data();
-                    bool conflict = false;
-                    for (const WaverChainSpecMove &m : c.moves) {
-                        if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
-                            conflict = true;
-                            break;
-                        }
-                        const auto *ep = base_ext + m.e_off;
-                        for (u32 ei = 0; ei < m.e_len; ++ei) {
-                            if (wave_stamp[ep[ei].first] == wave_epoch) {
-                                conflict = true;
-                                break;
-                            }
-                        }
-                        if (conflict) { break; }
-                    }
-                    if (!conflict) {
-                        for (const WaverChainSpecMove &m : c.moves) {
-                            wave_stamp[m.from] = wave_epoch;
-                            wave_stamp[m.to] = wave_epoch;
-                            primary.touched_blocks[m.from] = 1;
-                            primary.touched_blocks[m.to] = 1;
-                            const auto *ep = base_ext + m.e_off;
-                            for (u32 ei = 0; ei < m.e_len; ++ei) {
-                                wave_stamp[ep[ei].first] = wave_epoch;
-                            }
-                        }
+                    if (!chain_conflicts(c)) {
+                        stamp_chain(c, true);
                         wave_batch.push_back(idx);
                         ++committed;
                         gain += c.gain;
                         ++primary.diag[0][0];
                     } else {
-                        for (const WaverChainSpecMove &m : c.moves) {
-                            wave_stamp[m.from] = wave_epoch;
-                            wave_stamp[m.to] = wave_epoch;
-                        }
+                        stamp_endpoints(c);
                         serial_queue.push_back(idx);
                     }
                 }
 
                 const f64 tp2_sel = omp_get_wtime();
                 const size_t wb_sz = wave_batch.size();
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(wb_sz >= 256 && n_threads > 1)
-                for (size_t wi = 0; wi < wb_sz; ++wi) {
-                    const auto &c = all[wave_batch[wi]];
-                    const auto *base_ext = t_exts[c.tid].data();
-                    for (const WaverChainSpecMove &m : c.moves) {
-                        primary.apply_committed_move(m, base_ext + m.e_off);
-                    }
-                }
+                apply_chain_wave(wave_batch, all);
                 const f64 tp2_wave = omp_get_wtime();
 
                 // Additional parallel waves (Waves 2..6): pre-filter by disjoint {from, to} U phase1_ext,
@@ -1870,31 +1893,8 @@ namespace HeiProMap {
                                 next_serial.push_back(idx);
                                 continue;
                             }
-                            const auto *base_ext = t_exts[c.tid].data();
-                            bool conflict = false;
-                            for (const WaverChainSpecMove &m : c.moves) {
-                                if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
-                                    conflict = true;
-                                    break;
-                                }
-                                const auto *ep = base_ext + m.e_off;
-                                for (u32 ei = 0; ei < m.e_len; ++ei) {
-                                    if (wave_stamp[ep[ei].first] == wave_epoch) {
-                                        conflict = true;
-                                        break;
-                                    }
-                                }
-                                if (conflict) { break; }
-                            }
-                            if (!conflict) {
-                                for (const WaverChainSpecMove &m : c.moves) {
-                                    wave_stamp[m.from] = wave_epoch;
-                                    wave_stamp[m.to] = wave_epoch;
-                                    const auto *ep = base_ext + m.e_off;
-                                    for (u32 ei = 0; ei < m.e_len; ++ei) {
-                                        wave_stamp[ep[ei].first] = wave_epoch;
-                                    }
-                                }
+                            if (!chain_conflicts(c)) {
+                                stamp_chain(c, false);
                                 cand_batch.push_back(idx);
                             } else {
                                 next_serial.push_back(idx);
@@ -2058,24 +2058,10 @@ namespace HeiProMap {
                     }
 
                     std::vector<WaverChainSpecChain> retry_all;
-                    size_t total_rf = 0;
-                    for (int t = 0; t < n_threads; ++t) { total_rf += retry_found[t].size(); }
-                    retry_all.reserve(total_rf);
-                    for (int t = 0; t < n_threads; ++t) {
-                        retry_all.insert(retry_all.end(),
-                                         std::make_move_iterator(retry_found[t].begin()),
-                                         std::make_move_iterator(retry_found[t].end()));
-                        retry_found[t].clear();
-                    }
+                    const size_t total_rf = gather_chains(retry_found, retry_all);
                     std::vector<std::pair<f64, u32>> r_order(total_rf);
                     for (size_t i = 0; i < total_rf; ++i) { r_order[i] = {retry_all[i].gain, static_cast<u32>(i)}; }
-                    std::sort(r_order.begin(), r_order.end(), [&retry_all](const auto &x, const auto &y) {
-                        if (x.first != y.first) { return x.first > y.first; }
-                        const WaverChainSpecChain &cx = retry_all[x.second];
-                        const WaverChainSpecChain &cy = retry_all[y.second];
-                        if (cx.a != cy.a) { return cx.a < cy.a; }
-                        return cx.b < cy.b;
-                    });
+                    std::sort(r_order.begin(), r_order.end(), WaverChainSpecChainOrder{retry_all});
 
                     ++wave_epoch;
                     std::vector<u32> r_wave;
@@ -2083,33 +2069,8 @@ namespace HeiProMap {
                     for (const auto &[g_val, idx] : r_order) {
                         const auto &rc = retry_all[idx];
                         if (primary.is_touched(rc)) continue;
-                        const auto *base_ext = t_exts[rc.tid].data();
-                        bool conflict = false;
-                        for (const WaverChainSpecMove &m : rc.moves) {
-                            if (wave_stamp[m.from] == wave_epoch || wave_stamp[m.to] == wave_epoch) {
-                                conflict = true;
-                                break;
-                            }
-                            const auto *ep = base_ext + m.e_off;
-                            for (u32 ei = 0; ei < m.e_len; ++ei) {
-                                if (wave_stamp[ep[ei].first] == wave_epoch) {
-                                    conflict = true;
-                                    break;
-                                }
-                            }
-                            if (conflict) { break; }
-                        }
-                        if (!conflict) {
-                            for (const WaverChainSpecMove &m : rc.moves) {
-                                wave_stamp[m.from] = wave_epoch;
-                                wave_stamp[m.to] = wave_epoch;
-                                primary.touched_blocks[m.from] = 1;
-                                primary.touched_blocks[m.to] = 1;
-                                const auto *ep = base_ext + m.e_off;
-                                for (u32 ei = 0; ei < m.e_len; ++ei) {
-                                    wave_stamp[ep[ei].first] = wave_epoch;
-                                }
-                            }
+                        if (!chain_conflicts(rc)) {
+                            stamp_chain(rc, true);
                             r_wave.push_back(idx);
                             ++committed;
                             ++retried_ok;
@@ -2119,14 +2080,7 @@ namespace HeiProMap {
                         }
                     }
                     const size_t rw_sz = r_wave.size();
-                    #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads) if(rw_sz >= 256 && n_threads > 1)
-                    for (size_t wi = 0; wi < rw_sz; ++wi) {
-                        const auto &rc = retry_all[r_wave[wi]];
-                        const auto *base_ext = t_exts[rc.tid].data();
-                        for (const WaverChainSpecMove &m : rc.moves) {
-                            primary.apply_committed_move(m, base_ext + m.e_off);
-                        }
-                    }
+                    apply_chain_wave(r_wave, retry_all);
                     for (const u32 idx : r_serial) {
                         const auto &rc = retry_all[idx];
                         if (primary.is_touched(rc)) continue;
