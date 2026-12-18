@@ -238,8 +238,7 @@ namespace HeiProMap {
                         }
                     }
                     if (out.ext.size() > 1) {
-                        std::sort(out.ext.begin(), out.ext.end(),
-                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                        std::sort(out.ext.begin(), out.ext.end(), PairFirstLess());
                         size_t wr = 0;
                         for (size_t rd = 1; rd < out.ext.size(); ++rd) {
                             if (out.ext[rd].first == out.ext[wr].first) {
@@ -313,8 +312,7 @@ namespace HeiProMap {
 
             f64 fast_delta(const partition_t A, const partition_t C, Candidate &cand) const {
                 if (cand.ext.size() > 1) {
-                    std::sort(cand.ext.begin(), cand.ext.end(),
-                              [](const auto &x, const auto &y) { return x.first < y.first; });
+                    std::sort(cand.ext.begin(), cand.ext.end(), PairFirstLess());
                 }
                 return WaverMessageRefinement::exact_group_delta(A, C, cand.ext.data(), cand.ext.size(), cand.weight_to_own,
                                                                  quotient, ce_grid, alpha_end, beta_end, this->alpha_link,
@@ -582,8 +580,7 @@ namespace HeiProMap {
             void q_add(const partition_t x, const partition_t y, const weight_t delta) {
                 if (delta == 0) { return; }
                 auto &row = q_mut_row(x);
-                auto it = std::lower_bound(row.begin(), row.end(), y,
-                                           [](const Entry &e, const partition_t t) { return e.target < t; });
+                auto it = std::lower_bound(row.begin(), row.end(), y, WaverQuotientRows::target_before);
                 if (it != row.end() && it->target == y) {
                     it->weight += delta;
                     if (it->weight == 0) { row.erase(it); }
@@ -703,8 +700,7 @@ namespace HeiProMap {
                     }
                 }
                 if (c.ext.size() > 1) {
-                    std::sort(c.ext.begin(), c.ext.end(),
-                              [](const auto &a, const auto &b) { return a.first < b.first; });
+                    std::sort(c.ext.begin(), c.ext.end(), PairFirstLess());
                     size_t wr = 0;
                     for (size_t rd = 1; rd < c.ext.size(); ++rd) {
                         if (c.ext[rd].first == c.ext[wr].first) {
@@ -731,9 +727,6 @@ namespace HeiProMap {
                         std::vector<f64> &out, const f64 min_threshold = -1e300) {
                 const auto &ext_sorted = c.ext;
                 const size_t ne = ext_sorted.size();
-                const auto dist = [](const partition_t xp, const partition_t yp, const partition_t xq, const partition_t yq) {
-                    return static_cast<f64>((xp > xq ? xp - xq : xq - xp) + (yp > yq ? yp - yq : yq - yp));
-                };
                 partition_t from_x, from_y;
                 grid.xy(from, from_x, from_y);
                 ext_x.resize(ne);
@@ -749,7 +742,7 @@ namespace HeiProMap {
                         const auto &[d, w] = ext_sorted[i];
                         if (w > max_ext_w) { max_ext_w = w; }
                         grid.xy(d, ext_x[i], ext_y[i]);
-                        const f64 dist_a = dist(from_x, from_y, ext_x[i], ext_y[i]);
+                        const f64 dist_a = grid_distance(from_x, from_y, ext_x[i], ext_y[i]);
                         while (rf_j < rf_sz && row_from[rf_j].target < d) { ++rf_j; }
                         const weight_t w_a_d = (rf_j < rf_sz && row_from[rf_j].target == d) ? row_from[rf_j].weight : 0;
                         if (w_a_d > 0 && w_a_d == w) {
@@ -788,7 +781,7 @@ namespace HeiProMap {
                     }
                     f64 delta = removed + beta_from + beta_end * static_cast<f64>(w_to);
                     if (c.weight_to_own > 0) {
-                        const f64 dist_ca = dist(to_x, to_y, from_x, from_y);
+                        const f64 dist_ca = grid_distance(to_x, to_y, from_x, from_y);
                         const f64 w = static_cast<f64>(c.weight_to_own);
                         delta -= beta_end * w + beta_link * w * dist_ca;
                         bool has_to_from = to_in_ext;
@@ -798,8 +791,7 @@ namespace HeiProMap {
                                     if (row_from[s].target == to) { has_to_from = true; break; }
                                 }
                             } else {
-                                const Entry *it = std::lower_bound(row_from.begin(), row_from.end(), to,
-                                                                   [](const Entry &e, const partition_t x) { return e.target < x; });
+                                const Entry *it = std::lower_bound(row_from.begin(), row_from.end(), to, WaverQuotientRows::target_before);
                                 has_to_from = (it != row_from.end() && it->target == to);
                             }
                         }
@@ -814,7 +806,7 @@ namespace HeiProMap {
                         for (size_t i = 0; i < ne; ++i) {
                             const auto &[d, w] = ext_sorted[i];
                             if (d == to) { ext_dc_buf[i] = 0.0; continue; }
-                            const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                            const f64 dist_c = grid_distance(to_x, to_y, ext_x[i], ext_y[i]);
                             ext_dc_buf[i] = dist_c;
                             delta -= beta_link * static_cast<f64>(w) * dist_c;
                         }
@@ -849,7 +841,7 @@ namespace HeiProMap {
                         const auto &[d, w] = ext_sorted[i];
                         if (d == to) { continue; }
                         while (j < r_sz && row[j].target < d) { ++j; }
-                        const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                        const f64 dist_c = grid_distance(to_x, to_y, ext_x[i], ext_y[i]);
                         if (j >= r_sz || row[j].target != d) { delta -= alpha_end + alpha_link * dist_c; }
                         delta -= beta_link * static_cast<f64>(w) * dist_c;
                         if (prune && delta <= min_threshold) {
@@ -869,9 +861,6 @@ namespace HeiProMap {
                                      std::vector<f64> &out, const f64 min_threshold) const {
                 const auto &ext_sorted = c.ext;
                 const size_t ne = ext_sorted.size();
-                const auto dist = [](const partition_t xp, const partition_t yp, const partition_t xq, const partition_t yq) {
-                    return static_cast<f64>((xp > xq ? xp - xq : xq - xp) + (yp > yq ? yp - yq : yq - yp));
-                };
                 out.resize(targets.size());
                 const bool prune = can_prune_ub && (min_threshold > -1e299);
                 if (prune) {
@@ -903,7 +892,7 @@ namespace HeiProMap {
                     }
                     f64 delta = removed + beta_from + beta_end * static_cast<f64>(w_to);
                     if (c.weight_to_own > 0) {
-                        const f64 dist_ca = dist(to_x, to_y, from_x, from_y);
+                        const f64 dist_ca = grid_distance(to_x, to_y, from_x, from_y);
                         const f64 w = static_cast<f64>(c.weight_to_own);
                         delta -= beta_end * w + beta_link * w * dist_ca;
                         bool has_to_from = to_in_ext;
@@ -927,7 +916,7 @@ namespace HeiProMap {
                         for (size_t i = 0; i < ne; ++i) {
                             const auto &[d, w] = ext_sorted[i];
                             if (d == to) { ext_dc_buf[i] = 0.0; continue; }
-                            const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                            const f64 dist_c = grid_distance(to_x, to_y, ext_x[i], ext_y[i]);
                             ext_dc_buf[i] = dist_c;
                             delta -= beta_link * static_cast<f64>(w) * dist_c;
                         }
@@ -962,7 +951,7 @@ namespace HeiProMap {
                         const auto &[d, w] = ext_sorted[i];
                         if (d == to) { continue; }
                         while (j < r_sz && row[j].target < d) { ++j; }
-                        const f64 dist_c = dist(to_x, to_y, ext_x[i], ext_y[i]);
+                        const f64 dist_c = grid_distance(to_x, to_y, ext_x[i], ext_y[i]);
                         if (j >= r_sz || row[j].target != d) { delta -= alpha_end + alpha_link * dist_c; }
                         delta -= beta_link * static_cast<f64>(w) * dist_c;
                         if (prune && delta <= min_threshold) {
@@ -1558,8 +1547,7 @@ namespace HeiProMap {
                         for (size_t gi = 0; gi < gsz; ++gi) { bnd_sorted[gi] = {bptr[idx_grp[gi]], 0}; }
                         const bool use_bs = (gsz > 16);
                         if (use_bs) {
-                            std::sort(bnd_sorted.begin(), bnd_sorted.end(),
-                                      [](const auto &x, const auto &y) { return x.first < y.first; });
+                            std::sort(bnd_sorted.begin(), bnd_sorted.end(), PairFirstLess());
                         }
                         for (size_t gi = 0; gi < gsz; ++gi) {
                             const vertex_t u = bnd_sorted[gi].first;
@@ -1571,9 +1559,7 @@ namespace HeiProMap {
                                         if (bnd_sorted[k_i].first == v) { in_g = true; break; }
                                     }
                                 } else {
-                                    const auto it = std::lower_bound(
-                                        bnd_sorted.begin(), bnd_sorted.end(), v,
-                                        [](const auto &p, const vertex_t t) { return p.first < t; });
+                                    const auto it = std::lower_bound(bnd_sorted.begin(), bnd_sorted.end(), v, PairFirstBefore());
                                     in_g = (it != bnd_sorted.end() && it->first == v);
                                 }
                                 if (in_g) { spec_first.weight_to_own -= g.edge_w(j); }

@@ -506,12 +506,6 @@ namespace HeiProMap {
             return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
         }
 
-        // The orders of the (vertex, slot) pairs of bnd_sorted: by vertex.
-        static bool vertex_less(const std::pair<vertex_t, u32> &a, const std::pair<vertex_t, u32> &b) {
-            return a.first < b.first;
-        }
-        static bool vertex_before(const std::pair<vertex_t, u32> &p, const vertex_t t) { return p.first < t; }
-
         // The largest free weight among block B and its quotient neighbors other than A.
         weight_t max_room_for(const partition_t A, const partition_t B) const {
             const WaverBlockRoom &br = block_room[B];
@@ -684,7 +678,7 @@ namespace HeiProMap {
                             }
                             const bool use_bs = (gsz > 16);
                             if (use_bs) {
-                                std::sort(sc.bnd_sorted.begin(), sc.bnd_sorted.end(), vertex_less);
+                                std::sort(sc.bnd_sorted.begin(), sc.bnd_sorted.end(), PairFirstLess());
                             }
                             for (size_t gi = 0; gi < gsz; ++gi) {
                                 const vertex_t u = sc.bnd_sorted[gi].first;
@@ -697,7 +691,7 @@ namespace HeiProMap {
                                         }
                                     } else {
                                         const auto it = std::lower_bound(sc.bnd_sorted.begin(), sc.bnd_sorted.end(), v,
-                                                                         vertex_before);
+                                                                         PairFirstBefore());
                                         in_g = (it != sc.bnd_sorted.end() && it->first == v);
                                     }
                                     if (in_g) { weight_to_A -= g.edge_w(j); }

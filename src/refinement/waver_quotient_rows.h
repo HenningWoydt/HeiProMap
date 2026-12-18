@@ -61,6 +61,16 @@ namespace HeiProMap {
         }
     }
 
+    // Orders of pairs by their first element (a block or a vertex): for std::sort and for std::lower_bound with a key.
+    struct PairFirstLess {
+        template<typename P>
+        bool operator()(const P &a, const P &b) const { return a.first < b.first; }
+    };
+    struct PairFirstBefore {
+        template<typename P, typename T>
+        bool operator()(const P &p, const T &t) const { return p.first < t; }
+    };
+
     // The quotient graph, kept as one row per block: the blocks it exchanges messages with (sorted by id) and the
     // edge weight to each. A row is built on first use from the boundary vertices of its block and dropped when a
     // move changes it, so no quotient graph has to be maintained outside the refinements that use it.
