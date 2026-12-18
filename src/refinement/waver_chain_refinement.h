@@ -1661,23 +1661,58 @@ namespace HeiProMap {
                            const f64 beta_link,
                            MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverChainRefinement", "refine");
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
-
-            // Two-phase with zero-copy shared QuotientRows + lightweight thread-local overlays:
-            // (1) Pre-build ONE shared QuotientRows in parallel; worker threads speculate chains using tiny overlays.
-            // (2) Serial replay on primary engine (whose QuotientRows is already warm), best gain first.
-            const u32 K = p_manager.get_k();
             {
-            ChainEngine primary(g, p_manager, bv_manager, d_oracle, config,
-                                                 alpha_end, beta_end, alpha_link, beta_link, pool);
-            primary.init_fast_grid();
+                WaverChainRefinement r(g, p_manager, bv_manager, d_oracle, config,
+                                       alpha_end, beta_end, alpha_link, beta_link, pool);
+                r.run();
+            }
+            malloc_trim(0);
+        }
 
-            f64 first_gain = 0.0;
-            std::vector<std::vector<WaverChainSpecChain> > found(n_threads);
-            std::vector<std::vector<std::pair<partition_t, weight_t> > > t_exts(n_threads);
-            std::vector<WaverBlockRoom> block_room(K);
-            std::vector<u32> wave_stamp(K, 0);
-            u32 wave_epoch = 0;
+    private:
+        graph_t &g;
+        p_manager_t &p_manager;
+        bv_manager_t &bv_manager;
+        const GridDistanceOracle &d_oracle;
+        const WaverChainRefinementConfiguration &config;
+        const f64 alpha_end;
+        const f64 beta_end;
+        const f64 alpha_link;
+        const f64 beta_link;
+        const int n_threads;
+        const u32 K;
+
+        // Two-phase with zero-copy shared QuotientRows + lightweight thread-local overlays:
+        // (1) Pre-build ONE shared QuotientRows in parallel; worker threads speculate chains using tiny overlays.
+        // (2) Serial replay on primary engine (whose QuotientRows is already warm), best gain first.
+        ChainEngine primary;
+        f64 first_gain = 0.0; // the gain of round 0, for the stop criterion min_round_gain
+        std::vector<std::vector<WaverChainSpecChain> > found; // the chains found by each thread in phase 1
+        std::vector<std::vector<std::pair<partition_t, weight_t> > > t_exts; // the ext arena of each thread
+        std::vector<WaverBlockRoom> block_room;
+        std::vector<u32> wave_stamp;
+        u32 wave_epoch = 0;
+
+        WaverChainRefinement(graph_t &t_g,
+                             p_manager_t &t_p_manager,
+                             bv_manager_t &t_bv_manager,
+                             const GridDistanceOracle &t_d_oracle,
+                             const WaverChainRefinementConfiguration &t_config,
+                             const f64 t_alpha_end,
+                             const f64 t_beta_end,
+                             const f64 t_alpha_link,
+                             const f64 t_beta_link,
+                             MemoryPool *pool)
+            : g(t_g), p_manager(t_p_manager), bv_manager(t_bv_manager), d_oracle(t_d_oracle), config(t_config),
+              alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link),
+              n_threads(std::max(1, static_cast<int>(t_config.threads))), K(t_p_manager.get_k()),
+              primary(t_g, t_p_manager, t_bv_manager, t_d_oracle, t_config,
+                      t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
+              found(n_threads), t_exts(n_threads), block_room(K), wave_stamp(K, 0) {
+            primary.init_fast_grid();
+        }
+
+        void run() {
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
                 typename Base::Quotient::FlatView flat_q;
@@ -2128,8 +2163,6 @@ namespace HeiProMap {
             }
 
             primary.release_memory();
-            }
-            malloc_trim(0);
         }
     };
 } // namespace HeiProMap
