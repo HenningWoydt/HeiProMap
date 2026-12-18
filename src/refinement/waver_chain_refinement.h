@@ -489,8 +489,8 @@ namespace HeiProMap {
             std::vector<std::vector<u32> > outer_idx_groups;
             std::vector<weight_t> outer_weights;
             std::vector<vertex_t> bnd_verts;
+            std::vector<vertex_t> grp_sorted; // the group of subtract_intra_group_edges, sorted above 16 vertices
             std::vector<vertex_t> ej_bnd_verts;
-            std::vector<std::pair<vertex_t, u32> > bnd_sorted;
             std::vector<weight_t> bnd_own_total;
             std::vector<u32> bnd_ext_off;
             std::vector<std::pair<u32, weight_t> > bnd_ext_data;
@@ -507,7 +507,6 @@ namespace HeiProMap {
             std::vector<u32> ej_ext_off;
             std::vector<std::pair<u32, weight_t> > ej_ext_data;
             std::vector<weight_t> ej_slot_w;
-            std::vector<vertex_t> ej_grp_sorted;
             Candidate ej_best, ej_cand;
             std::vector<partition_t> ej_targets;
             std::vector<f64> ej_deltas;
@@ -1004,6 +1003,42 @@ namespace HeiProMap {
                 return false;
             }
 
+            // Subtracts the edges inside the group {bptr[vi] : vi in idx_grp} from weight_to_own, each in both
+            // directions (searched linearly up to 16 vertices, binary search in the sorted group above).
+            void subtract_intra_group_edges(const vertex_t *bptr, const std::vector<u32> &idx_grp, weight_t &weight_to_own) {
+                const size_t gsz = idx_grp.size();
+                if (gsz == 2) {
+                    const vertex_t u0 = bptr[idx_grp[0]];
+                    const vertex_t u1 = bptr[idx_grp[1]];
+                    for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
+                        if (g.edges_v[j] == u1) {
+                            weight_to_own -= 2 * g.edge_w(j);
+                            break;
+                        }
+                    }
+                } else if (gsz >= 3) {
+                    grp_sorted.resize(gsz);
+                    for (size_t gi = 0; gi < gsz; ++gi) { grp_sorted[gi] = bptr[idx_grp[gi]]; }
+                    const bool use_bs = (gsz > 16);
+                    if (use_bs) { std::sort(grp_sorted.begin(), grp_sorted.end()); }
+                    for (size_t gi = 0; gi < gsz; ++gi) {
+                        const vertex_t u = grp_sorted[gi];
+                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                            const vertex_t v = g.edges_v[j];
+                            bool in_g = false;
+                            if (!use_bs) {
+                                for (size_t k_i = 0; k_i < gsz; ++k_i) {
+                                    if (grp_sorted[k_i] == v) { in_g = true; break; }
+                                }
+                            } else {
+                                in_g = std::binary_search(grp_sorted.begin(), grp_sorted.end(), v);
+                            }
+                            if (in_g) { weight_to_own -= g.edge_w(j); }
+                        }
+                    }
+                }
+            }
+
             bool eject(const partition_t from, const bool last, std::vector<WaverChainSpecMove> &chain,
                        f64 &total, partition_t &cur, const bool partial, const f64 min_chain_gain) {
                 const weight_t bw_from = bweight(from);
@@ -1222,36 +1257,7 @@ namespace HeiProMap {
                             ej_cand.ext.emplace_back(ej_nbrs[s], w);
                         }
                     }
-                    if (gsz == 2) {
-                        const vertex_t u0 = bptr[idx_grp[0]];
-                        const vertex_t u1 = bptr[idx_grp[1]];
-                        for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
-                            if (g.edges_v[j] == u1) {
-                                ej_cand.weight_to_own -= 2 * g.edge_w(j);
-                                break;
-                            }
-                        }
-                    } else if (gsz >= 3) {
-                        ej_grp_sorted.resize(gsz);
-                        for (size_t gi = 0; gi < gsz; ++gi) { ej_grp_sorted[gi] = bptr[idx_grp[gi]]; }
-                        const bool use_bs = (gsz > 16);
-                        if (use_bs) { std::sort(ej_grp_sorted.begin(), ej_grp_sorted.end()); }
-                        for (size_t gi = 0; gi < gsz; ++gi) {
-                            const vertex_t u = ej_grp_sorted[gi];
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const vertex_t v = g.edges_v[j];
-                                bool in_g = false;
-                                if (!use_bs) {
-                                    for (size_t k_i = 0; k_i < gsz; ++k_i) {
-                                        if (ej_grp_sorted[k_i] == v) { in_g = true; break; }
-                                    }
-                                } else {
-                                    in_g = std::binary_search(ej_grp_sorted.begin(), ej_grp_sorted.end(), v);
-                                }
-                                if (in_g) { ej_cand.weight_to_own -= g.edge_w(j); }
-                            }
-                        }
-                    }
+                    subtract_intra_group_edges(bptr, idx_grp, ej_cand.weight_to_own);
 
                     const f64 min_thr = last
                                             ? std::max(best_delta, min_chain_gain - total)
@@ -1544,39 +1550,7 @@ namespace HeiProMap {
                             beta_from += beta_link * static_cast<f64>(w) * dist_a;
                         }
                     }
-                    if (gsz == 2) {
-                        const vertex_t u0 = bptr[idx_grp[0]];
-                        const vertex_t u1 = bptr[idx_grp[1]];
-                        for (size_t j = g.neighborhoods[u0]; j < g.neighborhoods[u0 + 1]; ++j) {
-                            if (g.edges_v[j] == u1) {
-                                spec_first.weight_to_own -= 2 * g.edge_w(j);
-                                break;
-                            }
-                        }
-                    } else if (gsz >= 3) {
-                        bnd_sorted.resize(gsz);
-                        for (size_t gi = 0; gi < gsz; ++gi) { bnd_sorted[gi] = {bptr[idx_grp[gi]], 0}; }
-                        const bool use_bs = (gsz > 16);
-                        if (use_bs) {
-                            std::sort(bnd_sorted.begin(), bnd_sorted.end(), PairFirstLess());
-                        }
-                        for (size_t gi = 0; gi < gsz; ++gi) {
-                            const vertex_t u = bnd_sorted[gi].first;
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const vertex_t v = g.edges_v[j];
-                                bool in_g = false;
-                                if (!use_bs) {
-                                    for (size_t k_i = 0; k_i < gsz; ++k_i) {
-                                        if (bnd_sorted[k_i].first == v) { in_g = true; break; }
-                                    }
-                                } else {
-                                    const auto it = std::lower_bound(bnd_sorted.begin(), bnd_sorted.end(), v, PairFirstBefore());
-                                    in_g = (it != bnd_sorted.end() && it->first == v);
-                                }
-                                if (in_g) { spec_first.weight_to_own -= g.edge_w(j); }
-                            }
-                        }
-                    }
+                    subtract_intra_group_edges(bptr, idx_grp, spec_first.weight_to_own);
 
                     const f64 min_thr = (n_top == kTopK) ? top_d[kTopK - 1] : cfg.min_gain;
                     if (can_prune_ub && min_thr > -1e299) {
