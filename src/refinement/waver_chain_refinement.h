@@ -1791,12 +1791,13 @@ namespace HeiProMap {
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 const f64 t0 = omp_get_wtime();
                 typename Base::Quotient::FlatView flat_q;
+                f64 t1;
                 {
                     bv_manager_t::FlatView flat_bv;
                     build_quotient(flat_q, flat_bv);
+                    t1 = omp_get_wtime();
                     speculate(flat_q, flat_bv);
                 } // free flat_bv immediately after phase1
-                const f64 t1 = t0;
                 const f64 t2 = omp_get_wtime();
                 committed = 0;
                 gain = 0.0;
