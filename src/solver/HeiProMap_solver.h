@@ -882,7 +882,9 @@ namespace HeiProMap {
             HEIPROMAP_PROFILE_SCOPE("uncontraction", "misc", "compute_from_scratch");
             const graph_t &g_uncontracted = graphs[graphs.size() - 2];
 
-            if (ac.threads > 1) {
+            if (ac.simple_refinement) {
+                bv_manager.build_from_graph(g_uncontracted, p_manager, ac.threads);
+            } else if (ac.threads > 1) {
                 bv_manager.parallel_reset(ac.threads);
                 if (!ac.simple_refinement) { block_conn.parallel_initialize_offsets(g_uncontracted, ac.threads); }
 

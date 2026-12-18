@@ -156,14 +156,14 @@ def print_summary(sums):
     print("\nFinal result per run")
     print(f"{'Threads':>7} {'Run':>4} {'QAP':>16} {'max block w':>12} {'Lmax':>10} {'#oload':>7} {'Wall (s)':>9}  Status")
     bad = 0
-    for t in THREADS:
+    for t in [t for t in [0] + THREADS if t in sums]:
         for rep, (sm, errs) in enumerate(sums[t], 1):
             status = "OK" if not errs else "ERROR: " + "; ".join(errs)
             bad += bool(errs)
             g = lambda k, f: format(sm[k], f) if k in sm else "-"
-            print(f"{t:>7} {rep:>4} {g('qap', '16.0f'):>16} {g('max_w', '12.0f'):>12} "
+            print(f"{('serial' if t == 0 else t):>7} {rep:>4} {g('qap', '16.0f'):>16} {g('max_w', '12.0f'):>12} "
                   f"{g('lmax', '10.0f'):>10} {g('n_over', '7.0f'):>7} {g('wall_s', '9.2f'):>9}  {status}")
-    qaps = {sm["qap"] for t in THREADS for sm, _ in sums[t] if "qap" in sm}
+    qaps = {sm["qap"] for t in sums for sm, _ in sums[t] if "qap" in sm}
     if len(qaps) > 1:
         lo, hi = min(qaps), max(qaps)
         print(f"Note: QAP differs between runs (min {lo:.0f}, max {hi:.0f}, spread {(hi - lo) / lo * 100:.2f}%)")
@@ -231,6 +231,8 @@ def main():
     ap.add_argument("--clean", action="store_true", help="wipe build-prof before building")
     ap.add_argument("--repeats", type=int, default=3, help="runs per thread count; rows use the median")
     ap.add_argument("--no-pin", action="store_true", help="do not set OMP_PROC_BIND=close / OMP_PLACES=cores")
+    ap.add_argument("--no-serial", action="store_true",
+                    help="skip the extra run of the default serial algorithm (1 thread, no --force-parallel-suite)")
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="extra HeiProMap args")
     a = ap.parse_args()
@@ -258,18 +260,26 @@ def main():
     if not a.no_pin:
         env.setdefault("OMP_PROC_BIND", "close")
         env.setdefault("OMP_PLACES", "cores")
+    serial_phases, serial_sums = [], []
+    # t == 0 is the default serial algorithm: 1 thread without --force-parallel-suite
     for rep in range(a.repeats):  # interleaved, so drift hits all thread counts alike
-        for t in THREADS:
+        for t in ([0] if not a.no_serial else []) + THREADS:
             cmd = [str(exe), "--graph", a.graph, "--mapping", "/dev/null",
                    "--hierarchy", a.hierarchy, "--distance", a.distance,
                    "--imbalance", "0.03", "--config", a.config, "--seed", a.seed,
-                   "--simple-refinement", "true", "--force-parallel-suite", "true",
-                   "--threads", str(t)] + a.extra
-            print(f"Run {rep + 1}/{a.repeats}: {t} thread(s)...", flush=True)
+                   "--simple-refinement", "true"] + \
+                  (["--force-parallel-suite", "true"] if t else []) + \
+                  ["--threads", str(max(t, 1))] + a.extra
+            print(f"Run {rep + 1}/{a.repeats}: " + (f"{t} thread(s)..." if t else "serial default (1 thread)..."), flush=True)
             p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
                                preexec_fn=mem_guard(a.mem_frac))
             if p.returncode != 0:
                 sys.exit(f"run with {t} threads failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+            if t == 0:
+                serial_phases.append(parse_phases(p.stdout))
+                sm = parse_summary(p.stdout)
+                serial_sums.append((sm, check_summary(1, rep, sm)))
+                continue
             rows = parse_profile(p.stdout)
             if not rows:
                 sys.exit("no profiler rows parsed; was the build made with -p?")
@@ -285,6 +295,20 @@ def main():
     if all(phase_results.values()):
         print("\nPhases (wall clock, as printed by the solver; the profiler rows above can sum the time of concurrent threads)")
         print_table(phase_results, 0.0)
+    serial_rows = phase_rows(serial_phases)
+    if serial_rows and all(phase_results.values()):
+        print("\nSpeedup over the default serial algorithm (1 thread, no --force-parallel-suite; the T1 column above is the\n"
+              "parallel algorithm run with 1 thread, which is slower than the serial default)")
+        print("-" * 105)
+        print(f"{'Scope':<50} {'Serial (ms)':>12} {'T1 par. (ms)':>13} {'Speedup 2T':>11} {'Speedup 4T':>11}")
+        print("-" * 105)
+        for key, (depth, label, ms_serial) in serial_rows.items():
+            row = lambda t: phase_results[t].get(key)
+            if not row(1) or not row(2) or not row(4) or ms_serial < 1.0:
+                continue
+            print(f"{label:<50} {ms_serial:>12.1f} {row(1)[2]:>13.1f} {ms_serial / row(2)[2]:>10.2f}x {ms_serial / row(4)[2]:>10.2f}x")
+        print("-" * 105)
+        sums[0] = serial_sums
     if print_summary(sums):
         print("\nERRORS detected in the runs above.")
         sys.exit(1)

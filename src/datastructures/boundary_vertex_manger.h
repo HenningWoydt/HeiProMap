@@ -27,6 +27,9 @@
 #ifndef HEIPROMAP_BOUNDARY_VERTEX_MANGER_H
 #define HEIPROMAP_BOUNDARY_VERTEX_MANGER_H
 
+#include <omp.h>
+#include <vector>
+
 #include "csr_graph.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "partition_manager.h"
@@ -41,6 +44,7 @@ namespace HeiProMap {
         AlignedArray<vertex_t> m_n_boundary_edges; // number of boundary edges for each vertex
         std::vector<std::vector<vertex_t> > m_boundaries; // boundary vertices per partition
         AlignedArray<size_t> m_vertex_idx; // index of vertex inside its partition boundary vector
+        std::vector<size_t> m_build_offsets; // build_from_graph: per vertex block and partition, kept between calls
 
     public:
         size_t heap_bytes() const {
@@ -203,6 +207,65 @@ namespace HeiProMap {
                     m_n_boundary_edges[u] = n_different;
                     m_vertex_idx[u] = m_boundaries[u_id].size();
                     m_boundaries[u_id].push_back(u);
+                }
+            }
+        }
+
+        // Boundary of the whole graph from the partition (every vertex is looked at once, nothing of the old state is read).
+        // Equal to adding the vertices in ascending order: each boundary list is sorted by vertex id, for any number of
+        // threads. Pass 1 counts the arcs into other blocks and the boundary vertices per block of vertices and partition,
+        // pass 2 writes every vertex to its final position (no per-thread buffers, no merging).
+        void build_from_graph(const graph_t &g, const p_manager_t &p_manager, const u64 num_threads) {
+            HEIPROMAP_PROFILE_SCOPE("recompute_datastructures", "bv_manager", "build_from_graph");
+            const vertex_t n = g.n;
+            const size_t k = m_k;
+            const u64 T = (num_threads > 1 && n >= (1u << 16)) ? num_threads : 1;
+            const size_t blocks = T == 1 ? 1 : T * 8;
+            const size_t block_size = (static_cast<size_t>(n) + blocks - 1) / blocks;
+            auto block_begin = [&](const size_t b) { return std::min<size_t>(n, b * block_size); };
+
+            m_n_boundary_edges.initialize(n); // every entry is written below
+            m_vertex_idx.initialize(n);
+            m_build_offsets.resize(blocks * k);
+            vertex_t *boundary_edges = m_n_boundary_edges.get_ptr();
+            size_t *offsets = m_build_offsets.data();
+
+            #pragma omp parallel for num_threads(T) schedule(dynamic, 1) if (T > 1)
+            for (size_t b = 0; b < blocks; ++b) {
+                size_t *row = offsets + b * k;
+                std::fill_n(row, k, 0);
+                for (size_t u = block_begin(b); u < block_begin(b + 1); ++u) {
+                    const partition_t u_id = p_manager[u];
+                    size_t n_different = 0;
+                    for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
+                        n_different += (u_id != p_manager[g.edges_v[i]]);
+                    }
+                    boundary_edges[u] = n_different;
+                    row[u_id] += (n_different > 0);
+                }
+            }
+
+            // offsets[b * k + id] = number of boundary vertices of partition id in the blocks before b
+            #pragma omp parallel for num_threads(T) schedule(static) if (T > 1 && k >= 64)
+            for (size_t id = 0; id < k; ++id) {
+                size_t total = 0;
+                for (size_t b = 0; b < blocks; ++b) {
+                    const size_t count = offsets[b * k + id];
+                    offsets[b * k + id] = total;
+                    total += count;
+                }
+                m_boundaries[id].resize(total);
+            }
+
+            #pragma omp parallel for num_threads(T) schedule(dynamic, 1) if (T > 1)
+            for (size_t b = 0; b < blocks; ++b) {
+                size_t *row = offsets + b * k;
+                for (size_t u = block_begin(b); u < block_begin(b + 1); ++u) {
+                    if (boundary_edges[u] == 0) continue;
+                    const partition_t u_id = p_manager[u];
+                    const size_t pos = row[u_id]++;
+                    m_boundaries[u_id][pos] = u;
+                    m_vertex_idx[u] = pos;
                 }
             }
         }

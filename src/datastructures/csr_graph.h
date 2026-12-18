@@ -666,7 +666,7 @@ namespace HeiProMap {
                     while (ht_size < deg_sum * 2) ht_size <<= 1;
                     vertex_t ht_mask = ht_size - 1;
                     ht_keys.assign(ht_size, g.n);
-                    ht_vals.assign(ht_size, 0);
+                    ht_vals.resize(ht_size); // no clearing: a value is set when its key is inserted
 
                     for (vertex_t k = bucket_offsets[map_u]; k < bucket_offsets[map_u + 1]; ++k) {
                         vertex_t u = mapped_vertices[k];
@@ -704,7 +704,10 @@ namespace HeiProMap {
 
         void contract(const CSRGraph &g, const Mapping &mapping, const u64 threads, const bool use_parallel = false, const bool use_kaminpar = false) {
             if (g.m_pool && !m_pool) { set_pool(g.m_pool); }
-            if (use_kaminpar) {
+            // the parallel contraction builds each coarse neighborhood in one hash table and writes it once into the final
+            // arrays (no temporary edge arrays, no copy): faster than the overestimate-and-compact variant, mostly on graphs
+            // with high degrees
+            if (use_kaminpar || use_parallel) {
                 if (g.uniform_v_weights && g.uniform_e_weights) {
                     kaminpar_contract<true, true>(g, mapping, threads);
                 } else if (g.uniform_v_weights) {
