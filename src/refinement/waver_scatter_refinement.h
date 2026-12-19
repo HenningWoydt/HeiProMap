@@ -46,6 +46,7 @@
 #include "../utility/profiler.h"
 #include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
+#include "waver_quotient_rows.h"
 
 namespace HeiProMap {
     // Hyperparameters of the scatter refinement.
@@ -63,6 +64,13 @@ namespace HeiProMap {
         bool post_chain_only = false; // run scatter only after chain/split, omitting the pre-chain pass
         u64 threads = 1;
         bool verbose = false;     // print the statistics of every round
+    };
+
+    // Orders the vertices of a scatter group by their best affinity to a target, highest first.
+    struct WaverScatterAffinityOrder {
+        const std::vector<f64> &best_affinity;
+
+        bool operator()(const size_t x, const size_t y) const { return best_affinity[x] > best_affinity[y]; }
     };
 
     class WaverScatterRefinement {
@@ -103,6 +111,16 @@ namespace HeiProMap {
                 weight_t total_weight = 0;
                 f64 gain = 0.0;
                 std::vector<ScatterPart> parts;
+            };
+
+            // Orders plans by gain, highest first; ties broken by (a, b), unique per plan: the order of the plans
+            // depends on the thread schedule of phase 1.
+            struct ScatterPlanOrder {
+                bool operator()(const ScatterPlan &x, const ScatterPlan &y) const {
+                    if (x.gain != y.gain) { return x.gain > y.gain; }
+                    if (x.a != y.a) { return x.a < y.a; }
+                    return x.b < y.b;
+                }
             };
 
             auto &get_quotient() { return quotient; }
@@ -176,6 +194,13 @@ namespace HeiProMap {
                 q_overlay.push_back({lo, hi, dw});
             }
 
+            // True if v is in grp: binary search if grp is sorted, linear search otherwise.
+            static bool group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
+                if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
+                for (const vertex_t gv : grp) { if (gv == v) { return true; } }
+                return false;
+            }
+
             void measure_part(const partition_t a, std::vector<vertex_t> &grp,
                               Ext &ext, weight_t &weight_to_own, weight_t &grp_weight) const {
                 grp_weight = 0;
@@ -187,11 +212,6 @@ namespace HeiProMap {
                 }
                 const bool use_bsearch = grp.size() > 16;
                 if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
-                auto in_grp = [&](const vertex_t v) {
-                    if (use_bsearch) { return std::binary_search(grp.begin(), grp.end(), v); }
-                    for (const vertex_t gv : grp) { if (gv == v) { return true; } }
-                    return false;
-                };
                 ext.clear();
                 for (const vertex_t u : grp) {
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -199,7 +219,7 @@ namespace HeiProMap {
                         const partition_t d = pm[v];
                         const weight_t w = g.edge_w(j);
                         if (d == a) {
-                            if (!in_grp(v)) { weight_to_own += w; }
+                            if (!group_contains(grp, v, use_bsearch)) { weight_to_own += w; }
                             continue;
                         }
                         if (!ext.empty() && ext.back().first == d) {
@@ -210,8 +230,7 @@ namespace HeiProMap {
                     }
                 }
                 if (ext.size() > 1) {
-                    std::sort(ext.begin(), ext.end(),
-                              [](const auto &x, const auto &y) { return x.first < y.first; });
+                    std::sort(ext.begin(), ext.end(), PairFirstLess());
                     size_t wr = 0;
                     for (size_t rd = 1; rd < ext.size(); ++rd) {
                         if (ext[rd].first == ext[wr].first) {
@@ -360,8 +379,7 @@ namespace HeiProMap {
                     }
                     order.resize(nv);
                     for (size_t i = 0; i < nv; ++i) { order[i] = i; }
-                    std::stable_sort(order.begin(), order.end(),
-                                     [&](const size_t x, const size_t y) { return best_affinity[x] > best_affinity[y]; });
+                    std::stable_sort(order.begin(), order.end(), WaverScatterAffinityOrder{best_affinity});
 
                     if (parts.size() < nt) { parts.resize(nt); }
                     for (size_t t = 0; t < nt; ++t) { parts[t].clear(); }
@@ -474,14 +492,7 @@ namespace HeiProMap {
                 f64 round_gain = 0.0;
 
                 if (!all_plans.empty()) {
-                    std::sort(all_plans.begin(), all_plans.end(),
-                              [](const ScatterPlan &x, const ScatterPlan &y) {
-                                  // ties broken by (a, b), unique per plan: the order of all_plans depends on the
-                                  // thread schedule of phase 1
-                                  if (x.gain != y.gain) { return x.gain > y.gain; }
-                                  if (x.a != y.a) { return x.a < y.a; }
-                                  return x.b < y.b;
-                              });
+                    std::sort(all_plans.begin(), all_plans.end(), ScatterEngine::ScatterPlanOrder());
 
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &plan : all_plans) { total_theoretical_gain += plan.gain; }
