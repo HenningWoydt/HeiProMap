@@ -116,6 +116,53 @@ namespace HeiProMap {
         std::vector<weight_t> slot_w;                    // zeroed per-slot scratch for summing the ext of a group
     };
 
+    // The precomputed values of a depth-0 group of chain refinement, for deltas_from_precomp.
+    struct WaverChainGroupPrecomp {
+        f64 removed = 0.0;   // the message cost removed with the messages to the external blocks that vanish
+        f64 beta_from = 0.0; // the link volume cost of the external edges from the current block
+        weight_t max_ext_w = 0;
+    };
+
+    // The best depth-0 moves (start pair b, target c, delta d) of a block in chain refinement, by delta descending.
+    struct WaverChainTopMoves {
+        static constexpr int kSize = 4;
+        int n = 0;
+        partition_t b[kSize];
+        partition_t c[kSize];
+        f64 d[kSize];
+
+        void reset(const f64 min_gain) {
+            n = 0;
+            for (int i = 0; i < kSize; ++i) {
+                b[i] = NO_ID;
+                c[i] = NO_ID;
+                d[i] = min_gain;
+            }
+        }
+
+        // The delta a new move must beat: the worst kept one when full, otherwise min_gain.
+        f64 threshold(const f64 min_gain) const { return (n == kSize) ? d[kSize - 1] : min_gain; }
+
+        // Inserts the move (nb, nc, nd) in order, moving the worse ones and their candidates cands one back;
+        // returns its slot (to store its candidate in), or -1 if it is not among the best.
+        int insert(const partition_t nb, const partition_t nc, const f64 nd, WaverGroupMoves::Candidate *cands) {
+            if (n == kSize && nd <= d[kSize - 1]) { return -1; }
+            int pos = (n < kSize) ? n : (kSize - 1);
+            while (pos > 0 && nd > d[pos - 1]) {
+                b[pos] = b[pos - 1];
+                c[pos] = c[pos - 1];
+                d[pos] = d[pos - 1];
+                cands[pos] = std::move(cands[pos - 1]);
+                --pos;
+            }
+            if (n < kSize) { ++n; }
+            b[pos] = nb;
+            c[pos] = nc;
+            d[pos] = nd;
+            return pos;
+        }
+    };
+
     // The overloaded block of one eject step of chain refinement.
     struct WaverChainEjectBlock {
         partition_t from = NO_ID;
@@ -519,8 +566,7 @@ namespace HeiProMap {
             std::vector<vertex_t> grp_sorted; // the group of subtract_intra_group_edges, sorted above 16 vertices
             std::vector<vertex_t> ej_bnd_verts;
             WaverChainBoundaryScan bnd_scan; // the boundary scan of explore_block
-            static constexpr int kTopK = 4;
-            Candidate top_cand[kTopK];
+            Candidate top_cand[WaverChainTopMoves::kSize]; // the groups of the top moves of explore_block
 
             // Reusable eject() scratch (single-pass L1 summary + slot-indexed ext, zero measure() DRAM rescans)
             std::vector<partition_t> ej_nbrs;
@@ -1435,14 +1481,11 @@ namespace HeiProMap {
                 grid = GridIndex(oracle.current_W());
             }
 
-            // Explore block a in ONE DRAM pass over bv(a) (L1-cached per-vertex summary),
-            // run eject() only on the top-2 depth-0 moves, and emit at most the single best chain per block a.
-            void explore_block(const partition_t a, std::vector<WaverChainSpecChain> &out_chains) {
+            // Fills the outer_* tables with the neighbor blocks of a (the slots): id, quotient weight, grid
+            // coordinates and grid distance to a at (ax, ay). Returns their number.
+            size_t prepare_outer_row(const partition_t a, const partition_t ax, const partition_t ay) {
                 const RowSpan row = q_neighbors(a);
                 const size_t nn = row.size();
-                if (nn == 0) { return; }
-                partition_t ax, ay;
-                grid.xy(a, ax, ay);
                 outer_nbrs.resize(nn);
                 outer_x.resize(nn);
                 outer_y.resize(nn);
@@ -1456,135 +1499,146 @@ namespace HeiProMap {
                     outer_h[i] = static_cast<f64>((ax > outer_x[i] ? ax - outer_x[i] : outer_x[i] - ax) +
                                                   (ay > outer_y[i] ? ay - outer_y[i] : outer_y[i] - ay));
                 }
+                return nn;
+            }
 
-                const vertex_t *bptr = nullptr;
-                size_t nb = 0;
+            // The boundary vertices of block a. Sets nb to their number.
+            const vertex_t *block_boundary(const partition_t a, size_t &nb) {
                 if (flat_bv) {
-                    bptr = flat_bv->begin(a);
                     nb = flat_bv->size(a);
-                } else {
-                    bnd_verts.clear();
-                    for (const vertex_t u : bv.boundary(a)) { bnd_verts.push_back(u); }
-                    bptr = bnd_verts.data();
-                    nb = bnd_verts.size();
+                    return flat_bv->begin(a);
                 }
-                if (nb == 0) { return; }
-                scan_boundary<false>(a, bptr, nb, outer_nbrs, nullptr, bnd_scan);
+                bnd_verts.clear();
+                for (const vertex_t u : bv.boundary(a)) { bnd_verts.push_back(u); }
+                nb = bnd_verts.size();
+                return bnd_verts.data();
+            }
 
-                const weight_t a_avail = base_pm.bweights[a] - base_pm.get_lmin(a);
-                // Keep top-kTopK depth-0 moves by best_delta descending
-                int n_top = 0;
-                partition_t top_b[kTopK];
-                partition_t top_c[kTopK];
-                f64 top_d[kTopK];
-                for (int i = 0; i < kTopK; ++i) {
-                    top_b[i] = NO_ID;
-                    top_c[i] = NO_ID;
-                    top_d[i] = cfg.min_gain;
-                }
-
-                for (size_t idx = 0; idx < nn; ++idx) {
-                    const weight_t gw = bnd_scan.weights[idx];
-                    if (gw == 0 || gw > a_avail) { continue; }
-                    const auto &idx_grp = bnd_scan.idx_groups[idx];
-                    const size_t gsz = idx_grp.size();
-                    if (gsz == 0) { continue; }
-
-                    // Measure group: slot-indexed external edges (already sorted, zero std::sort!) + gsz==1/2/>=3 fast-path
-                    spec_first.weight = gw;
-                    spec_first.weight_to_own = 0;
-                    for (const u32 vi : idx_grp) {
-                        spec_first.weight_to_own += bnd_scan.own_total[vi];
-                        for (u32 ei = bnd_scan.ext_off[vi], ee = bnd_scan.ext_off[vi + 1]; ei < ee; ++ei) {
-                            bnd_scan.slot_w[bnd_scan.ext_data[ei].first] += bnd_scan.ext_data[ei].second;
-                        }
-                    }
-                    spec_first.ext.clear();
-                    ext_x.clear();
-                    ext_y.clear();
-                    vanishes.clear();
-                    f64 removed = 0.0, beta_from = 0.0;
-                    weight_t max_ext_w = 0;
-                    for (size_t s = 0; s < nn; ++s) {
-                        const weight_t w = bnd_scan.slot_w[s];
-                        if (w != 0) {
-                            bnd_scan.slot_w[s] = 0;
-                            spec_first.ext.emplace_back(outer_nbrs[s], w);
-                            ext_x.push_back(outer_x[s]);
-                            ext_y.push_back(outer_y[s]);
-                            if (w > max_ext_w) { max_ext_w = w; }
-                            const f64 dist_a = outer_h[s];
-                            if (outer_row_w[s] == w) {
-                                vanishes.push_back(1);
-                                removed += alpha_end + alpha_link * dist_a;
-                            } else {
-                                vanishes.push_back(0);
-                            }
-                            beta_from += beta_link * static_cast<f64>(w) * dist_a;
-                        }
-                    }
-                    subtract_intra_group_edges(bptr, idx_grp, spec_first.weight_to_own);
-
-                    const f64 min_thr = (n_top == kTopK) ? top_d[kTopK - 1] : cfg.min_gain;
-                    if (can_prune_ub && min_thr > -1e299) {
-                        const f64 ub = removed + beta_from + beta_end * static_cast<f64>(max_ext_w)
-                                       - (spec_first.weight_to_own > 0 ? (beta_end + beta_link) * static_cast<f64>(spec_first.weight_to_own) : 0.0);
-                        if (ub <= min_thr) { continue; }
-                    }
-                    const partition_t b = outer_nbrs[idx];
-                    spec_targets.clear();
-                    spec_targets.push_back(b);
-                    for (const Entry *it = base_q.row_begin(b), *end = base_q.row_end(b); it != end; ++it) {
-                        if (it->target != a) { spec_targets.push_back(it->target); }
-                    }
-                    deltas_from_precomp(a, ax, ay, spec_targets, spec_first,
-                                        removed, beta_from, max_ext_w, target_deltas, min_thr);
-                    partition_t best_c = NO_ID;
-                    f64 best_delta = min_thr;
-                    for (size_t t = 0; t < spec_targets.size(); ++t) {
-                        if (target_deltas[t] > best_delta) {
-                            best_delta = target_deltas[t];
-                            best_c = spec_targets[t];
-                        }
-                    }
-                    if (best_c == NO_ID || !can_resolve(a, best_c, gw)) { continue; }
-
-                    // Insert into top-kTopK sorted descending by best_delta
-                    int slot = -1;
-                    if (n_top < kTopK || best_delta > top_d[kTopK - 1]) {
-                        int pos = (n_top < kTopK) ? n_top : (kTopK - 1);
-                        while (pos > 0 && best_delta > top_d[pos - 1]) {
-                            top_b[pos] = top_b[pos - 1];
-                            top_c[pos] = top_c[pos - 1];
-                            top_d[pos] = top_d[pos - 1];
-                            top_cand[pos] = std::move(top_cand[pos - 1]);
-                            --pos;
-                        }
-                        slot = pos;
-                        if (n_top < kTopK) { ++n_top; }
-                    }
-                    if (slot >= 0) {
-                        top_b[slot] = b;
-                        top_c[slot] = best_c;
-                        top_d[slot] = best_delta;
-                        top_cand[slot].weight = gw;
-                        top_cand[slot].weight_to_own = spec_first.weight_to_own;
-                        top_cand[slot].ext.swap(spec_first.ext);
-                        top_cand[slot].group.clear();
-                        top_cand[slot].group.reserve(idx_grp.size());
-                        for (const u32 vi : idx_grp) { top_cand[slot].group.push_back(bptr[vi]); }
+            // Measures the depth-0 group idx_grp (weight gw) into spec_first from the boundary scan bnd_scan, with
+            // ext_x, ext_y and vanishes per external block, and returns the precomputed values of deltas_from_precomp.
+            // Force-inlined: -Ofast reorders the sums of removed and beta_from differently in a function of its own,
+            // which changes chains on NACA0015.
+            inline __attribute__((always_inline)) WaverChainGroupPrecomp measure_outer_group(const vertex_t *bptr,
+                                                                                             const std::vector<u32> &idx_grp,
+                                                                                             const weight_t gw) {
+                spec_first.weight = gw;
+                spec_first.weight_to_own = 0;
+                for (const u32 vi : idx_grp) {
+                    spec_first.weight_to_own += bnd_scan.own_total[vi];
+                    for (u32 ei = bnd_scan.ext_off[vi], ee = bnd_scan.ext_off[vi + 1]; ei < ee; ++ei) {
+                        bnd_scan.slot_w[bnd_scan.ext_data[ei].first] += bnd_scan.ext_data[ei].second;
                     }
                 }
+                spec_first.ext.clear();
+                ext_x.clear();
+                ext_y.clear();
+                vanishes.clear();
+                WaverChainGroupPrecomp pre;
+                for (size_t s = 0; s < outer_nbrs.size(); ++s) {
+                    const weight_t w = bnd_scan.slot_w[s];
+                    if (w != 0) {
+                        bnd_scan.slot_w[s] = 0;
+                        spec_first.ext.emplace_back(outer_nbrs[s], w);
+                        ext_x.push_back(outer_x[s]);
+                        ext_y.push_back(outer_y[s]);
+                        if (w > pre.max_ext_w) { pre.max_ext_w = w; }
+                        const f64 dist_a = outer_h[s];
+                        if (outer_row_w[s] == w) {
+                            vanishes.push_back(1);
+                            pre.removed += alpha_end + alpha_link * dist_a;
+                        } else {
+                            vanishes.push_back(0);
+                        }
+                        pre.beta_from += beta_link * static_cast<f64>(w) * dist_a;
+                    }
+                }
+                subtract_intra_group_edges(bptr, idx_grp, spec_first.weight_to_own);
+                return pre;
+            }
 
-                // Run eject() on top-kTopK starting moves; emit up to 2 resolved chains per block a
+            // True if no move of the group in spec_first can beat min_thr, by an upper bound on its delta.
+            bool upper_bound_prunes(const WaverChainGroupPrecomp &pre, const f64 min_thr) const {
+                if (!can_prune_ub || min_thr <= -1e299) { return false; }
+                const f64 ub = pre.removed + pre.beta_from + beta_end * static_cast<f64>(pre.max_ext_w)
+                               - (spec_first.weight_to_own > 0 ? (beta_end + beta_link) * static_cast<f64>(spec_first.weight_to_own) : 0.0);
+                return ub <= min_thr;
+            }
+
+            // The best target of moving spec_first from a (at ax, ay) to b or a neighbor of b other than a, with a
+            // delta above min_thr (into best_delta); NO_ID if none.
+            partition_t best_depth0_target(const partition_t a, const partition_t ax, const partition_t ay, const partition_t b,
+                                           const WaverChainGroupPrecomp &pre, const f64 min_thr, f64 &best_delta) {
+                spec_targets.clear();
+                spec_targets.push_back(b);
+                for (const Entry *it = base_q.row_begin(b), *end = base_q.row_end(b); it != end; ++it) {
+                    if (it->target != a) { spec_targets.push_back(it->target); }
+                }
+                deltas_from_precomp(a, ax, ay, spec_targets, spec_first,
+                                    pre.removed, pre.beta_from, pre.max_ext_w, target_deltas, min_thr);
+                partition_t best_c = NO_ID;
+                best_delta = min_thr;
+                for (size_t t = 0; t < spec_targets.size(); ++t) {
+                    if (target_deltas[t] > best_delta) {
+                        best_delta = target_deltas[t];
+                        best_c = spec_targets[t];
+                    }
+                }
+                return best_c;
+            }
+
+            // Moves the measured group spec_first (weight gw, vertices bptr[idx_grp]) into top_cand[slot].
+            void store_top_candidate(const int slot, const weight_t gw, const vertex_t *bptr, const std::vector<u32> &idx_grp) {
+                Candidate &tc = top_cand[slot];
+                tc.weight = gw;
+                tc.weight_to_own = spec_first.weight_to_own;
+                tc.ext.swap(spec_first.ext);
+                tc.group.clear();
+                tc.group.reserve(idx_grp.size());
+                for (const u32 vi : idx_grp) { tc.group.push_back(bptr[vi]); }
+            }
+
+            // Runs the chains of the top moves, best first, and emits up to 2 resolved chains.
+            void emit_chains(const partition_t a, const WaverChainTopMoves &top, std::vector<WaverChainSpecChain> &out_chains) {
                 int n_emitted = 0;
-                for (int ti = 0; ti < n_top && n_emitted < 2; ++ti) {
+                for (int ti = 0; ti < top.n && n_emitted < 2; ++ti) {
                     WaverChainSpecChain sc;
-                    if (run_chain_from_measured(a, top_b[ti], top_cand[ti], top_c[ti], top_d[ti], cfg.min_gain, sc)) {
+                    if (run_chain_from_measured(a, top.b[ti], top_cand[ti], top.c[ti], top.d[ti], cfg.min_gain, sc)) {
                         out_chains.push_back(std::move(sc));
                         ++n_emitted;
                     }
                 }
+            }
+
+            // Explore block a in ONE DRAM pass over bv(a) (L1-cached per-vertex summary),
+            // run eject() only on the top-2 depth-0 moves, and emit at most the single best chain per block a.
+            void explore_block(const partition_t a, std::vector<WaverChainSpecChain> &out_chains) {
+                partition_t ax, ay;
+                grid.xy(a, ax, ay);
+                const size_t nn = prepare_outer_row(a, ax, ay);
+                if (nn == 0) { return; }
+                size_t nb = 0;
+                const vertex_t *bptr = block_boundary(a, nb);
+                if (nb == 0) { return; }
+                scan_boundary<false>(a, bptr, nb, outer_nbrs, nullptr, bnd_scan);
+
+                const weight_t a_avail = base_pm.bweights[a] - base_pm.get_lmin(a);
+                WaverChainTopMoves top;
+                top.reset(cfg.min_gain);
+                for (size_t idx = 0; idx < nn; ++idx) {
+                    const weight_t gw = bnd_scan.weights[idx];
+                    const auto &idx_grp = bnd_scan.idx_groups[idx];
+                    if (gw == 0 || gw > a_avail || idx_grp.empty()) { continue; }
+                    const WaverChainGroupPrecomp pre = measure_outer_group(bptr, idx_grp, gw);
+                    const f64 min_thr = top.threshold(cfg.min_gain);
+                    if (upper_bound_prunes(pre, min_thr)) { continue; }
+                    const partition_t b = outer_nbrs[idx];
+                    f64 best_delta;
+                    const partition_t best_c = best_depth0_target(a, ax, ay, b, pre, min_thr, best_delta);
+                    if (best_c == NO_ID || !can_resolve(a, best_c, gw)) { continue; }
+                    const int slot = top.insert(b, best_c, best_delta, top_cand);
+                    if (slot >= 0) { store_top_candidate(slot, gw, bptr, idx_grp); }
+                }
+                emit_chains(a, top, out_chains);
             }
 
             bool speculate_chain(const partition_t a, const partition_t b, WaverChainSpecChain &out) {
