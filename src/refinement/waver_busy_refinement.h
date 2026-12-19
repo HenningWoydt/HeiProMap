@@ -16,6 +16,7 @@
 #include <vector>
 #include <omp.h>
 
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
 #include "waver_region_load.h"
 
@@ -56,16 +57,15 @@ namespace HeiProMap {
         using bv_manager_t = BoundaryVertexManager;
         using Base = WaverGroupMoves;
 
-        template<typename DistanceOracleT>
-        class BusyEngine : public Base::Engine<DistanceOracleT> {
-            using E = Base::Engine<DistanceOracleT>;
+        class BusyEngine : public Base::Engine<GridDistanceOracle> {
+            using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::bv; using E::k; using E::quotient;
             using E::alpha_end; using E::beta_end;
             using E::collect_group; using E::measure; using E::apply; using E::undo; using E::targets_of;
             using E::locked; using E::eject;
 
         public:
-            BusyEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
+            BusyEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
                        const WaverBusyRefinementConfiguration &t_busy,
                        const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                        MemoryPool *pool = nullptr, const size_t capacity = 0,
@@ -656,28 +656,26 @@ namespace HeiProMap {
         };
 
     public:
-        template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
-                           const DistanceOracleT &d_oracle, const WaverBusyRefinementConfiguration &config,
+                           const GridDistanceOracle &d_oracle, const WaverBusyRefinementConfiguration &config,
                            const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
                            MemoryPool *pool = nullptr, const size_t capacity = 0,
                            WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine");
-            BusyEngine<DistanceOracleT>(g, p_manager, bv_manager, d_oracle, config,
-                                        alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker).run();
+            BusyEngine(g, p_manager, bv_manager, d_oracle, config,
+                       alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker).run();
         }
 
-        template<typename DistanceOracleT>
         static void refine_multi(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
-                                 const DistanceOracleT &d_oracle,
+                                 const GridDistanceOracle &d_oracle,
                                  const std::vector<WaverBusyRefinementConfiguration> &configs,
                                  const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
                                  MemoryPool *pool = nullptr, const size_t capacity = 0,
                                  WaverRegionLoad *ext_tracker = nullptr) {
             if (configs.empty()) { return; }
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverBusyRefinement", "refine_multi");
-            BusyEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, configs[0],
-                                               alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker);
+            BusyEngine engine(g, p_manager, bv_manager, d_oracle, configs[0],
+                              alpha_end, beta_end, alpha_link, beta_link, pool, capacity, ext_tracker);
             engine.run();
             for (size_t i = 1; i < configs.size(); ++i) {
                 engine.set_config(configs[i]);
