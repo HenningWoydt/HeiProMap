@@ -43,6 +43,18 @@ namespace HeiProMap {
         bool verbose = false;
     };
 
+    // The move a thread found for the busy block a in a wave of the parallel busy refinement: its sender group
+    // (weight) goes to best_c (NO_ID: none found); affected are the blocks whose load it changes, tried the moves
+    // evaluated for a.
+    struct WaverBusySpecMove {
+        partition_t a = NO_ID;
+        partition_t best_c = NO_ID;
+        weight_t weight = 0;
+        u64 tried = 0;
+        std::vector<vertex_t> group;
+        std::vector<partition_t> affected;
+    };
+
     // Orders blocks by their load, highest first.
     struct WaverBusyLoadOrder {
         const std::vector<f64> &loads;
@@ -84,15 +96,6 @@ namespace HeiProMap {
             }
 
             void set_config(const WaverBusyRefinementConfiguration &t_busy) { busy = t_busy; }
-
-            struct SpecBusyMove {
-                partition_t a = NO_ID;
-                partition_t best_c = NO_ID;
-                weight_t weight = 0;
-                u64 tried = 0;
-                std::vector<vertex_t> group;
-                std::vector<partition_t> affected;
-            };
 
             // Adds val to the load change of blk in deltas (a new entry if blk has none yet).
             static void add_load_delta(std::vector<std::pair<partition_t, f64> > &deltas, const partition_t blk,
@@ -232,7 +235,7 @@ namespace HeiProMap {
                         std::vector<partition_t> active = order;
                         std::vector<partition_t> next_active;
                         for (int wave = 0; wave < 4 && active.size() >= 32; ++wave) {
-                            std::vector<SpecBusyMove> spec(active.size());
+                            std::vector<WaverBusySpecMove> spec(active.size());
                             #pragma omp parallel num_threads(n_threads)
                             {
                                 std::vector<std::pair<weight_t, partition_t> > cand;
