@@ -67,6 +67,18 @@ namespace HeiProMap {
         std::vector<partition_t> new_blks;
     };
 
+    // The values of a sender group that relieve() precomputes once for evaluating all its targets.
+    struct WaverBusyRelieveEval {
+        bool readonly_exact = false;                        // exact load without region tracking: eval_exact_readonly
+        std::vector<vertex_t> sorted_group;
+        std::vector<std::pair<vertex_t, uint32_t> > ext_nb; // the outside neighbors of the group with edge counts
+        int64_t e_in_G = 0;                                 // the edges inside the group
+        std::vector<std::pair<partition_t, f64> > deltas;
+        std::vector<partition_t> new_blks;
+        std::vector<partition_t> base_affected;             // non-exact load: a and the blocks of the group's ext
+        f64 base_cost = 0.0;                                // their sum load^power
+    };
+
     // Orders blocks by their load, highest first.
     struct WaverBusyLoadOrder {
         const std::vector<f64> &loads;
@@ -648,116 +660,151 @@ namespace HeiProMap {
                 std::vector<partition_t> targets, affected, full;
                 for (const auto &[w, e]: cand) {
                     if (quotient.weight(a, e) == 0) { continue; }
-                    typename Base::Candidate group;
-                    collect_group(a, e, group.group);
-                    if (group.group.empty()) { continue; }
-                    measure(a, group);
-                    if (pm.bweights[a] - group.weight < pm.get_lmin(a)) { continue; }
-                    targets_of(a, e, targets);
-                    if (busy.wide) {
-                        // the blocks the group already touches: moving it there can end the message to e outright
-                        for (const auto &[d, dw]: group.ext) {
-                            if (std::find(targets.begin(), targets.end(), d) == targets.end()) { targets.push_back(d); }
-                        }
-                    }
-
-                    partition_t best = NO_ID;
-                    f64 best_gain = 0.0;
-                    full.clear();
-
-                    // Precompute base_cost = sum_{x in {a} U group.ext} load(x)^power
-                    // only when !busy.exact (unused in exact mode)
-                    std::vector<partition_t> base_affected;
-                    f64 base_cost = 0.0;
-                    if (!busy.exact) {
-                        base_affected.push_back(a);
-                        for (const auto &[d, dw]: group.ext) { base_affected.push_back(d); }
-                        std::sort(base_affected.begin(), base_affected.end());
-                        base_affected.erase(std::unique(base_affected.begin(), base_affected.end()), base_affected.end());
-                        base_cost = cost(base_affected);
-                    }
-
-                    // Precompute sorted group, ext_nb, e_in_G once for read-only exact evaluation in relieve()
-                    std::vector<vertex_t> sorted_group;
-                    std::vector<std::pair<vertex_t, uint32_t> > ext_nb;
-                    std::vector<std::pair<partition_t, f64> > deltas;
-                    std::vector<partition_t> new_blks;
-                    int64_t e_in_G = 0;
-                    const bool use_readonly_exact = busy.exact && !tracker.has_region_tracking();
-                    if (use_readonly_exact) {
-                        sorted_group = group.group;
-                        std::sort(sorted_group.begin(), sorted_group.end());
-                        std::vector<vertex_t> ext_nb_raw;
-                        group_neighbors(sorted_group, ext_nb_raw, ext_nb, e_in_G);
-                    }
-
-                    for (const partition_t c: targets) {
-                        if (pm.bweights[c] + group.weight > pm.get_lmax(c)) {
-                            if (busy.chain && busy.exact && c != a) { full.push_back(c); }
-                            continue;
-                        }
-                        f64 before, after;
-                        if (use_readonly_exact) {
-                            eval_exact_readonly(a, c, sorted_group, group.ext, group.weight_to_own, ext_nb, e_in_G,
-                                                deltas, new_blks, before, after);
-                        } else if (busy.exact) {
-                            // the blocks whose counters change are only known once the move is made
-                            // Speculative trial move: skip BoundaryVertexManager updates (tracker/load never read bv)
-                            this->set_use_bv(false);
-                            tracker.clear_dirty();
-                            apply(group, a, c);
-                            for (const vertex_t u: group.group) { tracker.move(u, a, c); }
-                            affected.assign({a, c});
-                            for (const auto &[d, dw]: group.ext) { affected.push_back(d); }
-                            for (const partition_t x: tracker.dirty_blocks()) { affected.push_back(x); }
-                            std::sort(affected.begin(), affected.end());
-                            affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
-                            after = cost(affected);
-                            for (const vertex_t u: group.group) { tracker.move(u, c, a); }
-                            typename Base::Move m{group.group, a, c};
-                            undo(m);
-                            this->set_use_bv(true);
-                            before = cost(affected);
-                        } else {
-                            const bool c_in_base = std::binary_search(base_affected.begin(), base_affected.end(), c);
-                            before = c_in_base ? base_cost : base_cost + fast_pow(load(c), busy.power);
-
-                            affected = base_affected;
-                            if (!c_in_base) {
-                                affected.insert(std::lower_bound(affected.begin(), affected.end(), c), c);
-                            }
-
-                            quotient.snapshot_rows(affected, snapshot_buf);
-                            quotient.apply_group_move(a, c, group.ext, group.weight_to_own);
-                            after = cost(affected);
-                            quotient.restore_rows(snapshot_buf, affected.size());
-                        }
-                        ++tried;
-                        const f64 gain = before - after;
-                        if (gain > best_gain && gain > busy.min_gain * before) {
-                            best_gain = gain;
-                            best = c;
-                        }
-                    }
-                    if (best == NO_ID) {
-                        // no block with room: a block that is full may take the group if it gives one back
-                        for (size_t i = 0; i < full.size() && i < 3; ++i) {
-                            ++tried;
-                            if (try_exchange(a, group, full[i])) {
-                                ++kept;
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    // undo() consumed nothing of `group` but re-measure: the quotient rows changed back and forth
-                    measure(a, group);
-                    apply(group, a, best);
-                    if (busy.exact) { for (const vertex_t u: group.group) { tracker.move(u, a, best); } }
-                    ++kept;
-
+                    relieve_group(a, e, targets, affected, full, tried, kept);
                 }
                 return {tried, kept};
+            }
+
+            // Tries to move the sender group of a towards e to the target that lowers the loads the most; if no
+            // target has room, to a full block that gives a group back.
+            void relieve_group(const partition_t a, const partition_t e, std::vector<partition_t> &targets,
+                               std::vector<partition_t> &affected, std::vector<partition_t> &full,
+                               u64 &tried, u64 &kept) {
+                typename Base::Candidate group;
+                collect_group(a, e, group.group);
+                if (group.group.empty()) { return; }
+                measure(a, group);
+                if (pm.bweights[a] - group.weight < pm.get_lmin(a)) { return; }
+                relieve_targets(a, e, group, targets);
+
+                WaverBusyRelieveEval ev;
+                if (!busy.exact) { ev.base_cost = base_cost_of(a, group, ev.base_affected); }
+                ev.readonly_exact = busy.exact && !tracker.has_region_tracking();
+                if (ev.readonly_exact) {
+                    ev.sorted_group = group.group;
+                    std::sort(ev.sorted_group.begin(), ev.sorted_group.end());
+                    std::vector<vertex_t> ext_nb_raw;
+                    group_neighbors(ev.sorted_group, ext_nb_raw, ev.ext_nb, ev.e_in_G);
+                }
+
+                full.clear();
+                const partition_t best = best_relieve_target(a, group, targets, ev, affected, full, tried);
+                if (best == NO_ID) {
+                    exchange_with_full(a, group, full, tried, kept);
+                    return;
+                }
+                // undo() consumed nothing of `group` but re-measure: the quotient rows changed back and forth
+                measure(a, group);
+                apply(group, a, best);
+                if (busy.exact) { for (const vertex_t u: group.group) { tracker.move(u, a, best); } }
+                ++kept;
+            }
+
+            // The targets of the group of a towards e: e and its neighbors (targets_of); with wide also the blocks the
+            // group already touches, where moving it can end the message to e outright.
+            void relieve_targets(const partition_t a, const partition_t e, const typename Base::Candidate &group,
+                                 std::vector<partition_t> &targets) {
+                targets_of(a, e, targets);
+                if (busy.wide) {
+                    for (const auto &[d, dw]: group.ext) {
+                        if (std::find(targets.begin(), targets.end(), d) == targets.end()) { targets.push_back(d); }
+                    }
+                }
+            }
+
+            // sum load(x)^power over x in {a} and the blocks of group.ext (base_affected, sorted), for the non-exact
+            // load.
+            f64 base_cost_of(const partition_t a, const typename Base::Candidate &group,
+                             std::vector<partition_t> &base_affected) {
+                base_affected.push_back(a);
+                for (const auto &[d, dw]: group.ext) { base_affected.push_back(d); }
+                std::sort(base_affected.begin(), base_affected.end());
+                base_affected.erase(std::unique(base_affected.begin(), base_affected.end()), base_affected.end());
+                return cost(base_affected);
+            }
+
+            // The target with room whose move lowers the loads the most (by more than min_gain of before), or NO_ID;
+            // full gets the full targets a group may be exchanged with (chain, exact load).
+            partition_t best_relieve_target(const partition_t a, typename Base::Candidate &group,
+                                            const std::vector<partition_t> &targets, WaverBusyRelieveEval &ev,
+                                            std::vector<partition_t> &affected, std::vector<partition_t> &full,
+                                            u64 &tried) {
+                partition_t best = NO_ID;
+                f64 best_gain = 0.0;
+                for (const partition_t c: targets) {
+                    if (pm.bweights[c] + group.weight > pm.get_lmax(c)) {
+                        if (busy.chain && busy.exact && c != a) { full.push_back(c); }
+                        continue;
+                    }
+                    f64 before, after;
+                    if (ev.readonly_exact) {
+                        eval_exact_readonly(a, c, ev.sorted_group, group.ext, group.weight_to_own, ev.ext_nb, ev.e_in_G,
+                                            ev.deltas, ev.new_blks, before, after);
+                    } else if (busy.exact) {
+                        eval_exact_by_apply(a, c, group, affected, before, after);
+                    } else {
+                        eval_quotient(a, c, group, ev, affected, before, after);
+                    }
+                    ++tried;
+                    const f64 gain = before - after;
+                    if (gain > best_gain && gain > busy.min_gain * before) {
+                        best_gain = gain;
+                        best = c;
+                    }
+                }
+                return best;
+            }
+
+            // Exact load with region tracking: the blocks whose counters change are only known once the move is made,
+            // so the move from a to c is made and undone.
+            void eval_exact_by_apply(const partition_t a, const partition_t c, typename Base::Candidate &group,
+                                     std::vector<partition_t> &affected, f64 &before, f64 &after) {
+                // Speculative trial move: skip BoundaryVertexManager updates (tracker/load never read bv)
+                this->set_use_bv(false);
+                tracker.clear_dirty();
+                apply(group, a, c);
+                for (const vertex_t u: group.group) { tracker.move(u, a, c); }
+                affected.assign({a, c});
+                for (const auto &[d, dw]: group.ext) { affected.push_back(d); }
+                for (const partition_t x: tracker.dirty_blocks()) { affected.push_back(x); }
+                std::sort(affected.begin(), affected.end());
+                affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
+                after = cost(affected);
+                for (const vertex_t u: group.group) { tracker.move(u, c, a); }
+                typename Base::Move m{group.group, a, c};
+                undo(m);
+                this->set_use_bv(true);
+                before = cost(affected);
+            }
+
+            // Non-exact load: the move from a to c is applied to a snapshot of the affected quotient rows.
+            void eval_quotient(const partition_t a, const partition_t c, const typename Base::Candidate &group,
+                               const WaverBusyRelieveEval &ev, std::vector<partition_t> &affected,
+                               f64 &before, f64 &after) {
+                const bool c_in_base = std::binary_search(ev.base_affected.begin(), ev.base_affected.end(), c);
+                before = c_in_base ? ev.base_cost : ev.base_cost + fast_pow(load(c), busy.power);
+
+                affected = ev.base_affected;
+                if (!c_in_base) {
+                    affected.insert(std::lower_bound(affected.begin(), affected.end(), c), c);
+                }
+
+                quotient.snapshot_rows(affected, snapshot_buf);
+                quotient.apply_group_move(a, c, group.ext, group.weight_to_own);
+                after = cost(affected);
+                quotient.restore_rows(snapshot_buf, affected.size());
+            }
+
+            // No block with room: one of the first 3 full blocks may take the group if it gives one back.
+            void exchange_with_full(const partition_t a, typename Base::Candidate &group,
+                                    const std::vector<partition_t> &full, u64 &tried, u64 &kept) {
+                for (size_t i = 0; i < full.size() && i < 3; ++i) {
+                    ++tried;
+                    if (try_exchange(a, group, full[i])) {
+                        ++kept;
+                        break;
+                    }
+                }
             }
         };
 
