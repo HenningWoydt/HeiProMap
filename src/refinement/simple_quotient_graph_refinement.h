@@ -95,7 +95,7 @@ namespace HeiProMap {
         static constexpr size_t GT_MIN_DEG = 12;
         static constexpr size_t GT_MAX_ENTRIES = (size_t) 32 << 20; // 8 bytes each
         static constexpr u32 GT_SLACK = 2; // free entries behind a table (a move can bring a new block)
-        bool m_gt_enabled = false; // single thread only: the tables are updated in place when a vertex moves
+        bool m_gt_enabled = false; // the tables are updated in place when a vertex of the same block pair moves
         AlignedArray<u16> m_gt_len, m_gt_cap;
         // threads > 1: set when a vertex of another block pair moved next to this vertex; the owner rebuilds its table
         AlignedArray<u8> m_gt_dirty;
@@ -236,6 +236,11 @@ namespace HeiProMap {
             for (u32 j = 0; j < m; ++j) { dst[j] = (u64) blk[j] | ((u64) cnt[j] << 32); }
             m_gt_len[u] = (u16) m;
             return true;
+        }
+
+        /// threads > 1: x has a neighbour that moved in another block pair; its owner rebuilds the table on next use
+        inline void gt_mark_dirty(const vertex_t x) {
+            if (!__atomic_load_n(&m_gt_dirty[x], __ATOMIC_RELAXED)) { __atomic_store_n(&m_gt_dirty[x], (u8) 1, __ATOMIC_RELAXED); }
         }
 
         /// the vertex x has an arc to a vertex that moved from block a to block b: updates its table (or drops it)
@@ -819,9 +824,7 @@ namespace HeiProMap {
                         for (size_t e = g.neighborhoods[vertex]; e < g.neighborhoods[vertex + 1]; ++e) {
                             const vertex_t x = g.edges_v[e];
                             const partition_t xb = p_manager[x];
-                            if (xb != u_id && xb != v_id && !__atomic_load_n(&m_gt_dirty[x], __ATOMIC_RELAXED)) {
-                                __atomic_store_n(&m_gt_dirty[x], (u8) 1, __ATOMIC_RELAXED);
-                            }
+                            if (xb != u_id && xb != v_id) { gt_mark_dirty(x); }
                         }
                     }
                 }

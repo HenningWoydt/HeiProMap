@@ -763,8 +763,10 @@ namespace HeiProMap {
                 const s64 load = std::max<s64>(w[0] - tw0, 0) + std::max<s64>(w[1] - tw1, 0);
                 // balanced tries beat unbalanced ones, among balanced ones the smallest cut wins; if none is balanced the
                 // smallest overload wins (ties: smaller cut)
-                const bool better = (load == 0 || best_load == 0) ? (load == 0 && (best_load != 0 || cut < best_cut))
-                                                                   : (load < best_load || (load == best_load && cut < best_cut));
+                const bool balanced = load == 0, best_balanced = best_load == 0;
+                const bool better = balanced != best_balanced ? balanced
+                                  : balanced                  ? cut < best_cut
+                                                              : (load < best_load || (load == best_load && cut < best_cut));
                 if (better) {
                     best_cut = cut; best_load = load; best_side = cur;
                 }

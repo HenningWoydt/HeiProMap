@@ -16,3 +16,4 @@ data/
 extern/*
 !extern/*.patch
 build-prof/
+__pycache__/
