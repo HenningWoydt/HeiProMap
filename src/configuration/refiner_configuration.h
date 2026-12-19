@@ -30,9 +30,9 @@
 #include <string>
 
 #include "../definitions.h"
-#include "../refinement/simple_label_propagation_refinement.h"
-#include "../refinement/simple_quotient_graph_refinement.h"
-#include "../refinement/simple_flow_based_refinement.h"
+#include "../refinement/label_propagation_refinement.h"
+#include "../refinement/quotient_graph_refinement.h"
+#include "../refinement/flow_based_refinement.h"
 
 namespace HeiProMap {
     enum struct GrowthStrategy {
@@ -100,8 +100,8 @@ namespace HeiProMap {
     /**
      * The refiners read their own configuration classes; these are the parameters the presets and command lines set.
      */
-    inline SimpleLabelPropagationConfiguration to_simple_config(const LabelPropagationConfiguration &c) {
-        SimpleLabelPropagationConfiguration s("Simple Label Propagation");
+    inline LabelPropagationRefinerConfiguration to_refiner_config(const LabelPropagationConfiguration &c) {
+        LabelPropagationRefinerConfiguration s("Simple Label Propagation");
         s.enabled = c.enabled;
         s.max_iteration = c.max_iteration;
         s.force_parallel_alg = c.force_parallel_alg;
@@ -112,8 +112,8 @@ namespace HeiProMap {
         return s;
     }
 
-    inline SimpleQuotientGraphRefinementConfiguration to_simple_config(const QuotientGraphRefinementConfiguration &c) {
-        SimpleQuotientGraphRefinementConfiguration s("Simple Quotient Graph");
+    inline QuotientGraphRefinerConfiguration to_refiner_config(const QuotientGraphRefinementConfiguration &c) {
+        QuotientGraphRefinerConfiguration s("Simple Quotient Graph");
         s.enabled = c.enabled;
         s.max_iteration = c.max_iteration;
         s.min_n_steps = c.min_n_steps;
@@ -123,8 +123,8 @@ namespace HeiProMap {
         return s;
     }
 
-    inline SimpleFlowBasedRefinementConfiguration to_simple_config(const FlowBasedRefinementConfiguration &c) {
-        SimpleFlowBasedRefinementConfiguration s("Simple Flow Based");
+    inline FlowBasedRefinerConfiguration to_refiner_config(const FlowBasedRefinementConfiguration &c) {
+        FlowBasedRefinerConfiguration s("Simple Flow Based");
         s.enabled = c.enabled;
         s.max_global_iteration = c.max_global_iteration;
         s.max_local_iteration = c.max_local_iteration;

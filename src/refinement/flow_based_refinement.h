@@ -54,9 +54,9 @@
 
 namespace HeiProMap {
 
-    class SimpleFlowBasedRefinementConfiguration final {
+    class FlowBasedRefinerConfiguration final {
     public:
-        explicit SimpleFlowBasedRefinementConfiguration(std::string t_name) : name(std::move(t_name)) {}
+        explicit FlowBasedRefinerConfiguration(std::string t_name) : name(std::move(t_name)) {}
 
         std::string name;
         bool enabled = false;
@@ -76,12 +76,12 @@ namespace HeiProMap {
     };
 
     template<bool LARGE_K>
-    class SimpleFlowBasedRefinement {
+    class FlowBasedRefinement {
         vertex_t m_n = 0;
         partition_t m_k = 0;
         u64 m_threads = 1;
 
-        const SimpleFlowBasedRefinementConfiguration *config = nullptr;
+        const FlowBasedRefinerConfiguration *config = nullptr;
         std::vector<RandomEngine> rnd_engines;
 
         // Block adjacency and independent pair matching (no dense quotient graph)
@@ -115,11 +115,11 @@ namespace HeiProMap {
         std::vector<TranslationTable<vertex_t>> translation_tables;
 
     public:
-        SimpleFlowBasedRefinement() = default;
-        ~SimpleFlowBasedRefinement() = default;
+        FlowBasedRefinement() = default;
+        ~FlowBasedRefinement() = default;
 
         void initialize(vertex_t n, partition_t k, u64 threads, u64 seed,
-                        const SimpleFlowBasedRefinementConfiguration &cfg,
+                        const FlowBasedRefinerConfiguration &cfg,
                         MemoryPool *pool = nullptr) {
             m_n = n;
             m_k = k;

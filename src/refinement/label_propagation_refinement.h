@@ -47,9 +47,9 @@
 #include "../utility/random_engine.h"
 
 namespace HeiProMap {
-    class SimpleLabelPropagationConfiguration {
+    class LabelPropagationRefinerConfiguration {
     public:
-        explicit SimpleLabelPropagationConfiguration(std::string t_name) : name(std::move(t_name)) {
+        explicit LabelPropagationRefinerConfiguration(std::string t_name) : name(std::move(t_name)) {
         }
 
         std::string name;
@@ -69,14 +69,14 @@ namespace HeiProMap {
     };
 
     template<bool LARGE_K>
-    class SimpleLabelPropagationRefinement {
+    class LabelPropagationRefinement {
         vertex_t m_n = 0;
         vertex_t m_m = 0;
         partition_t m_k = 0;
         u64 m_threads = 1;
 
         std::vector<RandomEngine> rnd_engines;
-        SimpleLabelPropagationConfiguration config = SimpleLabelPropagationConfiguration("simple_label_propagation");
+        LabelPropagationRefinerConfiguration config = LabelPropagationRefinerConfiguration("simple_label_propagation");
 
         ActiveBlockScheduling active_block_scheduling;
         Distance1Matching<LARGE_K> d1_matcher;
@@ -177,9 +177,9 @@ namespace HeiProMap {
         }
 
     public:
-        SimpleLabelPropagationRefinement() = default;
+        LabelPropagationRefinement() = default;
 
-        ~SimpleLabelPropagationRefinement() = default;
+        ~LabelPropagationRefinement() = default;
 
         size_t heap_bytes() const {
             return m_conn_mask.capacity() * sizeof(u64) + active_block_scheduling.heap_bytes() + d1_matcher.heap_bytes()
@@ -197,7 +197,7 @@ namespace HeiProMap {
                         const partition_t t_k,
                         const u64 t_threads,
                         const u64 t_seed,
-                        const SimpleLabelPropagationConfiguration &t_config,
+                        const LabelPropagationRefinerConfiguration &t_config,
                         MemoryPool *pool = nullptr) {
             set_pool(pool);
             m_n = t_n;

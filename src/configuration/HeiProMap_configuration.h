@@ -1158,19 +1158,19 @@ namespace HeiProMap {
          * The configurations the refiners read: the preset values of the *_config members above plus the options that
          * only the refiners have.
          */
-        SimpleLabelPropagationConfiguration get_simple_label_propagation_config() const {
-            return to_simple_config(label_propagation_config);
+        LabelPropagationRefinerConfiguration get_label_propagation_refiner_config() const {
+            return to_refiner_config(label_propagation_config);
         }
 
-        SimpleQuotientGraphRefinementConfiguration get_simple_qg_refinement_config() const {
-            SimpleQuotientGraphRefinementConfiguration c = to_simple_config(quotient_graph_refinement_config);
+        QuotientGraphRefinerConfiguration get_quotient_graph_refiner_config() const {
+            QuotientGraphRefinerConfiguration c = to_refiner_config(quotient_graph_refinement_config);
             c.coarse_iterations = qg_coarse_iterations;
             c.coarse_n_per_block = qg_coarse_n_per_block;
             return c;
         }
 
-        SimpleFlowBasedRefinementConfiguration get_simple_flow_based_refinement_config() const {
-            SimpleFlowBasedRefinementConfiguration c = to_simple_config(flow_based_refinement_config);
+        FlowBasedRefinerConfiguration get_flow_based_refiner_config() const {
+            FlowBasedRefinerConfiguration c = to_refiner_config(flow_based_refinement_config);
             c.accept_zero_gain = simple_accept_zero_gain;
             c.skip_clean_pairs = simple_skip_clean_pairs;
             c.pierce_steps = flow_pierce_steps;

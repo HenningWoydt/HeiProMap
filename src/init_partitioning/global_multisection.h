@@ -465,20 +465,20 @@ namespace HeiProMap {
             rebalancer.rebalance<false, false>(g, pm, bv_manager, q_graph, d_oracle, block_conn);
 
             if (config.label_propagation_config.enabled) {
-                SimpleLabelPropagationRefinement<false> lp_refine;
-                lp_refine.initialize(g.n, g.m, k, 1, seed, to_simple_config(config.label_propagation_config));
+                LabelPropagationRefinement<false> lp_refine;
+                lp_refine.initialize(g.n, g.m, k, 1, seed, to_refiner_config(config.label_propagation_config));
                 lp_refine.refine(g, d_oracle, bv_manager, pm, q_graph, block_conn);
             }
 
             if (config.quotient_graph_refinement_config.enabled) {
-                SimpleQuotientGraphRefinement<false> qg_refine;
-                qg_refine.initialize(g.n, g.m, k, 1, seed, to_simple_config(config.quotient_graph_refinement_config));
+                QuotientGraphRefinement<false> qg_refine;
+                qg_refine.initialize(g.n, g.m, k, 1, seed, to_refiner_config(config.quotient_graph_refinement_config));
                 qg_refine.refine(g, d_oracle, bv_manager, pm);
             }
 
             if (config.flow_based_refinement_config.enabled) {
-                SimpleFlowBasedRefinement<false> flow_refine;
-                flow_refine.initialize(g.n, k, 1, seed, to_simple_config(config.flow_based_refinement_config));
+                FlowBasedRefinement<false> flow_refine;
+                flow_refine.initialize(g.n, k, 1, seed, to_refiner_config(config.flow_based_refinement_config));
                 flow_refine.refine(g, d_oracle, bv_manager, pm);
             }
         }

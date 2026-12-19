@@ -42,7 +42,7 @@
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/block_conn.h"
 #include "../init_partitioning/heipromap_partition.h"
-#include "../refinement/simple_label_propagation_refinement.h"
+#include "../refinement/label_propagation_refinement.h"
 #include "../configuration/DynHeiProMap_configuration.h"
 #include "../utility/profiler.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
@@ -548,14 +548,14 @@ namespace HeiProMap {
 
             // Initialize and run refinement. The simple refiner needs neither the quotient graph nor the block
             // connectivity (both switched off), the arguments only fill its interface.
-            ::HeiProMap::SimpleLabelPropagationConfiguration lp_config("Simple Label Propagation");
+            ::HeiProMap::LabelPropagationRefinerConfiguration lp_config("Simple Label Propagation");
             lp_config.enabled = true;
             lp_config.max_iteration = num_iterations;
             lp_config.enable_q_graph = false;
             lp_config.enable_block_conn = false;
 
             BlockConn no_block_conn;
-            ::HeiProMap::SimpleLabelPropagationRefinement<false> lp_refine;
+            ::HeiProMap::LabelPropagationRefinement<false> lp_refine;
             lp_refine.initialize(csr_g.n, csr_g.m, (partition_t) num_blocks, (u32) config.n_threads, (u32) config.seed, lp_config);
             lp_refine.refine(csr_g, oracle, bv_manager, p_manager, q, no_block_conn);
 

@@ -77,8 +77,8 @@ namespace HeiProMap {
 
         // refinement
         JetRefinement lp_refine; // label propagation: Jet
-        SimpleQuotientGraphRefinement<false> qg_refine;
-        SimpleFlowBasedRefinement<false> flow_based_refinement;
+        QuotientGraphRefinement<false> qg_refine;
+        FlowBasedRefinement<false> flow_based_refinement;
 
         f64 misc_ms = 0.0;
         f64 coarsening_ms = 0.0;
@@ -162,10 +162,10 @@ namespace HeiProMap {
                 lp_refine.initialize(ac.k, ac.threads, random_engine.get_u64());
             }
             if (ac.quotient_graph_refinement_config.enabled) {
-                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), to_simple_config(ac.quotient_graph_refinement_config));
+                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), to_refiner_config(ac.quotient_graph_refinement_config));
             }
             if (ac.flow_based_refinement_config.enabled) {
-                SimpleFlowBasedRefinementConfiguration flow_config = to_simple_config(ac.flow_based_refinement_config);
+                FlowBasedRefinerConfiguration flow_config = to_refiner_config(ac.flow_based_refinement_config);
                 flow_config.accept_zero_gain = true;
                 flow_based_refinement.initialize(graphs[0].n, ac.k, ac.threads, random_engine.get_u64(), flow_config);
             }

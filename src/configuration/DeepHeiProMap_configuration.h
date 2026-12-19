@@ -39,9 +39,9 @@
 #include "../coarsening/heavy_edge_matching.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
-#include "../refinement/simple_label_propagation_refinement.h"
-#include "../refinement/simple_quotient_graph_refinement.h"
-#include "../refinement/simple_flow_based_refinement.h"
+#include "../refinement/label_propagation_refinement.h"
+#include "../refinement/quotient_graph_refinement.h"
+#include "../refinement/flow_based_refinement.h"
 
 namespace HeiProMap {
     // =========================================================================
@@ -300,9 +300,9 @@ namespace HeiProMap {
         bool use_kaminpar_contraction = false;
 
         // refinement
-        SimpleLabelPropagationConfiguration deep_label_propagation_refinement_config = SimpleLabelPropagationConfiguration("Deep Label Propagation Refinement");
-        SimpleQuotientGraphRefinementConfiguration deep_simple_qg_refinement_config = SimpleQuotientGraphRefinementConfiguration("Deep Simple QG Refinement");
-        SimpleFlowBasedRefinementConfiguration deep_simple_flow_based_refinement_config = SimpleFlowBasedRefinementConfiguration("Deep Simple Flow Based Refinement");
+        LabelPropagationRefinerConfiguration deep_label_propagation_refinement_config = LabelPropagationRefinerConfiguration("Deep Label Propagation Refinement");
+        QuotientGraphRefinerConfiguration deep_qg_refinement_config = QuotientGraphRefinerConfiguration("Deep Simple QG Refinement");
+        FlowBasedRefinerConfiguration deep_flow_refinement_config = FlowBasedRefinerConfiguration("Deep Simple Flow Based Refinement");
 
         // datastructure flags
         bool enable_q_graph = true;
@@ -487,17 +487,17 @@ namespace HeiProMap {
             }
             if (is_set("--simple-qg")) {
                 std::string val = get("--simple-qg");
-                deep_simple_qg_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
+                deep_qg_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
             }
             if (is_set("--simple-qg-max-iteration")) {
-                deep_simple_qg_refinement_config.max_iteration = std::stoull(get("--simple-qg-max-iteration"));
+                deep_qg_refinement_config.max_iteration = std::stoull(get("--simple-qg-max-iteration"));
             }
             if (is_set("--simple-flow")) {
                 std::string val = get("--simple-flow");
-                deep_simple_flow_based_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
+                deep_flow_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
             }
             if (is_set("--simple-flow-max-iteration")) {
-                deep_simple_flow_based_refinement_config.max_global_iteration = std::stoull(get("--simple-flow-max-iteration"));
+                deep_flow_refinement_config.max_global_iteration = std::stoull(get("--simple-flow-max-iteration"));
             }
         }
 
@@ -527,14 +527,14 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_simple_qg_refinement_config.enabled = true;
-            deep_simple_qg_refinement_config.max_iteration = 2;
-            deep_simple_qg_refinement_config.alpha = 5.0;
-            deep_simple_qg_refinement_config.min_n_steps = 3;
-            deep_simple_qg_refinement_config.use_preemptive_exit = true;
+            deep_qg_refinement_config.enabled = true;
+            deep_qg_refinement_config.max_iteration = 2;
+            deep_qg_refinement_config.alpha = 5.0;
+            deep_qg_refinement_config.min_n_steps = 3;
+            deep_qg_refinement_config.use_preemptive_exit = true;
 
-            deep_simple_flow_based_refinement_config.enabled = false;
-            deep_simple_flow_based_refinement_config.max_global_iteration = 1;
+            deep_flow_refinement_config.enabled = false;
+            deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
             enable_q_graph = false;
@@ -562,14 +562,14 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_simple_qg_refinement_config.enabled = true;
-            deep_simple_qg_refinement_config.max_iteration = 2;
-            deep_simple_qg_refinement_config.alpha = 5.0;
-            deep_simple_qg_refinement_config.min_n_steps = 3;
-            deep_simple_qg_refinement_config.use_preemptive_exit = true;
+            deep_qg_refinement_config.enabled = true;
+            deep_qg_refinement_config.max_iteration = 2;
+            deep_qg_refinement_config.alpha = 5.0;
+            deep_qg_refinement_config.min_n_steps = 3;
+            deep_qg_refinement_config.use_preemptive_exit = true;
 
-            deep_simple_flow_based_refinement_config.enabled = false;
-            deep_simple_flow_based_refinement_config.max_global_iteration = 1;
+            deep_flow_refinement_config.enabled = false;
+            deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
             enable_q_graph = false;
@@ -597,14 +597,14 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_simple_qg_refinement_config.enabled = true;
-            deep_simple_qg_refinement_config.max_iteration = 2;
-            deep_simple_qg_refinement_config.alpha = 5.0;
-            deep_simple_qg_refinement_config.min_n_steps = 3;
-            deep_simple_qg_refinement_config.use_preemptive_exit = true;
+            deep_qg_refinement_config.enabled = true;
+            deep_qg_refinement_config.max_iteration = 2;
+            deep_qg_refinement_config.alpha = 5.0;
+            deep_qg_refinement_config.min_n_steps = 3;
+            deep_qg_refinement_config.use_preemptive_exit = true;
 
-            deep_simple_flow_based_refinement_config.enabled = true;
-            deep_simple_flow_based_refinement_config.max_global_iteration = 1;
+            deep_flow_refinement_config.enabled = true;
+            deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
             enable_q_graph = false;
@@ -630,21 +630,21 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_simple_qg_refinement_config.enabled = true;
-            deep_simple_qg_refinement_config.max_iteration = 2;
-            deep_simple_qg_refinement_config.alpha = 5.0;
-            deep_simple_qg_refinement_config.min_n_steps = 3;
-            deep_simple_qg_refinement_config.use_preemptive_exit = true;
+            deep_qg_refinement_config.enabled = true;
+            deep_qg_refinement_config.max_iteration = 2;
+            deep_qg_refinement_config.alpha = 5.0;
+            deep_qg_refinement_config.min_n_steps = 3;
+            deep_qg_refinement_config.use_preemptive_exit = true;
 
-            deep_simple_flow_based_refinement_config.enabled = true;
-            deep_simple_flow_based_refinement_config.max_global_iteration = 5;
-            deep_simple_flow_based_refinement_config.max_local_iteration = 5;
-            deep_simple_flow_based_refinement_config.alpha = 2.0;
-            deep_simple_flow_based_refinement_config.alpha_upper_bound = 64.0;
-            deep_simple_flow_based_refinement_config.alpha_modifier = 2.0;
-            deep_simple_flow_based_refinement_config.use_closed_vertex_set = false;
-            deep_simple_flow_based_refinement_config.closed_vertex_sets_repeats = 500;
-            deep_simple_flow_based_refinement_config.always_include_boundary = true;
+            deep_flow_refinement_config.enabled = true;
+            deep_flow_refinement_config.max_global_iteration = 5;
+            deep_flow_refinement_config.max_local_iteration = 5;
+            deep_flow_refinement_config.alpha = 2.0;
+            deep_flow_refinement_config.alpha_upper_bound = 64.0;
+            deep_flow_refinement_config.alpha_modifier = 2.0;
+            deep_flow_refinement_config.use_closed_vertex_set = false;
+            deep_flow_refinement_config.closed_vertex_sets_repeats = 500;
+            deep_flow_refinement_config.always_include_boundary = true;
 
             enable_q_graph = false;
             enable_block_conn = false;

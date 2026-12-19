@@ -45,12 +45,12 @@
 #include "../utility/profiler.h"
 #include "../utility/random_engine.h"
 #include "../utility/indexed_max_heap.h"
-#include "simple_label_propagation_refinement.h"
+#include "label_propagation_refinement.h"
 
 namespace HeiProMap {
-    class SimpleQuotientGraphRefinementConfiguration {
+    class QuotientGraphRefinerConfiguration {
     public:
-        explicit SimpleQuotientGraphRefinementConfiguration(std::string t_name) : name(std::move(t_name)) {}
+        explicit QuotientGraphRefinerConfiguration(std::string t_name) : name(std::move(t_name)) {}
 
         std::string name;
         bool enabled = false;
@@ -65,14 +65,14 @@ namespace HeiProMap {
     };
 
     template<bool LARGE_K>
-    class SimpleQuotientGraphRefinement {
+    class QuotientGraphRefinement {
         vertex_t m_n = 0;
         vertex_t m_m = 0;
         partition_t m_k = 0;
         u64 m_threads = 1;
 
         std::vector<RandomEngine> rnd_engines;
-        SimpleQuotientGraphRefinementConfiguration config = SimpleQuotientGraphRefinementConfiguration("simple_qg");
+        QuotientGraphRefinerConfiguration config = QuotientGraphRefinerConfiguration("simple_qg");
 
         ActiveBlockScheduling active_block_scheduling;
         Distance1Matching<LARGE_K> d1_matcher;
@@ -322,8 +322,8 @@ namespace HeiProMap {
         }
 
     public:
-        SimpleQuotientGraphRefinement() = default;
-        ~SimpleQuotientGraphRefinement() = default;
+        QuotientGraphRefinement() = default;
+        ~QuotientGraphRefinement() = default;
 
         size_t heap_bytes() const {
             size_t bytes = active_block_scheduling.heap_bytes() + d1_matcher.heap_bytes()
@@ -355,7 +355,7 @@ namespace HeiProMap {
                         const partition_t t_k,
                         const u64 t_threads,
                         const u64 t_seed,
-                        const SimpleQuotientGraphRefinementConfiguration &t_config,
+                        const QuotientGraphRefinerConfiguration &t_config,
                         MemoryPool *pool = nullptr) {
             set_pool(pool);
             HEIPROMAP_PROFILE_SCOPE("misc", "SimpleQGRefinement", "initialize");
