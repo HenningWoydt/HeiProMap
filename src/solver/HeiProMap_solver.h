@@ -467,15 +467,7 @@ namespace HeiProMap {
             rebalancing(level, level_imbalance);
             refinement(level, level_imbalance);
 
-            #if ENABLE_PROFILER
-            level_infos[level].max_b_weight = p_manager.max_weight();
-            level_infos[level].lmax = level_lmax;
-            level_infos[level].imb = (f64) level_infos[level].max_b_weight / ((f64) graphs[0].g_weight / (f64) ac.k);
-            level_infos[level].comm_cost = get_qap_parallel(graphs.back(), p_manager, d_oracle, ac.threads);
-            level_infos[level].empty_partitions = p_manager.n_empty_blocks();
-            level_infos[level].oload_partitions = p_manager.n_oload_blocks(level_lmax);
-            level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
-            #endif
+            record_level_info(level, level_lmax);
 
             uncoarsen(level);
             m_deep = false;
@@ -494,6 +486,19 @@ namespace HeiProMap {
             if (ac.final_refine_rounds > 0 && graphs.size() == 1) { final_refinement(); }
         }
 
+        // statistics of the current partition for the profiler output
+        void record_level_info([[maybe_unused]] const u64 level, [[maybe_unused]] const weight_t level_lmax) {
+            #if ENABLE_PROFILER
+            level_infos[level].max_b_weight = p_manager.max_weight();
+            level_infos[level].lmax = level_lmax;
+            level_infos[level].imb = (f64) level_infos[level].max_b_weight / ((f64) graphs[0].g_weight / (f64) ac.k);
+            level_infos[level].comm_cost = get_qap_parallel(graphs.back(), p_manager, d_oracle, ac.threads);
+            level_infos[level].empty_partitions = p_manager.n_empty_blocks();
+            level_infos[level].oload_partitions = p_manager.n_oload_blocks(level_lmax);
+            level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
+            #endif
+        }
+
         void uncoarsen(u64 level) {
             while (!mappings.empty()) {
                 level -= 1;
@@ -508,15 +513,7 @@ namespace HeiProMap {
 
                 refinement(level, level_imbalance);
 
-                #if ENABLE_PROFILER
-                level_infos[level].max_b_weight = p_manager.max_weight();
-                level_infos[level].lmax = level_lmax;
-                level_infos[level].imb = (f64) level_infos[level].max_b_weight / ((f64) graphs[0].g_weight / (f64) ac.k);
-                level_infos[level].comm_cost = get_qap_parallel(graphs.back(), p_manager, d_oracle, ac.threads);
-                level_infos[level].empty_partitions = p_manager.n_empty_blocks();
-                level_infos[level].oload_partitions = p_manager.n_oload_blocks(level_lmax);
-                level_infos[level].sum_oload_weights = p_manager.sum_oload_weight(level_lmax);
-                #endif
+                record_level_info(level, level_lmax);
             }
         }
 
@@ -886,7 +883,7 @@ namespace HeiProMap {
                 bv_manager.build_from_graph(g_uncontracted, p_manager, ac.threads);
             } else if (ac.threads > 1) {
                 bv_manager.parallel_reset(ac.threads);
-                if (!ac.simple_refinement) { block_conn.parallel_initialize_offsets(g_uncontracted, ac.threads); }
+                block_conn.parallel_initialize_offsets(g_uncontracted, ac.threads);
 
                 // kept between the levels: the buffers only grow (no allocation and no regrowth per level)
                 m_thread_boundaries.resize(ac.threads);
@@ -906,18 +903,6 @@ namespace HeiProMap {
                         size_t n_different = 0;
                         weight_t own_weight = 0;
 
-                        if (ac.simple_refinement) {
-                            // only the number of arcs into other blocks is needed: do not read the edge weights
-                            for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
-                                n_different += (u_id != p_manager[g_uncontracted.edges_v[i]]);
-                            }
-                            if (n_different > 0) {
-                                bv_manager.set_boundary_edges_count(u, n_different);
-                                thread_boundaries[tid][u_id].push_back(u);
-                            }
-                            continue;
-                        }
-
                         for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
                             const vertex_t v = g_uncontracted.edges_v[i];
                             const weight_t w = g_uncontracted.edge_w(i);
@@ -926,14 +911,14 @@ namespace HeiProMap {
                             // rebuild block connections
                             if (u_id == v_id) {
                                 own_weight += w;
-                            } else if (!ac.simple_refinement) {
+                            } else {
                                 block_conn.add_connection(u, v_id, w);
                             }
 
                             // rebuild boundary information
                             n_different += (u_id != v_id);
                         }
-                        if (own_weight > 0 && !ac.simple_refinement) {
+                        if (own_weight > 0) {
                             block_conn.add_connection(u, u_id, own_weight);
                         }
 
@@ -947,24 +932,14 @@ namespace HeiProMap {
                 bv_manager.parallel_import_boundary_vertices(thread_boundaries, ac.threads);
             } else {
                 bv_manager.reset();
-                if (!ac.simple_refinement) {
-                    block_conn.initialize(g_uncontracted.n, g_uncontracted.m, ac.k, &m_pool);
-                    block_conn.reset_build();
-                }
+                block_conn.initialize(g_uncontracted.n, g_uncontracted.m, ac.k, &m_pool);
+                block_conn.reset_build();
 
                 for (vertex_t u = 0; u < g_uncontracted.n; ++u) {
                     const partition_t u_id = p_manager[u];
                     size_t n_different = 0;
 
-                    if (ac.simple_refinement) {
-                        for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
-                            n_different += (u_id != p_manager[g_uncontracted.edges_v[i]]);
-                        }
-                        bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
-                        continue;
-                    }
-
-                    if (!ac.simple_refinement) { block_conn.begin_vertex(g_uncontracted, u); }
+                    block_conn.begin_vertex(g_uncontracted, u);
                     weight_t own_weight = 0;
 
                     for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
@@ -975,14 +950,14 @@ namespace HeiProMap {
                         // rebuild block connections
                         if (u_id == v_id) {
                             own_weight += w;
-                        } else if (!ac.simple_refinement) {
+                        } else {
                             block_conn.add_connection(u, v_id, w);
                         }
 
                         // rebuild boundary information
                         n_different += (u_id != v_id);
                     }
-                    if (own_weight > 0 && !ac.simple_refinement) {
+                    if (own_weight > 0) {
                         block_conn.add_connection(u, u_id, own_weight);
                     }
                     bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
