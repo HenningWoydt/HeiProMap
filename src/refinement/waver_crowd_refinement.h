@@ -161,11 +161,9 @@ namespace HeiProMap {
 
         public:
             CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
-                        const WaverCrowdRefinementConfiguration &t_crowd,
                         const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                         MemoryPool *t_pool = nullptr)
-                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool),
-                  crowd(t_crowd) {
+                : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool) {
                 W = static_cast<int64_t>(t_oracle.current_W());
                 grid = GridIndex(static_cast<u64>(W));
                 H = (static_cast<int64_t>(this->k) + W - 1) / W;
@@ -241,11 +239,8 @@ namespace HeiProMap {
                 Base::Candidate group;
                 group.group = cand.group;
                 measure(cand.from, group);
-                std::vector<std::pair<std::pair<partition_t, partition_t>, int>> applied;
                 bool ok = true;
-                const int64_t d = price(cand.from, cand.to, group, applied, ok);
-                // leaves cover updated!
-                applied.clear();
+                const int64_t d = price(cand.from, cand.to, group, ok); // leaves cover updated!
                 apply(group, cand.from, cand.to);
                 if (ext_tracker) {
                     for (const vertex_t u : group.group) { ext_tracker->move(u, cand.from, cand.to); }
@@ -254,7 +249,6 @@ namespace HeiProMap {
             }
 
         private:
-            const WaverCrowdRefinementConfiguration &crowd;
             int64_t W = 1, H = 1;
             GridIndex grid;
             std::vector<int64_t> cover;
@@ -284,7 +278,7 @@ namespace HeiProMap {
             // and returns the change of the overlap sum. `ok` is false if the move would create more messages than it
             // removes or give some block too many neighbors. The grid is left as after the move.
             int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group,
-                      std::vector<std::pair<std::pair<partition_t, partition_t>, int>> &applied, bool &ok) {
+                          bool &ok) {
                 std::vector<WaverCrowdPairChange> changes;
                 waver_crowd_pair_changes(x, c, group.ext, group.weight_to_own, changes);
                 int64_t d_overlap = 0;
@@ -297,13 +291,11 @@ namespace HeiProMap {
                     if (old_w == 0 && new_w > 0) {
                         ++appear;
                         d_overlap += change_box(ch.p, ch.q, +1);
-                        applied.push_back({{ch.p, ch.q}, +1});
                         degree_change.push_back({ch.p, 1});
                         degree_change.push_back({ch.q, 1});
                     } else if (old_w > 0 && new_w <= 0) {
                         ++vanish;
                         d_overlap += change_box(ch.p, ch.q, -1);
-                        applied.push_back({{ch.p, ch.q}, -1});
                         degree_change.push_back({ch.p, -1});
                         degree_change.push_back({ch.q, -1});
                     }
@@ -550,7 +542,7 @@ namespace HeiProMap {
                              MemoryPool *pool, WaverRegionLoad *ext_tracker)
             : g(t_g), p_manager(t_p_manager), bv_manager(t_bv_manager), config(t_config),
               n_threads(std::max(1, static_cast<int>(t_config.threads))), K(t_p_manager.get_k()),
-              engine(t_g, t_p_manager, t_bv_manager, t_d_oracle, t_config,
+              engine(t_g, t_p_manager, t_bv_manager, t_d_oracle,
                      t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
               W(engine.grid_W()), W1(static_cast<size_t>(W + 1)), grid(static_cast<u64>(W)),
               thread_candidates(n_threads), block_touched_stamp(K, 0) {
