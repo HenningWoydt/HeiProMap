@@ -48,9 +48,7 @@
 #include "recursive_bisection.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/heavy_edge_matching.h"
-#include "../refinement/flow_based_refinement.h"
-#include "../refinement/label_propagation_refinement.h"
-#include "../refinement/quotient_graph_refinement.h"
+#include "../configuration/refiner_configuration.h"
 #include "../utility/qap.h"
 #include "kway_partitioner/kway_core.h"
 #include "../utility/translation_table.h"
@@ -450,28 +448,11 @@ namespace HeiProMap {
 
             BoundaryVertexManager bv_manager;
             bv_manager.initialize(g.n, k);
+            bv_manager.build_from_graph(g, pm, 1);
 
+            // the simple refiners work without the quotient graph and the block connectivity; they only fill the interface
             QuotientGraph q_graph;
-            q_graph.initialize(k);
-
             BlockConn block_conn;
-            block_conn.initialize(g.n, 2 * g.m + g.n, k);
-            block_conn.reset_build();
-
-            for (vertex_t u = 0; u < g.n; ++u) {
-                block_conn.begin_vertex(g, u);
-                partition_t u_id = pm[u];
-                for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
-                    vertex_t v = g.edges_v[i];
-                    weight_t w = g.edge_w(i);
-                    partition_t v_id = pm[v];
-                    block_conn.add_connection(u, v_id, w);
-                    if (u_id != v_id) {
-                        bv_manager.add(u, u_id);
-                        if (u < v) q_graph.add_edge(u_id, v_id, w);
-                    }
-                }
-            }
 
             // the rebalancer reads the per-block limits from the partition manager
             const weight_t lmax = std::ceil((1.0 + imbalance) * ((f64) g.g_weight / (f64) k));
@@ -481,24 +462,24 @@ namespace HeiProMap {
 
             Rebalancer rebalancer;
             rebalancer.initialize(g.n, g.m, k, 1, seed);
-            rebalancer.rebalance<true, true>(g, pm, bv_manager, q_graph, d_oracle, block_conn);
+            rebalancer.rebalance<false, false>(g, pm, bv_manager, q_graph, d_oracle, block_conn);
 
             if (config.label_propagation_config.enabled) {
-                LabelPropagationRefinement<false> lp_refine;
-                lp_refine.initialize(g.n, g.m, k, 1, seed, config.label_propagation_config);
+                SimpleLabelPropagationRefinement<false> lp_refine;
+                lp_refine.initialize(g.n, g.m, k, 1, seed, to_simple_config(config.label_propagation_config));
                 lp_refine.refine(g, d_oracle, bv_manager, pm, q_graph, block_conn);
             }
 
             if (config.quotient_graph_refinement_config.enabled) {
-                QuotientGraphRefinement<false> qg_refine;
-                qg_refine.initialize(g.n, g.m, k, 1, seed, config.quotient_graph_refinement_config);
-                qg_refine.refine(g, d_oracle, bv_manager, pm, q_graph, block_conn);
+                SimpleQuotientGraphRefinement<false> qg_refine;
+                qg_refine.initialize(g.n, g.m, k, 1, seed, to_simple_config(config.quotient_graph_refinement_config));
+                qg_refine.refine(g, d_oracle, bv_manager, pm);
             }
 
             if (config.flow_based_refinement_config.enabled) {
-                FlowBasedRefinement<false> flow_refine;
-                flow_refine.initialize(g.n, g.m, k, 1, seed, config.flow_based_refinement_config);
-                flow_refine.refine(g, d_oracle, bv_manager, pm, q_graph, block_conn);
+                SimpleFlowBasedRefinement<false> flow_refine;
+                flow_refine.initialize(g.n, k, 1, seed, to_simple_config(config.flow_based_refinement_config));
+                flow_refine.refine(g, d_oracle, bv_manager, pm);
             }
         }
 

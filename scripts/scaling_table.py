@@ -266,8 +266,7 @@ def main():
         for t in ([0] if not a.no_serial else []) + THREADS:
             cmd = [str(exe), "--graph", a.graph, "--mapping", "/dev/null",
                    "--hierarchy", a.hierarchy, "--distance", a.distance,
-                   "--imbalance", "0.03", "--config", a.config, "--seed", a.seed,
-                   "--simple-refinement", "true"] + \
+                   "--imbalance", "0.03", "--config", a.config, "--seed", a.seed] + \
                   (["--force-parallel-suite", "true"] if t else []) + \
                   ["--threads", str(max(t, 1))] + a.extra
             print(f"Run {rep + 1}/{a.repeats}: " + (f"{t} thread(s)..." if t else "serial default (1 thread)..."), flush=True)

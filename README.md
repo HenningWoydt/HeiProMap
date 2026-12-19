@@ -70,7 +70,7 @@ HeiProMap provides several executables tailored for different graph-related opti
 - `--threads`, `-t`: Number of threads to use.
 - `--imbalance`, `-e`: Allowed imbalance (default: `0.03`).
 - `--force-parallel-suite`: Always use the parallel suite, even with `--threads 1` (default: `false`, useful for testing). The suite is enabled automatically when `--threads > 1`. It uses parallel label propagation and parallel contraction.
-- `--simple-refinement`: Use the simple refiners (Jet, label propagation, quotient graph and flow refinement without the quotient graph / block connectivity datastructures; default: `true`). `false` selects the original refiners.
+- `--simple-refinement`: Ignored, kept so that old command lines still work. The simple refiners (Jet, label propagation, quotient graph and flow refinement) are the only refiners.
 - `--simple-accept-zero-gain`: Whether the simple flow refinement applies zero-gain cuts like the regular flow refinement (default: `true`).
 
 ## License

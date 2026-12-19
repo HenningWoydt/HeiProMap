@@ -43,9 +43,6 @@
 #include "../utility/translation_table.h"
 #include "../utility/utils.h"
 
-#include "../refinement/label_propagation_refinement.h"
-#include "../refinement/quotient_graph_refinement.h"
-#include "../refinement/flow_based_refinement.h"
 #include "../refinement/swap_refinement.h"
 
 namespace HeiProMap {

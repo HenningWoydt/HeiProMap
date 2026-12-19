@@ -41,7 +41,8 @@
 #include "../coarsening/size_constrained_lp.h"
 #include "../rebalance/rebalancer.h"
 #include "../init_partitioning/global_multisection.h"
-#include "../refinement/flow_based_refinement.h"
+#include "../configuration/refiner_configuration.h"
+#include "../refinement/jet_refinement.h"
 #include "../init_partitioning/kaffpa_partitioner.h"
 #include "../init_partitioning/recursive_bisection.h"
 #include "../configuration/HeiPa_configuration.h"
@@ -75,9 +76,9 @@ namespace HeiProMap {
         Rebalancer rebalancer;
 
         // refinement
-        LabelPropagationRefinement<false> lp_refine;
-        QuotientGraphRefinement<false> qg_refine;
-        FlowBasedRefinement<false> flow_based_refinement;
+        JetRefinement lp_refine; // label propagation: Jet
+        SimpleQuotientGraphRefinement<false> qg_refine;
+        SimpleFlowBasedRefinement<false> flow_based_refinement;
 
         f64 misc_ms = 0.0;
         f64 coarsening_ms = 0.0;
@@ -155,6 +156,21 @@ namespace HeiProMap {
             }
         }
 
+    private:
+        void initialize_refiners() {
+            if (ac.label_propagation_config.enabled) {
+                lp_refine.initialize(ac.k, ac.threads, random_engine.get_u64());
+            }
+            if (ac.quotient_graph_refinement_config.enabled) {
+                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), to_simple_config(ac.quotient_graph_refinement_config));
+            }
+            if (ac.flow_based_refinement_config.enabled) {
+                SimpleFlowBasedRefinementConfiguration flow_config = to_simple_config(ac.flow_based_refinement_config);
+                flow_config.accept_zero_gain = true;
+                flow_based_refinement.initialize(graphs[0].n, ac.k, ac.threads, random_engine.get_u64(), flow_config);
+            }
+        }
+
     public:
         inline std::string get_summary_json() {
             weight_t final_cut = get_qap(graphs[0], p_manager, d_oracle) / 2;
@@ -191,8 +207,6 @@ namespace HeiProMap {
             p_manager.initialize(graphs[0].n, ac.k, graphs[0].g_weight);
             p_manager.activate_all_blocks();
             bv_manager.initialize(graphs[0].n, ac.k);
-            q_graph.initialize(ac.k);
-            block_conn.initialize(graphs[0].n, graphs[0].m, ac.k);
             HEAVYASSERT(assert_state_pre_partitioning(graphs[0], p_manager, ac.k));
 
             // distance
@@ -205,15 +219,7 @@ namespace HeiProMap {
             rebalancer.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64());
 
             // refinement
-            if (ac.label_propagation_config.enabled) {
-                lp_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.label_propagation_config);
-            }
-            if (ac.quotient_graph_refinement_config.enabled) {
-                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.quotient_graph_refinement_config);
-            }
-            if (ac.flow_based_refinement_config.enabled) {
-                flow_based_refinement.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.flow_based_refinement_config);
-            }
+            initialize_refiners();
 
             auto ep = get_time_point();
             init_time += get_seconds(sp, ep);
@@ -230,8 +236,6 @@ namespace HeiProMap {
             p_manager.initialize(graphs[0].n, ac.k, graphs[0].g_weight);
             p_manager.activate_all_blocks();
             bv_manager.initialize(graphs[0].n, ac.k);
-            q_graph.initialize(ac.k);
-            block_conn.initialize(graphs[0].n, graphs[0].m, ac.k);
             HEAVYASSERT(assert_state_pre_partitioning(graphs[0], p_manager, ac.k));
 
             // distance
@@ -244,15 +248,7 @@ namespace HeiProMap {
             rebalancer.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64());
 
             // refinement
-            if (ac.label_propagation_config.enabled) {
-                lp_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.label_propagation_config);
-            }
-            if (ac.quotient_graph_refinement_config.enabled) {
-                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.quotient_graph_refinement_config);
-            }
-            if (ac.flow_based_refinement_config.enabled) {
-                flow_based_refinement.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.flow_based_refinement_config);
-            }
+            initialize_refiners();
         }
 
         const PartitionManager &solve_subproblem() {
@@ -437,35 +433,19 @@ namespace HeiProMap {
                     exit(EXIT_FAILURE);
                 }
 
-                // initialize boundary vertices and quotient graph
+                // initialize boundary vertices
                 HEIPROMAP_PROFILE_SCOPE("partition", "misc", "initialize_datastructures");
                 p_manager.reset_weights();
                 bv_manager.reset();
-                q_graph.initialize(ac.k);
-                block_conn.initialize(graphs.back().n, graphs.back().m, ac.k);
-                block_conn.reset_build();
 
                 for (vertex_t u = 0; u < graphs.back().n; ++u) {
-                    block_conn.begin_vertex(graphs.back(), u);
-
                     const partition_t u_id = p_manager[u];
                     const weight_t u_w = graphs.back().uniform_v_weights ? 1 : graphs.back().v_weight(u);
                     p_manager.set(u, u_w, u_id);
 
                     for (size_t i = graphs.back().neighborhoods[u]; i < graphs.back().neighborhoods[u + 1]; ++i) {
-                        const vertex_t v = graphs.back().edges_v[i];
-                        const weight_t w = graphs.back().edge_w(i);
-
-                        const partition_t v_id = p_manager[v];
-
-                        // build block_conns directly here
-                        block_conn.add_connection(u, v_id, w);
-
-                        if (u_id != v_id) {
+                        if (u_id != p_manager[graphs.back().edges_v[i]]) {
                             bv_manager.add(u, u_id); // boundary vertex
-                            if (u < v) {
-                                q_graph.add_edge(u_id, v_id, w); // quotient graph
-                            }
                         }
                     }
                 }
@@ -530,29 +510,7 @@ namespace HeiProMap {
             HEIPROMAP_PROFILE_SCOPE("uncontraction", "misc", "compute_from_scratch");
             const graph_t &g_uncontracted = graphs[graphs.size() - 2];
 
-            bv_manager.reset();
-            block_conn.initialize(g_uncontracted.n, g_uncontracted.m, ac.k);
-            block_conn.reset_build();
-
-            for (vertex_t u = 0; u < g_uncontracted.n; ++u) {
-                const partition_t u_id = p_manager[u];
-                size_t n_different = 0;
-
-                block_conn.begin_vertex(g_uncontracted, u);
-
-                for (size_t i = g_uncontracted.neighborhoods[u]; i < g_uncontracted.neighborhoods[u + 1]; ++i) {
-                    const vertex_t v = g_uncontracted.edges_v[i];
-                    const weight_t w = g_uncontracted.edge_w(i);
-                    const partition_t v_id = p_manager[v];
-
-                    // rebuild block connections
-                    block_conn.add_connection(u, v_id, w);
-
-                    // rebuild boundary information
-                    n_different += (u_id != v_id);
-                }
-                bv_manager.add_boundary_vertex_from_count(u, u_id, n_different);
-            }
+            bv_manager.build_from_graph(g_uncontracted, p_manager, ac.threads);
 
             HEIPROMAP_PROFILE_SCOPE("uncontraction", "misc", "free_graph");
             graphs.pop_back(); // this is doing uncontraction
@@ -580,9 +538,9 @@ namespace HeiProMap {
             }
 
             if (level == 0) {
-                rebalancer.rebalance_last_layer<true, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance_last_layer<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
             } else {
-                rebalancer.rebalance<true, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
             }
 
             auto ep = get_time_point();
@@ -605,17 +563,17 @@ namespace HeiProMap {
             }
 
             if (ac.label_propagation_config.enabled) {
-                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
             }
 
             if (ac.quotient_graph_refinement_config.enabled) {
-                qg_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                qg_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
             }
 
             if (ac.flow_based_refinement_config.enabled) {
-                flow_based_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                flow_based_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
             }
 

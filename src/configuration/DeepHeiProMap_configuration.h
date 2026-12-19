@@ -39,11 +39,8 @@
 #include "../coarsening/heavy_edge_matching.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
-#include "../refinement/label_propagation_refinement.h"
 #include "../refinement/simple_label_propagation_refinement.h"
-#include "../refinement/quotient_graph_refinement.h"
 #include "../refinement/simple_quotient_graph_refinement.h"
-#include "../refinement/flow_based_refinement.h"
 #include "../refinement/simple_flow_based_refinement.h"
 
 namespace HeiProMap {

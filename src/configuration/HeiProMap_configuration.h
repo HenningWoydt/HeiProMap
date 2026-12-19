@@ -188,12 +188,7 @@ namespace HeiProMap {
 #include "../init_partitioning/global_multisection.h"
 #include "../init_partitioning/flow_bisection.h"
 #include "../init_partitioning/ggg_multisection.h"
-#include "../refinement/label_propagation_refinement.h"
-#include "../refinement/quotient_graph_refinement.h"
-#include "../refinement/flow_based_refinement.h"
-#include "../refinement/simple_label_propagation_refinement.h"
-#include "../refinement/simple_quotient_graph_refinement.h"
-#include "../refinement/simple_flow_based_refinement.h"
+#include "refiner_configuration.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
 #include "../coarsening/heavy_edge_matching.h"
@@ -299,7 +294,7 @@ namespace HeiProMap {
             {"--jet-refinement", "", "Jet label propagation (port of GPU-HeiPa) instead of the simple label propagation (true/false).", "false", "", false},
             {"--jet-replace-qg", "", "With --jet-refinement: also skip the quotient graph refinement (true/false).", "false", "", false},
             {"--force-parallel-suite", "", "Always use the parallel suite (simple refiners without quotient graph / block connectivity, parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
-            {"--simple-refinement", "", "Explicitly enable/disable only the simple refiners (true/false). Default: follows the parallel suite.", "", "", false},
+            {"--simple-refinement", "", "Ignored: the simple refiners are the only refiners (the option is kept so that old command lines still work).", "", "", false},
 
             // Coarsening options
             {"--coarsening", "", "Coarsening algorithm (global-paths, size-constrained-lp, heavy-edge, suitor, local-max, gpu-heipa).", "", "", false},
@@ -406,7 +401,6 @@ namespace HeiProMap {
         bool parallel_suite = false;
         bool jet_refinement = false;
         bool jet_replace_qg = false;
-        bool simple_refinement = true; // the simple refiners (Jet, no quotient graph / block connectivity); false: the original ones
         bool simple_accept_zero_gain = true;
         bool simple_skip_clean_pairs = false;
         u64 qg_coarse_iterations = 0; // simple quotient graph refinement: iterations on levels with few vertices per block (0 = off)
@@ -554,10 +548,6 @@ namespace HeiProMap {
             if (is_set("--force-parallel-suite")) {
                 const std::string val = get("--force-parallel-suite");
                 parallel_suite = parallel_suite || (val == "true" || val == "1" || val == "yes");
-            }
-            if (is_set("--simple-refinement")) {
-                const std::string val = get("--simple-refinement");
-                simple_refinement = (val == "true" || val == "1" || val == "yes");
             }
             if (is_set("--flow-pierce-beam")) { flow_pierce_beam = std::stoull(get("--flow-pierce-beam")); }
             if (is_set("--flow-pierce-steps")) { flow_pierce_steps = std::stoull(get("--flow-pierce-steps")); }
@@ -1165,46 +1155,22 @@ namespace HeiProMap {
         }
 
         /**
-         * Simple refiner configurations, derived from the regular refinement
-         * configurations. Only meaningful if simple_refinement is set.
+         * The configurations the refiners read: the preset values of the *_config members above plus the options that
+         * only the refiners have.
          */
         SimpleLabelPropagationConfiguration get_simple_label_propagation_config() const {
-            SimpleLabelPropagationConfiguration c("Simple Label Propagation");
-            c.enabled = label_propagation_config.enabled;
-            c.max_iteration = label_propagation_config.max_iteration;
-            c.force_parallel_alg = label_propagation_config.force_parallel_alg;
-            c.use_edge_cut = label_propagation_config.use_edge_cut;
-            // parallel suite does not use q_graph / block_conn, skip rebuilding them
-            c.enable_q_graph = false;
-            c.enable_block_conn = false;
-            return c;
+            return to_simple_config(label_propagation_config);
         }
 
         SimpleQuotientGraphRefinementConfiguration get_simple_qg_refinement_config() const {
-            SimpleQuotientGraphRefinementConfiguration c("Simple Quotient Graph");
-            c.enabled = quotient_graph_refinement_config.enabled;
-            c.max_iteration = quotient_graph_refinement_config.max_iteration;
-            c.min_n_steps = quotient_graph_refinement_config.min_n_steps;
-            c.alpha = quotient_graph_refinement_config.alpha;
-            c.use_preemptive_exit = quotient_graph_refinement_config.use_preemptive_exit;
-            c.use_edge_cut = quotient_graph_refinement_config.use_edge_cut;
+            SimpleQuotientGraphRefinementConfiguration c = to_simple_config(quotient_graph_refinement_config);
             c.coarse_iterations = qg_coarse_iterations;
             c.coarse_n_per_block = qg_coarse_n_per_block;
             return c;
         }
 
         SimpleFlowBasedRefinementConfiguration get_simple_flow_based_refinement_config() const {
-            SimpleFlowBasedRefinementConfiguration c("Simple Flow Based");
-            c.enabled = flow_based_refinement_config.enabled;
-            c.max_global_iteration = flow_based_refinement_config.max_global_iteration;
-            c.max_local_iteration = flow_based_refinement_config.max_local_iteration;
-            c.alpha = flow_based_refinement_config.alpha;
-            c.alpha_upper_bound = flow_based_refinement_config.alpha_upper_bound;
-            c.alpha_modifier = flow_based_refinement_config.alpha_modifier;
-            c.use_closed_vertex_set = flow_based_refinement_config.use_closed_vertex_set;
-            c.closed_vertex_sets_repeats = flow_based_refinement_config.closed_vertex_sets_repeats;
-            c.use_edge_cut = flow_based_refinement_config.use_edge_cut;
-            c.always_include_boundary = flow_based_refinement_config.always_include_boundary;
+            SimpleFlowBasedRefinementConfiguration c = to_simple_config(flow_based_refinement_config);
             c.accept_zero_gain = simple_accept_zero_gain;
             c.skip_clean_pairs = simple_skip_clean_pairs;
             c.pierce_steps = flow_pierce_steps;

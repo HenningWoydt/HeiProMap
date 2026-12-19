@@ -34,13 +34,11 @@
 #include "../definitions.h"
 #include "../utility/utils.h"
 #include "../init_partitioning/global_multisection.h"
-#include "../refinement/label_propagation_refinement.h"
-#include "../refinement/quotient_graph_refinement.h"
+#include "refiner_configuration.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
 #include "../init_partitioning/kaffpa_partitioner.h"
 #include "../init_partitioning/recursive_bisection.h"
-#include "../refinement/flow_based_refinement.h"
 
 namespace HeiProMap {
     #ifndef HEIPROMAP_COARSENING_ALGS_DEFINED

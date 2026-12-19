@@ -49,7 +49,7 @@ def commands(tool, profile, graph, hierarchy, distance, imb, seed, threads, out,
     hp, sm, im, mt = PROFILES[profile]
     if tool == "HeiProMap":
         return [str(HEIPROMAP), "--graph", graph, "--mapping", out, "--hierarchy", hierarchy, "--distance", distance,
-                "--imbalance", str(imb), "--config", hp, "--seed", str(seed), "--simple-refinement", "true",
+                "--imbalance", str(imb), "--config", hp, "--seed", str(seed),
                 "--threads", str(threads)]
     if tool == "SharedMap":
         return [str(SHAREDMAP), "-g", graph, "-m", out, "-h", hierarchy, "-d", distance, "-e", str(imb),
