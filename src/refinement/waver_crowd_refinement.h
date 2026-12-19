@@ -363,13 +363,11 @@ namespace HeiProMap {
                 return (ix1 - ix0 + 1) * (iy1 - iy0 + 1);
             }
 
-            int64_t price_readonly(const partition_t x, const partition_t c,
-                                   const weight_t weight_to_own, bool &ok) {
-                waver_crowd_pair_changes(x, c, ext, weight_to_own, changes);
-
+            // The change of the overlap sum (sum of squared covers) if the boxes of the pair changes that appear
+            // (+1) or vanish (-1) are added or removed one after the other; counts them in appear and vanish and
+            // records the degree changes of their blocks.
+            int64_t overlap_change(int &appear, int &vanish) {
                 int64_t d_overlap = 0;
-                int appear = 0, vanish = 0;
-                ok = true;
                 applied.clear();
                 degree_change.clear();
 
@@ -399,9 +397,13 @@ namespace HeiProMap {
                         applied.push_back({b, sign});
                     }
                 }
-                if (appear > vanish) { ok = false; return d_overlap; }
+                return d_overlap;
+            }
+
+            // True if no block gets more neighbors than degree_cap by the degree changes.
+            bool degree_cap_ok() {
                 std::sort(degree_change.begin(), degree_change.end());
-                for (size_t i = 0; i < degree_change.size() && ok;) {
+                for (size_t i = 0; i < degree_change.size();) {
                     size_t j = i;
                     int net = 0;
                     while (j < degree_change.size() && degree_change[j].first == degree_change[i].first) {
@@ -409,22 +411,26 @@ namespace HeiProMap {
                         ++j;
                     }
                     if (net > 0 && shared_q.neighbors_const(degree_change[i].first).size() + static_cast<size_t>(net) > degree_cap) {
-                        ok = false;
+                        return false;
                     }
                     i = j;
                 }
+                return true;
+            }
+
+            // Prices the move of the group (ext, weight_to_own) from x to c against the read-only cover prefix sums.
+            // ok is false if the move creates more messages than it removes or gives a block too many neighbors.
+            int64_t price_readonly(const partition_t x, const partition_t c,
+                                   const weight_t weight_to_own, bool &ok) {
+                waver_crowd_pair_changes(x, c, ext, weight_to_own, changes);
+                int appear = 0, vanish = 0;
+                const int64_t d_overlap = overlap_change(appear, vanish);
+                ok = appear <= vanish && degree_cap_ok();
                 return d_overlap;
             }
 
-        public:
-            CrowdWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
-                        const typename Base::Quotient &t_q, const std::vector<int64_t> &t_ps,
-                        const WaverCrowdRefinementConfiguration &t_crowd,
-                        const int64_t t_W, const size_t t_cap)
-                : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), cover_ps(t_ps), crowd(t_crowd),
-                  W(t_W), W1(static_cast<size_t>(t_W + 1)), degree_cap(t_cap), grid(static_cast<u64>(t_W)) {}
-
-            bool speculate_move(const partition_t x, const partition_t y, WaverCrowdCandidate &cand) {
+            // Collects into grp the boundary vertices of x with an edge to y.
+            void collect_sender_group(const partition_t x, const partition_t y) {
                 grp.clear();
                 for (const vertex_t u : bv.boundary(x)) {
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -434,26 +440,25 @@ namespace HeiProMap {
                         }
                     }
                 }
-                if (grp.empty()) { return false; }
+            }
 
-                const weight_t gw = waver_group_weight(g, grp);
-                if (pm.bweights[x] - gw < pm.get_lmin(x)) { return false; }
-
-                weight_t weight_to_own = 0;
-                waver_group_ext(g, pm, x, grp, ext, weight_to_own);
-
+            // Fills targets with y and its quotient neighbors except x.
+            void targets_of_message(const partition_t x, const partition_t y) {
                 targets.clear();
                 targets.push_back(y);
                 for (const auto &he : shared_q.neighbors_const(y)) {
                     if (he.target != x) { targets.push_back(he.target); }
                 }
+            }
 
+            // The target with room that lowers the overlap sum the most (by more than min_gain), or NO_ID; its
+            // overlap change in best_overlap.
+            partition_t best_target(const partition_t x, const weight_t gw, const weight_t weight_to_own,
+                                    int64_t &best_overlap) {
                 partition_t best = NO_ID;
-                int64_t best_overlap = 0;
-                bool any = false;
+                best_overlap = 0;
                 for (const partition_t c : targets) {
                     if (pm.bweights[c] + gw > pm.get_lmax(c)) { continue; }
-                    any = true;
                     bool ok = true;
                     const int64_t d = price_readonly(x, c, weight_to_own, ok);
                     if (!ok || static_cast<f64>(d) >= -crowd.min_gain) { continue; }
@@ -466,7 +471,32 @@ namespace HeiProMap {
                         best = c;
                     }
                 }
-                if (!any || best == NO_ID) { return false; }
+                return best;
+            }
+
+        public:
+            CrowdWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
+                        const typename Base::Quotient &t_q, const std::vector<int64_t> &t_ps,
+                        const WaverCrowdRefinementConfiguration &t_crowd,
+                        const int64_t t_W, const size_t t_cap)
+                : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), cover_ps(t_ps), crowd(t_crowd),
+                  W(t_W), W1(static_cast<size_t>(t_W + 1)), degree_cap(t_cap), grid(static_cast<u64>(t_W)) {}
+
+            // Speculates the move of the sender group of x towards y to y or a neighbor of y; false if there is none.
+            bool speculate_move(const partition_t x, const partition_t y, WaverCrowdCandidate &cand) {
+                collect_sender_group(x, y);
+                if (grp.empty()) { return false; }
+
+                const weight_t gw = waver_group_weight(g, grp);
+                if (pm.bweights[x] - gw < pm.get_lmin(x)) { return false; }
+
+                weight_t weight_to_own = 0;
+                waver_group_ext(g, pm, x, grp, ext, weight_to_own);
+
+                targets_of_message(x, y);
+                int64_t best_overlap = 0;
+                const partition_t best = best_target(x, gw, weight_to_own, best_overlap);
+                if (best == NO_ID) { return false; }
 
                 cand.from = x;
                 cand.to = best;
