@@ -85,10 +85,10 @@ namespace HeiProMap {
         int sign;
     };
 
-    // The change delta of the weight of the block pair (p, q), p < q, in the crowd engine.
+    // The change delta of the weight of the block pair (p, q), p < q.
     struct WaverCrowdPairChange {
         partition_t p, q;
-        weight_t delta;
+        int64_t delta;
     };
 
     struct WaverCrowdPairChangeOrder {
@@ -97,17 +97,43 @@ namespace HeiProMap {
         }
     };
 
-    // The change delta of the weight of the block pair (p, q), p < q, in a crowd worker.
-    struct WaverCrowdPairDelta {
-        partition_t p, q;
-        int64_t delta;
-    };
+    // Adds the change d of the pair weight (p, q) to out, with p < q; skips p == q and d == 0.
+    inline void waver_crowd_add_pair_change(partition_t p, partition_t q, const int64_t d,
+                                            std::vector<WaverCrowdPairChange> &out) {
+        if (p == q || d == 0) { return; }
+        if (p > q) { std::swap(p, q); }
+        out.push_back({p, q, d});
+    }
 
-    struct WaverCrowdPairDeltaOrder {
-        bool operator()(const WaverCrowdPairDelta &a, const WaverCrowdPairDelta &b) const {
-            return a.p != b.p ? a.p < b.p : a.q < b.q;
+    // The changes of the pair weights, sorted and merged, if a group with external edges ext and weight_to_own edge
+    // weight to the rest of its block moves from x to c.
+    inline void waver_crowd_pair_changes(const partition_t x, const partition_t c, const WaverGroupMoves::Ext &ext,
+                                         const weight_t weight_to_own, std::vector<WaverCrowdPairChange> &out) {
+        out.clear();
+        for (const auto &[d, w] : ext) {
+            waver_crowd_add_pair_change(x, d, -static_cast<int64_t>(w), out);
+            if (d != c) { waver_crowd_add_pair_change(c, d, static_cast<int64_t>(w), out); }
         }
-    };
+        waver_crowd_add_pair_change(x, c, static_cast<int64_t>(weight_to_own), out);
+        std::sort(out.begin(), out.end(), WaverCrowdPairChangeOrder());
+        size_t wr = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (wr > 0 && out[wr - 1].p == out[i].p && out[wr - 1].q == out[i].q) {
+                out[wr - 1].delta += out[i].delta;
+            } else {
+                out[wr++] = out[i];
+            }
+        }
+        out.resize(wr);
+    }
+
+    // The bounding box of the message (p, q) on the grid.
+    inline WaverCrowdBox waver_crowd_box(const GridIndex &grid, const partition_t p, const partition_t q) {
+        int64_t px, py, qx, qy;
+        grid.xy(p, px, py);
+        grid.xy(q, qx, qy);
+        return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
+    }
 
     // Crowd refinement: shortens and separates the bounding boxes of the messages.
     //
@@ -132,14 +158,6 @@ namespace HeiProMap {
             using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::quotient;
             using E::collect_group; using E::measure; using E::apply; using E::targets_of;
-
-            // Adds the change d of the pair weight (p, q) to out, with p < q; skips p == q and d == 0.
-            static void add_pair_change(partition_t p, partition_t q, const weight_t d,
-                                        std::vector<WaverCrowdPairChange> &out) {
-                if (p == q || d == 0) { return; }
-                if (p > q) { std::swap(p, q); }
-                out.push_back({p, q, d});
-            }
 
         public:
             CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
@@ -242,18 +260,10 @@ namespace HeiProMap {
             std::vector<int64_t> cover;
             size_t degree_cap = 0;
 
-            WaverCrowdBox box_of(const partition_t p, const partition_t q) const {
-                int64_t px, py, qx, qy;
-                grid.xy(p, px, py);
-                grid.xy(q, qx, qy);
-                return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
-            }
-
-
 
             // Adds (+1) or removes (-1) the box of a message and returns the change of the sum of squared covers.
             int64_t change_box(const partition_t p, const partition_t q, const int sign) {
-                const WaverCrowdBox b = box_of(p, q);
+                const WaverCrowdBox b = waver_crowd_box(grid, p, q);
                 int64_t d = 0;
                 for (int64_t y = b.y0; y <= b.y1; ++y) {
                     for (int64_t x = b.x0; x <= b.x1; ++x) {
@@ -270,41 +280,20 @@ namespace HeiProMap {
                 return d;
             }
 
-            // The change of the pair weights if the group moves from x to c.
-            void pair_changes(const partition_t x, const partition_t c, const Base::Candidate &group,
-                              std::vector<WaverCrowdPairChange> &out) const {
-                out.clear();
-                for (const auto &[d, w]: group.ext) {
-                    add_pair_change(x, d, -w, out);
-                    if (d != c) { add_pair_change(c, d, w, out); }
-                }
-                add_pair_change(x, c, group.weight_to_own, out);
-                std::sort(out.begin(), out.end(), WaverCrowdPairChangeOrder());
-                size_t w = 0;
-                for (size_t i = 0; i < out.size(); ++i) {
-                    if (w > 0 && out[w - 1].p == out[i].p && out[w - 1].q == out[i].q) {
-                        out[w - 1].delta += out[i].delta;
-                    } else {
-                        out[w++] = out[i];
-                    }
-                }
-                out.resize(w);
-            }
-
             // Prices the move of `group` from x to c: updates the cover grid for the boxes that appear and disappear,
             // and returns the change of the overlap sum. `ok` is false if the move would create more messages than it
             // removes or give some block too many neighbors. The grid is left as after the move.
             int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group,
                       std::vector<std::pair<std::pair<partition_t, partition_t>, int>> &applied, bool &ok) {
                 std::vector<WaverCrowdPairChange> changes;
-                pair_changes(x, c, group, changes);
+                waver_crowd_pair_changes(x, c, group.ext, group.weight_to_own, changes);
                 int64_t d_overlap = 0;
                 int appear = 0, vanish = 0;
                 ok = true;
                 std::vector<std::pair<partition_t, int>> degree_change;
                 for (const WaverCrowdPairChange &ch: changes) {
-                    const weight_t old_w = quotient.weight(ch.p, ch.q);
-                    const weight_t new_w = old_w + ch.delta;
+                    const int64_t old_w = static_cast<int64_t>(quotient.weight(ch.p, ch.q));
+                    const int64_t new_w = old_w + ch.delta;
                     if (old_w == 0 && new_w > 0) {
                         ++appear;
                         d_overlap += change_box(ch.p, ch.q, +1);
@@ -352,13 +341,6 @@ namespace HeiProMap {
             size_t degree_cap;
             GridIndex grid;
 
-            // Adds the change d of the pair weight (p, q) to changes, with p < q; skips p == q and d == 0.
-            void add_pair_change(partition_t p, partition_t q, const int64_t d) {
-                if (p == q || d == 0) { return; }
-                if (p > q) { std::swap(p, q); }
-                changes.push_back({p, q, d});
-            }
-
             // True if v is in grp: binary search if grp is sorted, linear search otherwise.
             static bool group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
                 if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
@@ -369,16 +351,9 @@ namespace HeiProMap {
             std::vector<vertex_t> grp;
             std::vector<std::pair<partition_t, weight_t>> ext;
             std::vector<partition_t> targets;
-            std::vector<WaverCrowdPairDelta> changes;
+            std::vector<WaverCrowdPairChange> changes;
             std::vector<WaverCrowdAppliedBox> applied;
             std::vector<std::pair<partition_t, int>> degree_change;
-
-            inline WaverCrowdBox box_of(const partition_t p, const partition_t q) const {
-                int64_t px, py, qx, qy;
-                grid.xy(p, px, py);
-                grid.xy(q, qx, qy);
-                return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
-            }
 
             inline int64_t rect_sum(const WaverCrowdBox &b) const {
                 const size_t x0 = static_cast<size_t>(b.x0), x1 = static_cast<size_t>(b.x1 + 1);
@@ -397,22 +372,7 @@ namespace HeiProMap {
 
             int64_t price_readonly(const partition_t x, const partition_t c,
                                    const weight_t weight_to_own, bool &ok) {
-                changes.clear();
-                for (const auto &[d, w] : ext) {
-                    add_pair_change(x, d, -static_cast<int64_t>(w));
-                    if (d != c) { add_pair_change(c, d, static_cast<int64_t>(w)); }
-                }
-                add_pair_change(x, c, static_cast<int64_t>(weight_to_own));
-                std::sort(changes.begin(), changes.end(), WaverCrowdPairDeltaOrder());
-                size_t wr = 0;
-                for (size_t i = 0; i < changes.size(); ++i) {
-                    if (wr > 0 && changes[wr - 1].p == changes[i].p && changes[wr - 1].q == changes[i].q) {
-                        changes[wr - 1].delta += changes[i].delta;
-                    } else {
-                        changes[wr++] = changes[i];
-                    }
-                }
-                changes.resize(wr);
+                waver_crowd_pair_changes(x, c, ext, weight_to_own, changes);
 
                 int64_t d_overlap = 0;
                 int appear = 0, vanish = 0;
@@ -420,7 +380,7 @@ namespace HeiProMap {
                 applied.clear();
                 degree_change.clear();
 
-                for (const WaverCrowdPairDelta &ch : changes) {
+                for (const WaverCrowdPairChange &ch : changes) {
                     const int64_t old_w = static_cast<int64_t>(shared_q.weight_const(ch.p, ch.q));
                     const int64_t new_w = old_w + ch.delta;
                     int sign = 0;
@@ -436,7 +396,7 @@ namespace HeiProMap {
                         degree_change.push_back({ch.q, -1});
                     }
                     if (sign != 0) {
-                        const WaverCrowdBox b = box_of(ch.p, ch.q);
+                        const WaverCrowdBox b = waver_crowd_box(grid, ch.p, ch.q);
                         const int64_t area = (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1);
                         int64_t sum_c = rect_sum(b);
                         for (const auto &ab : applied) {
