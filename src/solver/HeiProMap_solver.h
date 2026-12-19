@@ -34,9 +34,6 @@
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/subgraph_extractor.h"
 #include "../init_partitioning/neg_cycle_refinement.h"
-#include "../datastructures/quotient_graph.h"
-#include "../datastructures/large_quotient_graph.h"
-#include "../datastructures/block_conn.h"
 #include "../definitions.h"
 #include "../utility/aligned_array.h"
 #include "../utility/macros.h"
@@ -66,7 +63,7 @@
 #include "HeiPa_solver.h"
 
 namespace HeiProMap {
-    template<typename DistanceOracleT = DistanceOracle, bool LARGE_K = false, typename QuotientGraphT = QuotientGraph>
+    template<typename DistanceOracleT = DistanceOracle, bool LARGE_K = false>
     class HeiProMapSolver {
         AlgorithmConfiguration ac;
         RandomEngine random_engine;
@@ -84,8 +81,6 @@ namespace HeiProMap {
 
         PartitionManager p_manager;
         BoundaryVertexManager bv_manager;
-        QuotientGraphT q_graph;
-        BlockConn block_conn;
         DistanceOracleT d_oracle;
 
         // matching
@@ -615,7 +610,7 @@ namespace HeiProMap {
             auto ep = get_time_point();
             initial_partitioning_ms += get_milli_seconds(sp, ep);
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, false, false));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
 
         // block weights and boundary vertices of the current (coarsest level) partition
@@ -845,7 +840,7 @@ namespace HeiProMap {
             level_infos[level].t_uncontraction += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(),p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, false, false));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(),p_manager, bv_manager, ac.k, ac.threads));
         }
 
         void rebalancing(const u64 level, f64 level_imbalance) {
@@ -855,9 +850,9 @@ namespace HeiProMap {
             set_block_lmax(level_imbalance);
 
             if (level == 0) {
-                rebalancer.rebalance_last_layer<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance_last_layer(graphs.back(), p_manager, bv_manager, d_oracle);
             } else {
-                rebalancer.rebalance<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance(graphs.back(), p_manager, bv_manager, d_oracle);
             }
 
             auto ep = get_time_point();
@@ -868,7 +863,7 @@ namespace HeiProMap {
             level_infos[level].t_rebalance += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, false, false));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
 
         void refinement(const u64 level, const f64 level_imbalance) {
@@ -883,7 +878,7 @@ namespace HeiProMap {
             }
             if (lp_config.enabled) {
                 auto sp_local = get_time_point();
-                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 lp_refine_ms += get_milli_seconds(sp_local, get_time_point());
             }
             if (qg_config.enabled) {
@@ -915,7 +910,7 @@ namespace HeiProMap {
             level_infos[level].t_refinement += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, false, false));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
 
         inline f64 determine_adaptive_imbalance(f64 global_imbalance,

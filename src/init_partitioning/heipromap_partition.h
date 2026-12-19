@@ -72,7 +72,7 @@ namespace HeiProMap {
         std::vector<vertex_t> result;
         if (ac.use_binary_oracle()) {
             if (ac.k >= 1024) {
-                HeiProMapSolver<BinaryDistanceOracle, true, LargeQuotientGraph> solver(std::move(csr_g), ac);
+                HeiProMapSolver<BinaryDistanceOracle, true> solver(std::move(csr_g), ac);
                 result = solver.solve();
             } else {
                 HeiProMapSolver<BinaryDistanceOracle> solver(std::move(csr_g), ac);
@@ -80,7 +80,7 @@ namespace HeiProMap {
             }
         } else {
             if (ac.k >= 1024) {
-                HeiProMapSolver<DistanceOracle, true, LargeQuotientGraph> solver(std::move(csr_g), ac);
+                HeiProMapSolver<DistanceOracle, true> solver(std::move(csr_g), ac);
                 result = solver.solve();
             } else {
                 HeiProMapSolver<DistanceOracle> solver(std::move(csr_g), ac);

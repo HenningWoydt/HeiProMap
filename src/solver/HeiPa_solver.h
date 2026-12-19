@@ -32,7 +32,6 @@
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/quotient_graph.h"
-#include "../datastructures/block_conn.h"
 #include "../definitions.h"
 #include "../utility/macros.h"
 #include "../utility/random_engine.h"
@@ -63,8 +62,6 @@ namespace HeiProMap {
 
         PartitionManager p_manager;
         BoundaryVertexManager bv_manager;
-        QuotientGraph q_graph;
-        BlockConn block_conn;
         DistanceOracle d_oracle;
 
         // matching
@@ -456,7 +453,7 @@ namespace HeiProMap {
             auto ep = get_time_point();
             initial_partitioning_ms += get_milli_seconds(sp, ep);
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
         }
 
         void coarsening(const u64 level, f64 level_imbalance) {
@@ -525,7 +522,7 @@ namespace HeiProMap {
             level_infos[level].t_uncontraction += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(),p_manager, bv_manager, q_graph, block_conn , ac.k));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(),p_manager, bv_manager, ac.k));
         }
 
         void rebalancing(const u64 level, f64 level_imbalance) {
@@ -538,9 +535,9 @@ namespace HeiProMap {
             }
 
             if (level == 0) {
-                rebalancer.rebalance_last_layer<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance_last_layer(graphs.back(), p_manager, bv_manager, d_oracle);
             } else {
-                rebalancer.rebalance<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                rebalancer.rebalance(graphs.back(), p_manager, bv_manager, d_oracle);
             }
 
             auto ep = get_time_point();
@@ -551,7 +548,7 @@ namespace HeiProMap {
             level_infos[level].t_rebalance += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
         }
 
         void refinement(const u64 level, const f64 level_imbalance) {
@@ -564,17 +561,17 @@ namespace HeiProMap {
 
             if (ac.label_propagation_config.enabled) {
                 lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
-                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
             }
 
             if (ac.quotient_graph_refinement_config.enabled) {
                 qg_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
-                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
             }
 
             if (ac.flow_based_refinement_config.enabled) {
                 flow_based_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager);
-                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
             }
 
             auto ep = get_time_point();
@@ -585,7 +582,7 @@ namespace HeiProMap {
             level_infos[level].t_refinement += get_milli_seconds(sp, ep);
             #endif
 
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k));
         }
     };
 

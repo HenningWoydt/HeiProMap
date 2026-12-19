@@ -102,28 +102,28 @@ int main(const int argc, char *argv[]) {
     switch (ac.distance_oracle_algorithm_id) {
         case HeiProMap::DISTANCE_ORACLE_ALGS_BINARY:
             if (ac.k >= 1024) {
-                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::BinaryDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::BinaryDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             } else {
-                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::BinaryDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::BinaryDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             }
             break;
         case HeiProMap::DISTANCE_ORACLE_ALGS_DIVISION:
             if (ac.k >= 1024) {
-                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::DivisionDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::DivisionDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             } else {
-                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::DivisionDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::DivisionDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             }
             break;
         case HeiProMap::DISTANCE_ORACLE_ALGS_STORE_DIVISION:
             if (ac.k >= 1024) {
-                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::StoredDivisionDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<true, HeiProMap::StoredDivisionDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             } else {
-                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::StoredDivisionDistanceOracle, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+                HeiProMap::DeepHeiProMapSolver<false, HeiProMap::StoredDivisionDistanceOracle> solver(std::move(g), ac);
                 partition = solver.solve();
             }
             break;

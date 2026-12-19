@@ -39,9 +39,6 @@
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
-#include "../datastructures/quotient_graph.h"
-#include "../datastructures/large_quotient_graph.h"
-#include "../datastructures/block_conn.h"
 
 namespace HeiProMap {
     inline bool assert_csr_structure(const graph_t &g, const u64 num_threads = 1) {
@@ -299,130 +296,6 @@ namespace HeiProMap {
         return true;
     }
 
-    template<typename QGraphT>
-    inline bool assert_correct_quotient_graph(const graph_t &g,
-                                              const p_manager_t &p_manager,
-                                              const bv_manager_t &bv_manager,
-                                              const QGraphT &q_graph,
-                                              const partition_t k,
-                                              const u64 num_threads = 1) {
-        HEIPROMAP_PROFILE_SCOPE("assert", "misc", "assert_correct_quotient_graph");
-
-        QGraphT manual_q;
-        manual_q.compute_from_scratch(g, p_manager, bv_manager, num_threads);
-
-        #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 64)
-        for (partition_t id = 0; id < k; ++id) {
-            q_graph.for_each_neighbor(id, [&](const partition_t v, const weight_t w) {
-                ASSERT(w == manual_q.get_weight(id, v));
-            });
-            manual_q.for_each_neighbor(id, [&](const partition_t v, const weight_t w) {
-                ASSERT(w == q_graph.get_weight(id, v));
-            });
-        }
-        return true;
-    }
-
-    template<typename QGraphT>
-    inline bool assert_correct_quotient_graph(const graph_t &g,
-                                              const p_manager_t &p_manager,
-                                              const QGraphT &q_graph,
-                                              const partition_t k,
-                                              const u64 num_threads = 1) {
-        HEIPROMAP_PROFILE_SCOPE("assert", "misc", "assert_correct_quotient_graph");
-
-        std::vector<std::map<std::pair<partition_t, partition_t>, weight_t>> thread_maps(num_threads);
-
-        #pragma omp parallel num_threads(num_threads)
-        {
-            const u64 tid = omp_get_thread_num();
-            auto &local_map = thread_maps[tid];
-            #pragma omp for schedule(dynamic, 1024)
-            for (vertex_t u = 0; u < g.n; ++u) {
-                const partition_t u_id = p_manager[u];
-                for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
-                    const vertex_t v = g.edges_v[i];
-                    if (u < v) {
-                        const partition_t v_id = p_manager[v];
-                        if (u_id != v_id) {
-                            const partition_t lo = std::min(u_id, v_id);
-                            const partition_t hi = std::max(u_id, v_id);
-                            local_map[{lo, hi}] += g.edge_w(i);
-                        }
-                    }
-                }
-            }
-        }
-
-        std::map<std::pair<partition_t, partition_t>, weight_t> manual;
-        for (u64 t = 0; t < num_threads; ++t) {
-            for (const auto &[pair, w] : thread_maps[t]) {
-                manual[pair] += w;
-            }
-        }
-
-        for (const auto &[pair, w] : manual) {
-            ASSERT(w == q_graph.get_weight(pair.first, pair.second));
-        }
-        return true;
-    }
-
-    inline bool assert_correct_block_conn(const graph_t &g,
-                                          const p_manager_t &p_manager,
-                                          const block_conn_t &block_conn,
-                                          [[maybe_unused]] const partition_t k,
-                                          const u64 num_threads = 1) {
-        HEIPROMAP_PROFILE_SCOPE("assert", "misc", "assert_correct_block_conn");
-
-        #pragma omp parallel num_threads(num_threads)
-        {
-            std::vector<std::pair<partition_t, weight_t>> manual;
-            std::vector<std::pair<partition_t, weight_t>> automatic;
-
-            #pragma omp for schedule(dynamic, 1024)
-            for (vertex_t u = 0; u < g.n; ++u) {
-                manual.clear();
-                for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
-                    const vertex_t v = g.edges_v[i];
-                    const weight_t w = g.edge_w(i);
-                    const partition_t v_id = p_manager[v];
-                    manual.emplace_back(v_id, w);
-                }
-
-                std::sort(manual.begin(), manual.end(), [](const auto &a, const auto &b) {
-                    return a.first < b.first;
-                });
-
-                size_t write_idx = 0;
-                for (size_t i = 0; i < manual.size(); ++i) {
-                    if (write_idx > 0 && manual[write_idx - 1].first == manual[i].first) {
-                        manual[write_idx - 1].second += manual[i].second;
-                    } else {
-                        manual[write_idx++] = manual[i];
-                    }
-                }
-                manual.resize(write_idx);
-
-                automatic.clear();
-                for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-                    automatic.emplace_back(block_conn.get_id(i), block_conn.get_w(i));
-                }
-
-                std::sort(automatic.begin(), automatic.end(), [](const auto &a, const auto &b) {
-                    return a.first < b.first;
-                });
-
-                ASSERT(manual.size() == automatic.size());
-                for (size_t i = 0; i < manual.size(); ++i) {
-                    ASSERT(manual[i].first == automatic[i].first);
-                    ASSERT(manual[i].second == automatic[i].second);
-                }
-            }
-        }
-
-        return true;
-    }
-
     inline bool assert_graph(const graph_t &g, const u64 num_threads = 1) {
         HEIPROMAP_PROFILE_SCOPE("assert", "misc", "assert_graph");
 
@@ -447,16 +320,11 @@ namespace HeiProMap {
         return true;
     }
 
-    template<typename QGraphT>
     inline bool assert_state_after_partitioning(const graph_t &g,
                                                 const p_manager_t &p_manager,
                                                 const bv_manager_t &bv_manager,
-                                                const QGraphT &q_graph,
-                                                const block_conn_t &block_conn,
                                                 const partition_t k,
-                                                const u64 num_threads = 1,
-                                                const bool enable_q_graph = true,
-                                                const bool enable_block_conn = true) {
+                                                const u64 num_threads = 1) {
         HEIPROMAP_PROFILE_SCOPE("assert", "misc", "assert_state_after_partitioning");
 
         ASSERT(assert_csr_structure(g, num_threads));
@@ -466,8 +334,6 @@ namespace HeiProMap {
         ASSERT(assert_bweights(g, p_manager, k, num_threads));
         ASSERT(assert_correct_vertices_boundary(g, p_manager, bv_manager, num_threads));
         ASSERT(assert_correct_vertices_boundary_per_block(g, p_manager, bv_manager, k, num_threads));
-        if (enable_q_graph) { ASSERT(assert_correct_quotient_graph(g, p_manager, bv_manager, q_graph, k, num_threads)); }
-        if (enable_block_conn) { ASSERT(assert_correct_block_conn(g, p_manager, block_conn, k, num_threads)); }
 
         return true;
     }

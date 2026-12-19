@@ -40,7 +40,6 @@
 #include "../datastructures/quotient_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
-#include "../datastructures/block_conn.h"
 #include "../init_partitioning/heipromap_partition.h"
 #include "../refinement/label_propagation_refinement.h"
 #include "../configuration/DynHeiProMap_configuration.h"
@@ -551,13 +550,10 @@ namespace HeiProMap {
             ::HeiProMap::LabelPropagationRefinerConfiguration lp_config("Simple Label Propagation");
             lp_config.enabled = true;
             lp_config.max_iteration = num_iterations;
-            lp_config.enable_q_graph = false;
-            lp_config.enable_block_conn = false;
 
-            BlockConn no_block_conn;
             ::HeiProMap::LabelPropagationRefinement<false> lp_refine;
             lp_refine.initialize(csr_g.n, csr_g.m, (partition_t) num_blocks, (u32) config.n_threads, (u32) config.seed, lp_config);
-            lp_refine.refine(csr_g, oracle, bv_manager, p_manager, q, no_block_conn);
+            lp_refine.refine(csr_g, oracle, bv_manager, p_manager);
 
 
             total_migration_cost_from_start += calculate_migration_cost(partition_before, p_manager.partition.get_vector());

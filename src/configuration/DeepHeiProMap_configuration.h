@@ -305,8 +305,6 @@ namespace HeiProMap {
         FlowBasedRefinerConfiguration deep_flow_refinement_config = FlowBasedRefinerConfiguration("Deep Simple Flow Based Refinement");
 
         // datastructure flags
-        bool enable_q_graph = true;
-        bool enable_block_conn = true;
 
         // =====================================================================
         // Methods
@@ -422,14 +420,6 @@ namespace HeiProMap {
                 std::string val = get("--force-parallel-contraction");
                 force_parallel_contraction = (val == "true" || val == "1" || val == "yes");
             }
-            if (is_set("--enable-q-graph")) {
-                std::string val = get("--enable-q-graph");
-                enable_q_graph = (val == "true" || val == "1" || val == "yes");
-            }
-            if (is_set("--enable-block-conn")) {
-                std::string val = get("--enable-block-conn");
-                enable_block_conn = (val == "true" || val == "1" || val == "yes");
-            }
 
             // SCLP overrides
             if (is_set("--sclp-max-rounds")) {
@@ -524,8 +514,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enabled = true;
             deep_label_propagation_refinement_config.max_iteration = 25;
             deep_label_propagation_refinement_config.force_parallel_alg = true;
-            deep_label_propagation_refinement_config.enable_q_graph = false;
-            deep_label_propagation_refinement_config.enable_block_conn = false;
 
             deep_qg_refinement_config.enabled = true;
             deep_qg_refinement_config.max_iteration = 2;
@@ -537,8 +525,6 @@ namespace HeiProMap {
             deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
-            enable_q_graph = false;
-            enable_block_conn = false;
         }
 
         void set_eco() {
@@ -559,8 +545,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enabled = true;
             deep_label_propagation_refinement_config.max_iteration = 25;
             deep_label_propagation_refinement_config.force_parallel_alg = true;
-            deep_label_propagation_refinement_config.enable_q_graph = false;
-            deep_label_propagation_refinement_config.enable_block_conn = false;
 
             deep_qg_refinement_config.enabled = true;
             deep_qg_refinement_config.max_iteration = 2;
@@ -572,8 +556,6 @@ namespace HeiProMap {
             deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
-            enable_q_graph = false;
-            enable_block_conn = false;
         }
 
         void set_strong() {
@@ -594,8 +576,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enabled = true;
             deep_label_propagation_refinement_config.max_iteration = 25;
             deep_label_propagation_refinement_config.force_parallel_alg = true;
-            deep_label_propagation_refinement_config.enable_q_graph = false;
-            deep_label_propagation_refinement_config.enable_block_conn = false;
 
             deep_qg_refinement_config.enabled = true;
             deep_qg_refinement_config.max_iteration = 2;
@@ -607,8 +587,6 @@ namespace HeiProMap {
             deep_flow_refinement_config.max_global_iteration = 1;
 
             // datastructure flags
-            enable_q_graph = false;
-            enable_block_conn = false;
         }
 
         void set_experimental() {
@@ -627,8 +605,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enabled = true;
             deep_label_propagation_refinement_config.max_iteration = 25;
             deep_label_propagation_refinement_config.force_parallel_alg = true;
-            deep_label_propagation_refinement_config.enable_q_graph = false;
-            deep_label_propagation_refinement_config.enable_block_conn = false;
 
             deep_qg_refinement_config.enabled = true;
             deep_qg_refinement_config.max_iteration = 2;
@@ -645,9 +621,6 @@ namespace HeiProMap {
             deep_flow_refinement_config.use_closed_vertex_set = false;
             deep_flow_refinement_config.closed_vertex_sets_repeats = 500;
             deep_flow_refinement_config.always_include_boundary = true;
-
-            enable_q_graph = false;
-            enable_block_conn = false;
         }
 
         // =====================================================================

@@ -35,7 +35,6 @@
 #include <vector>
 #include <omp.h>
 
-#include "../datastructures/block_conn.h"
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "../distance_oracles/binary_distance_oracle.h"
@@ -72,7 +71,7 @@ namespace HeiProMap {
     /**
      * Solver for Deep Process Mapping.
      */
-    template<bool LARGE_K, typename DistanceOracleT, typename QuotientGraphT>
+    template<bool LARGE_K, typename DistanceOracleT>
     class DeepHeiProMapSolver {
         DeepHeiProMapConfiguration ac;
         RandomEngine random_engine;
@@ -85,8 +84,6 @@ namespace HeiProMap {
         p_manager_t p_manager;
         DistanceOracleT d_oracle;
         bv_manager_t bv_manager;
-        QuotientGraphT q_graph;
-        block_conn_t block_conn;
         SubgraphExtractor subgraph_extractor;
 
         Rebalancer rebalancer;
@@ -177,8 +174,6 @@ namespace HeiProMap {
 
             rebalancer.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, ac.seed);
             bv_manager.initialize(graphs[0].n, ac.k, &m_pool);
-            if (ac.enable_q_graph) { q_graph.initialize(ac.k, &m_pool); }
-            if (ac.enable_block_conn) { block_conn.initialize(graphs[0].n, graphs[0].m, ac.k, &m_pool); }
             d_oracle.initialize(ac.hierarchy, ac.distance, &m_pool);
             HEAVYASSERT(verify_distance_oracles());
 
@@ -237,8 +232,6 @@ namespace HeiProMap {
 
             rebalancer.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, ac.seed);
             bv_manager.initialize(graphs[0].n, ac.k, &m_pool);
-            if (ac.enable_q_graph) { q_graph.initialize(ac.k, &m_pool); }
-            if (ac.enable_block_conn) { block_conn.initialize(graphs[0].n, graphs[0].m, ac.k, &m_pool); }
             d_oracle.initialize(ac.hierarchy, ac.distance, &m_pool);
             HEAVYASSERT(verify_distance_oracles());
 
@@ -628,21 +621,11 @@ namespace HeiProMap {
 
             const graph_t &g = graphs.back();
 
-            // Phase 1: Recompute block connections
-            if (ac.enable_block_conn) {
-                block_conn.compute_from_scratch(g, p_manager, ac.threads);
-            }
-
-            // Phase 2: Recompute boundary vertices
+            // Phase 1: Recompute boundary vertices
             bv_manager.compute_from_scratch(g, p_manager, ac.threads);
 
-            // Phase 3: Recompute quotient graph using boundary vertices from Phase 2
-            if (ac.enable_q_graph) {
-                q_graph.compute_from_scratch(g, p_manager, bv_manager, ac.threads);
-            }
-
             recompute_datastructures_ms += get_milli_seconds(p, get_time_point());
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, ac.enable_q_graph, ac.enable_block_conn));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
 
         void coarsening(const u64 level, const weight_t max_v_weight) {
@@ -687,7 +670,7 @@ namespace HeiProMap {
             auto p = get_time_point();
             if (ac.deep_label_propagation_refinement_config.enabled) {
                 auto sp_local = get_time_point();
-                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                lp_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 lp_refine_ms += get_milli_seconds(sp_local, get_time_point());
             }
 
@@ -704,7 +687,7 @@ namespace HeiProMap {
             }
 
             refinement_ms += get_milli_seconds(p, get_time_point());
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, ac.enable_q_graph, ac.enable_block_conn));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
 
         void rebalance(const u64 level) {
@@ -714,22 +697,11 @@ namespace HeiProMap {
                 return;
             }
 
-            if (ac.enable_q_graph && ac.enable_block_conn) {
-                if (level == 0) rebalancer.rebalance_last_layer<true, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-                else            rebalancer.rebalance<true, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-            } else if (ac.enable_q_graph) {
-                if (level == 0) rebalancer.rebalance_last_layer<true, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-                else            rebalancer.rebalance<true, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-            } else if (ac.enable_block_conn) {
-                if (level == 0) rebalancer.rebalance_last_layer<false, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-                else            rebalancer.rebalance<false, true>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-            } else {
-                if (level == 0) rebalancer.rebalance_last_layer<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-                else            rebalancer.rebalance<false, false>(graphs.back(), p_manager, bv_manager, q_graph, d_oracle, block_conn);
-            }
+            if (level == 0) rebalancer.rebalance_last_layer(graphs.back(), p_manager, bv_manager, d_oracle);
+            else            rebalancer.rebalance(graphs.back(), p_manager, bv_manager, d_oracle);
 
             rebalance_ms += get_milli_seconds(p, get_time_point());
-            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, ac.enable_q_graph, ac.enable_block_conn));
+            HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, ac.k, ac.threads));
         }
     };
 }

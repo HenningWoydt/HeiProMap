@@ -81,7 +81,7 @@ namespace HeiProMap {
         partition_t m_k = 0;
         u64 m_threads = 1;
 
-        const FlowBasedRefinerConfiguration *config = nullptr;
+        FlowBasedRefinerConfiguration config = FlowBasedRefinerConfiguration("simple_flow_based");
         std::vector<RandomEngine> rnd_engines;
 
         // Block adjacency and independent pair matching (no dense quotient graph)
@@ -124,7 +124,7 @@ namespace HeiProMap {
             m_n = n;
             m_k = k;
             m_threads = threads;
-            config = &cfg;
+            config = cfg;
 
             block_adjacency.initialize(k);
             d1_matcher.initialize(k, pool);
@@ -190,10 +190,10 @@ namespace HeiProMap {
                          bv_manager_t &bv_manager,
                          p_manager_t &p_manager) {
             active_block_scheduling.reset(m_k);
-            if (config->skip_clean_pairs) pair_dirty.assign((size_t) m_k * m_k, 1);
+            if (config.skip_clean_pairs) pair_dirty.assign((size_t) m_k * m_k, 1);
             std::vector<std::vector<std::pair<partition_t, partition_t>>> static_matchings;
 
-            for (u64 iteration = 0; iteration < config->max_global_iteration; ++iteration) {
+            for (u64 iteration = 0; iteration < config.max_global_iteration; ++iteration) {
                 {
                     HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "recompute_adjacency");
                     block_adjacency.compute(g, p_manager, bv_manager, m_threads);
@@ -249,9 +249,9 @@ namespace HeiProMap {
                          partition_t right_id,
                          u64 tid) {
             RandomEngine &random_engine = rnd_engines[tid];
-            f64 alpha = config->alpha;
-            f64 alpha_upper_bound = config->alpha_upper_bound;
-            f64 alpha_modifier = config->alpha_modifier;
+            f64 alpha = config.alpha;
+            f64 alpha_upper_bound = config.alpha_upper_bound;
+            f64 alpha_modifier = config.alpha_modifier;
 
             std::vector<vertex_t> &left_boundary = left_boundaries[tid];
             std::vector<vertex_t> &right_boundary = right_boundaries[tid];
@@ -281,7 +281,7 @@ namespace HeiProMap {
             f64 avg_weight = (f64) g.g_weight / (f64) m_k;
             bool total_improved = false;
 
-            if (config->skip_clean_pairs) {
+            if (config.skip_clean_pairs) {
                 u8 &d = pair_dirty[(size_t) std::min(left_id, right_id) * m_k + std::max(left_id, right_id)];
                 if (!d) return false;
                 d = 0;
@@ -289,7 +289,7 @@ namespace HeiProMap {
 
             // the pair boundary only changes when a cut was applied: after a round without moves it is reused
             bool boundary_valid = false;
-            for (u64 iter = 0; iter < config->max_local_iteration; ++iter) {
+            for (u64 iter = 0; iter < config.max_local_iteration; ++iter) {
                 left_region.clear();
                 right_region.clear();
 
@@ -366,7 +366,7 @@ namespace HeiProMap {
                 for (size_t i = 0; i < right_region.size(); ++i) translation_table.add(right_region[i], new_u++);
 
                 // Build flow network with or without tree penalties
-                if (!d_oracle.last_level_pair(left_id, right_id) || !config->use_edge_cut) {
+                if (!d_oracle.last_level_pair(left_id, right_id) || !config.use_edge_cut) {
                     build_flow_network_with_penalties<t_uniform_e_weights>(
                         g, d_oracle, p_manager, left_id, right_id, left_region, right_region,
                         pr, pr_mem, translation_table, region_marker, region_mark, alpha, s_connected, t_connected);
@@ -388,18 +388,18 @@ namespace HeiProMap {
                     g, p_manager, left_id, right_id, is_left, left_region, right_region, translation_table);
 
                 bool pierce_tried = false;
-                if (!is_valid && config->pierce_steps > 0) {
+                if (!is_valid && config.pierce_steps > 0) {
                     pierce_tried = true;
                     // The imbalanced min cut is repaired by a branch-and-bound over lock sets (like the bnb bisection):
                     // boundary vertices of the overweight side are locked to the other terminal and the flow is continued
                     // from the parent node. The gain of a node only shrinks when more vertices are locked, so nodes whose gain
                     // does not beat the best valid cut are dropped; locked sets are deduplicated.
-                    const weight_t min_gain = config->accept_zero_gain ? 0 : 1;
+                    const weight_t min_gain = config.accept_zero_gain ? 0 : 1;
                     const weight_t g_cut = calculate_gain<t_uniform_e_weights>(
                         g, p_manager, d_oracle, is_left, left_id, right_id, left_region, right_region, translation_table, region_marker, region_mark);
                     if (g_cut >= min_gain) {
                         RegionBK &bk = bks[tid];
-                        if (!d_oracle.last_level_pair(left_id, right_id) || !config->use_edge_cut) {
+                        if (!d_oracle.last_level_pair(left_id, right_id) || !config.use_edge_cut) {
                             build_flow_network_with_penalties<t_uniform_e_weights>(
                                 g, d_oracle, p_manager, left_id, right_id, left_region, right_region,
                                 bk, pr_mem, translation_table, region_marker, region_mark, alpha, s_connected, t_connected);
@@ -432,7 +432,7 @@ namespace HeiProMap {
                         weight_t best_gain = min_gain - 1;
                         u64 expanded = 0;
                         std::vector<std::pair<f64, int>> cands;
-                        while (!queue.empty() && expanded < config->pierce_steps) {
+                        while (!queue.empty() && expanded < config.pierce_steps) {
                             PNode nd = std::move(queue.front());
                             queue.pop_front();
                             if (!visited.insert(nd.key).second) continue;
@@ -485,7 +485,7 @@ namespace HeiProMap {
                             });
                             const weight_t batch = std::max<weight_t>(1, over / 2);
                             auto snap = std::make_shared<const RegionBK::Snapshot>(bk.snapshot());
-                            for (size_t c = 0; c < config->pierce_beam && c < cands.size(); ++c) {
+                            for (size_t c = 0; c < config.pierce_beam && c < cands.size(); ++c) {
                                 PNode ch;
                                 ch.snap = snap;
                                 ch.locked = nd.locked;
@@ -508,7 +508,7 @@ namespace HeiProMap {
                     }
                 }
 
-                if (!is_valid && (!config->use_closed_vertex_set || pierce_tried)) {
+                if (!is_valid && (!config.use_closed_vertex_set || pierce_tried)) {
                     if (alpha <= 1.0) break;
                     alpha = std::max(alpha / alpha_modifier, 1.0);
                     continue;
@@ -527,7 +527,7 @@ namespace HeiProMap {
                     bool closure_found = scc_graph.find_best_closure(
                         left_non_region_weight, right_non_region_weight,
                         p_manager.get_lmax(left_id), p_manager.get_lmax(right_id),
-                        avg_weight, config->closed_vertex_sets_repeats, random_engine, is_left_2);
+                        avg_weight, config.closed_vertex_sets_repeats, random_engine, is_left_2);
 
                     if (closure_found) {
                         weight_t mincut_gain = calculate_gain<t_uniform_e_weights>(
@@ -568,7 +568,7 @@ namespace HeiProMap {
                 weight_t gain = calculate_gain<t_uniform_e_weights>(
                     g, p_manager, d_oracle, is_left, left_id, right_id, left_region, right_region, translation_table, region_marker, region_mark);
 
-                if (gain < 0 || (gain == 0 && !config->accept_zero_gain)) {
+                if (gain < 0 || (gain == 0 && !config.accept_zero_gain)) {
                     if (alpha <= 1.0) break;
                     alpha = std::max(alpha / alpha_modifier, 1.0);
                     continue;
@@ -592,7 +592,7 @@ namespace HeiProMap {
                     }
                 }
 
-                if (config->skip_clean_pairs) {
+                if (config.skip_clean_pairs) {
                     auto mark = [&](partition_t a, partition_t b) {
                         if (a != b) pair_dirty[(size_t) std::min(a, b) * m_k + std::max(a, b)] = 1;
                     };
@@ -643,7 +643,7 @@ namespace HeiProMap {
                 weight_t w = t_uniform_v_weights ? 1 : g.v_weight(u);
 
                 // the first boundary.size() queue entries are the pair boundary
-                const bool force_include = config->always_include_boundary && queue_idx <= boundary.size();
+                const bool force_include = config.always_include_boundary && queue_idx <= boundary.size();
                 if (!force_include && curr_weight + w > max_weight) continue;
                 curr_weight += w;
                 region.push_back(u);

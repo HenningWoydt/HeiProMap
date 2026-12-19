@@ -41,7 +41,6 @@
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/quotient_graph.h"
-#include "../datastructures/block_conn.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "kaffpa_partitioner.h"
 #include "greedy_partitioner.h"
@@ -451,8 +450,6 @@ namespace HeiProMap {
             bv_manager.build_from_graph(g, pm, 1);
 
             // the simple refiners work without the quotient graph and the block connectivity; they only fill the interface
-            QuotientGraph q_graph;
-            BlockConn block_conn;
 
             // the rebalancer reads the per-block limits from the partition manager
             const weight_t lmax = std::ceil((1.0 + imbalance) * ((f64) g.g_weight / (f64) k));
@@ -462,12 +459,12 @@ namespace HeiProMap {
 
             Rebalancer rebalancer;
             rebalancer.initialize(g.n, g.m, k, 1, seed);
-            rebalancer.rebalance<false, false>(g, pm, bv_manager, q_graph, d_oracle, block_conn);
+            rebalancer.rebalance(g, pm, bv_manager, d_oracle);
 
             if (config.label_propagation_config.enabled) {
                 LabelPropagationRefinement<false> lp_refine;
                 lp_refine.initialize(g.n, g.m, k, 1, seed, to_refiner_config(config.label_propagation_config));
-                lp_refine.refine(g, d_oracle, bv_manager, pm, q_graph, block_conn);
+                lp_refine.refine(g, d_oracle, bv_manager, pm);
             }
 
             if (config.quotient_graph_refinement_config.enabled) {

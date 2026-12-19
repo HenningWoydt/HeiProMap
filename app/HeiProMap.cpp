@@ -86,7 +86,7 @@ int main(const int argc, char *argv[]) {
 
     if (ac.use_binary_oracle()) {
         if (ac.k >= 1024) {
-            HeiProMap::HeiProMapSolver<HeiProMap::BinaryDistanceOracle, true, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+            HeiProMap::HeiProMapSolver<HeiProMap::BinaryDistanceOracle, true> solver(std::move(g), ac);
             partition = solver.solve();
         } else {
             HeiProMap::HeiProMapSolver<HeiProMap::BinaryDistanceOracle> solver(std::move(g), ac);
@@ -94,7 +94,7 @@ int main(const int argc, char *argv[]) {
         }
     } else {
         if (ac.k >= 1024) {
-            HeiProMap::HeiProMapSolver<HeiProMap::DistanceOracle, true, HeiProMap::LargeQuotientGraph> solver(std::move(g), ac);
+            HeiProMap::HeiProMapSolver<HeiProMap::DistanceOracle, true> solver(std::move(g), ac);
             partition = solver.solve();
         } else {
             HeiProMap::HeiProMapSolver<HeiProMap::DistanceOracle> solver(std::move(g), ac);

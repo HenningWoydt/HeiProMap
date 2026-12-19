@@ -107,8 +107,6 @@ namespace HeiProMap {
         s.force_parallel_alg = c.force_parallel_alg;
         s.use_edge_cut = c.use_edge_cut;
         // no quotient graph / block connectivity datastructures
-        s.enable_q_graph = false;
-        s.enable_block_conn = false;
         return s;
     }
 

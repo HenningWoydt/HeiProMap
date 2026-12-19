@@ -34,7 +34,6 @@
 #include <omp.h>
 
 #include "../definitions.h"
-#include "../datastructures/block_conn.h"
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/csr_graph.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
@@ -59,13 +58,10 @@ namespace HeiProMap {
         bool force_parallel_alg = false;
         bool use_edge_cut = true;
         bool use_active_scheduling = true;
-        bool use_static_matchings = true;
 
         u64 max_matching_rounds = 512*512;
         u64 min_matching_threshold = 8;
 
-        bool enable_q_graph = true;
-        bool enable_block_conn = true;
     };
 
     template<bool LARGE_K>
@@ -217,45 +213,39 @@ namespace HeiProMap {
             block_adjacency.initialize(m_k, m_threads, pool);
         }
 
-        template<typename DistanceOracleT, typename QGraphT>
+        template<typename DistanceOracleT>
         void refine(graph_t &g,
                     DistanceOracleT &d_oracle,
                     bv_manager_t &bv_manager,
-                    p_manager_t &p_manager,
-                    QGraphT &q_graph,
-                    block_conn_t &block_conn) {
+                    p_manager_t &p_manager) {
             if (g.uniform_v_weights && g.uniform_e_weights) {
-                refine_impl<true, true>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl<true, true>(g, d_oracle, bv_manager, p_manager);
             } else if (g.uniform_v_weights) {
-                refine_impl<true, false>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl<true, false>(g, d_oracle, bv_manager, p_manager);
             } else if (g.uniform_e_weights) {
-                refine_impl<false, true>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl<false, true>(g, d_oracle, bv_manager, p_manager);
             } else {
-                refine_impl<false, false>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl<false, false>(g, d_oracle, bv_manager, p_manager);
             }
         }
 
-        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT, typename QGraphT>
+        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT>
         void refine_impl(graph_t &g,
                          DistanceOracleT &d_oracle,
                          bv_manager_t &bv_manager,
-                         p_manager_t &p_manager,
-                         QGraphT &q_graph,
-                         block_conn_t &block_conn) {
+                         p_manager_t &p_manager) {
             if (config.force_parallel_alg || m_threads > 1) {
-                refine_impl_parallel<t_uniform_v_weights, t_uniform_e_weights>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl_parallel<t_uniform_v_weights, t_uniform_e_weights>(g, d_oracle, bv_manager, p_manager);
             } else {
-                refine_impl_serial<t_uniform_v_weights, t_uniform_e_weights>(g, d_oracle, bv_manager, p_manager, q_graph, block_conn);
+                refine_impl_serial<t_uniform_v_weights, t_uniform_e_weights>(g, d_oracle, bv_manager, p_manager);
             }
         }
 
-        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT, typename QGraphT>
+        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT>
         void refine_impl_parallel(graph_t &g,
                                   DistanceOracleT &d_oracle,
                                   bv_manager_t &bv_manager,
-                                  p_manager_t &p_manager,
-                                  QGraphT &q_graph,
-                                  block_conn_t &block_conn) {
+                                  p_manager_t &p_manager) {
             active_block_scheduling.reset(m_k);
 
             std::vector<std::vector<std::pair<partition_t, partition_t> > > static_matchings;
@@ -271,151 +261,73 @@ namespace HeiProMap {
                 d1_matcher.reset_used_edges();
                 bool positive_move_occurred = false;
 
-                if (config.use_static_matchings) {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "matching");
-                    d1_matcher.compute_static_matchings(block_adjacency, p_manager, active_block_scheduling.active_this_round, static_matchings, config.max_matching_rounds, config.min_matching_threshold);
+                HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "matching");
+                d1_matcher.compute_static_matchings(block_adjacency, p_manager, active_block_scheduling.active_this_round, static_matchings, config.max_matching_rounds, config.min_matching_threshold);
 
-                    if (static_matchings.empty()) {
-                        break;
+                if (static_matchings.empty()) {
+                    break;
+                }
+
+                for (size_t i = 0; i < static_matchings.size(); ++i) {
+                    matching.assign(static_matchings[i].begin(), static_matchings[i].end());
+
+                    if (matching.empty()) {
+                        continue;
                     }
 
-                    for (size_t i = 0; i < static_matchings.size(); ++i) {
-                        matching.assign(static_matchings[i].begin(), static_matchings[i].end());
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "process");
 
-                        if (matching.empty()) {
-                            continue;
-                        }
+                    #pragma omp parallel for num_threads(m_threads) schedule(dynamic)
+                    for (size_t j = 0; j < matching.size(); ++j) {
+                        const partition_t A = matching[j].first;
+                        const partition_t B = matching[j].second;
 
-                        HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "process");
+                        const u64 tid = omp_get_thread_num();
+                        RandomEngine &rng = rnd_engines[tid];
 
-                        #pragma omp parallel for num_threads(m_threads) schedule(dynamic)
-                        for (size_t j = 0; j < matching.size(); ++j) {
-                            const partition_t A = matching[j].first;
-                            const partition_t B = matching[j].second;
+                        const size_t size_A = bv_manager.size(A);
+                        const size_t size_B = bv_manager.size(B);
+                        auto &local_boundary = thread_local_boundary[tid];
+                        local_boundary.clear();
+                        local_boundary.insert(local_boundary.end(), bv_manager.boundary(A).begin(), bv_manager.boundary(A).end());
+                        local_boundary.insert(local_boundary.end(), bv_manager.boundary(B).begin(), bv_manager.boundary(B).end());
 
-                            const u64 tid = omp_get_thread_num();
-                            RandomEngine &rng = rnd_engines[tid];
+                        const bool last_level_pair = config.use_edge_cut && d_oracle.last_level_pair(A, B);
+                        bool moved_in_pair = false;
 
-                            const size_t size_A = bv_manager.size(A);
-                            const size_t size_B = bv_manager.size(B);
-                            auto &local_boundary = thread_local_boundary[tid];
-                            local_boundary.clear();
-                            local_boundary.insert(local_boundary.end(), bv_manager.boundary(A).begin(), bv_manager.boundary(A).end());
-                            local_boundary.insert(local_boundary.end(), bv_manager.boundary(B).begin(), bv_manager.boundary(B).end());
+                        for (const vertex_t u: local_boundary) {
+                            const partition_t u_id = p_manager[u];
+                            if (u_id != A && u_id != B) { continue; }
 
-                            const bool last_level_pair = config.use_edge_cut && d_oracle.last_level_pair(A, B);
-                            bool moved_in_pair = false;
+                            const partition_t target_id = (u_id == A) ? B : A;
+                            if (!may_border(u, target_id)) { continue; }
+                            const weight_t u_weight = t_uniform_v_weights ? 1 : g.v_weight(u);
 
-                            for (const vertex_t u: local_boundary) {
-                                const partition_t u_id = p_manager[u];
-                                if (u_id != A && u_id != B) { continue; }
+                            if (p_manager.get_bweight(target_id) + u_weight > p_manager.lmax[target_id]) { continue; }
 
-                                const partition_t target_id = (u_id == A) ? B : A;
-                                if (!may_border(u, target_id)) { continue; }
-                                const weight_t u_weight = t_uniform_v_weights ? 1 : g.v_weight(u);
-
-                                if (p_manager.get_bweight(target_id) + u_weight > p_manager.lmax[target_id]) { continue; }
-
-                                weight_t qap_delta;
-                                if (last_level_pair) {
-                                    qap_delta = compute_edge_cut_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager);
-                                } else {
-                                    qap_delta = compute_qap_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager, d_oracle);
-                                }
-
-                                if (qap_delta > 0 || (qap_delta == 0 && rng.get_f32() < 0.5f)) {
-                                    apply_move(g, bv_manager, p_manager, u, u_weight, u_id, target_id);
-                                    mark_moved(g, u, target_id);
-                                    if (qap_delta > 0) {
-                                        moved_in_pair = true;
-                                    }
-                                }
+                            weight_t qap_delta;
+                            if (last_level_pair) {
+                                qap_delta = compute_edge_cut_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager);
+                            } else {
+                                qap_delta = compute_qap_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager, d_oracle);
                             }
 
-                            if (moved_in_pair) {
-                                if (config.use_active_scheduling) {
-                                    active_block_scheduling.activate(A, B);
+                            if (qap_delta > 0 || (qap_delta == 0 && rng.get_f32() < 0.5f)) {
+                                apply_move(g, bv_manager, p_manager, u, u_weight, u_id, target_id);
+                                mark_moved(g, u, target_id);
+                                if (qap_delta > 0) {
+                                    moved_in_pair = true;
                                 }
-                                #pragma omp atomic write
-                                positive_move_occurred = true;
-                            }
-                        }
-                    }
-                } else {
-                    std::vector<std::pair<partition_t, partition_t> > dyn_matching;
-
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "matching");
-                    d1_matcher.find_matching(q_graph, p_manager, active_block_scheduling.active_this_round, dyn_matching);
-
-                    if (dyn_matching.empty()) {
-                        break;
-                    }
-
-                    bool found_matching = true;
-                    while (found_matching) {
-                        HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "process");
-
-                        #pragma omp parallel for num_threads(m_threads) schedule(dynamic)
-                        for (size_t i = 0; i < dyn_matching.size(); ++i) {
-                            const partition_t A = dyn_matching[i].first;
-                            const partition_t B = dyn_matching[i].second;
-
-                            const u64 tid = omp_get_thread_num();
-                            RandomEngine &rng = rnd_engines[tid];
-
-                            const size_t size_A = bv_manager.size(A);
-                            const size_t size_B = bv_manager.size(B);
-                            auto &local_boundary = thread_local_boundary[tid];
-                            local_boundary.clear();
-                            local_boundary.insert(local_boundary.end(), bv_manager.boundary(A).begin(), bv_manager.boundary(A).end());
-                            local_boundary.insert(local_boundary.end(), bv_manager.boundary(B).begin(), bv_manager.boundary(B).end());
-
-                            const bool last_level_pair = config.use_edge_cut && d_oracle.last_level_pair(A, B);
-                            bool moved_in_pair = false;
-
-                            for (const vertex_t u: local_boundary) {
-                                const partition_t u_id = p_manager[u];
-                                if (u_id != A && u_id != B) { continue; }
-
-                                const partition_t target_id = (u_id == A) ? B : A;
-                                if (!may_border(u, target_id)) { continue; }
-                                const weight_t u_weight = t_uniform_v_weights ? 1 : g.v_weight(u);
-
-                                if (p_manager.get_bweight(target_id) + u_weight > p_manager.lmax[target_id]) { continue; }
-
-                                weight_t qap_delta;
-                                if (last_level_pair) {
-                                    qap_delta = compute_edge_cut_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager);
-                                } else {
-                                    qap_delta = compute_qap_delta<t_uniform_e_weights>(g, u, u_id, target_id, p_manager, d_oracle);
-                                }
-
-                                if (qap_delta > 0 || (qap_delta == 0 && rng.get_f32() < 0.5f)) {
-                                    apply_move(g, bv_manager, p_manager, u, u_weight, u_id, target_id);
-                                    mark_moved(g, u, target_id);
-                                    if (qap_delta > 0) {
-                                        moved_in_pair = true;
-                                    }
-                                }
-                            }
-
-                            if (moved_in_pair) {
-                                if (config.use_active_scheduling) {
-                                    active_block_scheduling.activate(A, B);
-                                }
-                                #pragma omp atomic write
-                                positive_move_occurred = true;
                             }
                         }
 
-                        if constexpr (LARGE_K) {
-                            if (dyn_matching.size() < config.min_matching_threshold) {
-                                break;
+                        if (moved_in_pair) {
+                            if (config.use_active_scheduling) {
+                                active_block_scheduling.activate(A, B);
                             }
+                            #pragma omp atomic write
+                            positive_move_occurred = true;
                         }
-
-                        HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "matching");
-                        found_matching = d1_matcher.find_matching(block_adjacency, p_manager, active_block_scheduling.active_this_round, dyn_matching);
                     }
                 }
 
@@ -427,23 +339,13 @@ namespace HeiProMap {
                     active_block_scheduling.next_round();
                 }
             }
-
-            HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "recompute_final");
-            if (config.enable_q_graph) {
-                q_graph.compute_from_scratch(g, p_manager, bv_manager, m_threads);
-            }
-            if (config.enable_block_conn) {
-                block_conn.compute_from_scratch(g, p_manager, m_threads);
-            }
         }
 
-        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT, typename QGraphT>
+        template<bool t_uniform_v_weights, bool t_uniform_e_weights, typename DistanceOracleT>
         void refine_impl_serial(graph_t &g,
                                 DistanceOracleT &d_oracle,
                                 bv_manager_t &bv_manager,
-                                p_manager_t &p_manager,
-                                QGraphT &q_graph,
-                                block_conn_t &block_conn) {
+                                p_manager_t &p_manager) {
             RandomEngine &random_engine = rnd_engines[0];
 
             bool positive_move_occurred = true;
@@ -505,14 +407,6 @@ namespace HeiProMap {
                         positive_move_occurred |= (best_qap_delta > 0);
                     }
                 }
-            }
-
-            HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "recompute_final");
-            if (config.enable_q_graph) {
-                q_graph.compute_from_scratch(g, p_manager, bv_manager, m_threads);
-            }
-            if (config.enable_block_conn) {
-                block_conn.compute_from_scratch(g, p_manager, m_threads);
             }
         }
     };

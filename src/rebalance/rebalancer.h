@@ -36,8 +36,6 @@
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
-#include "../datastructures/quotient_graph.h"
-#include "../datastructures/block_conn.h"
 #include "../utility/random_engine.h"
 #include "../utility/qap.h"
 #include "../utility/indexed_max_heap.h"
@@ -111,75 +109,28 @@ namespace HeiProMap {
             random_engine = RandomEngine(seed);
         }
 
-        template<bool t_enable_q_graph, bool t_enable_block_conn, typename DistanceOracleT, typename QuotientGraphT>
+        template<typename DistanceOracleT>
         void rebalance(const graph_t &g,
                        p_manager_t &p_manager,
                        bv_manager_t &bv_manager,
-                       QuotientGraphT &q_graph,
-                       DistanceOracleT &d_oracle,
-                       block_conn_t &block_conn) {
-            rebalance_loop<t_enable_q_graph, t_enable_block_conn>(g, p_manager, bv_manager, q_graph, d_oracle, block_conn, false);
-            resolve_residual_overloads<t_enable_q_graph, t_enable_block_conn>(g, p_manager, bv_manager, q_graph, d_oracle, block_conn);
+                       DistanceOracleT &d_oracle) {
+            rebalance_loop(g, p_manager, bv_manager, d_oracle, false);
+            resolve_residual_overloads(g, p_manager, bv_manager, d_oracle);
         }
 
-        template<bool t_enable_q_graph, bool t_enable_block_conn, typename DistanceOracleT, typename QuotientGraphT>
+        template<typename DistanceOracleT>
         void rebalance_last_layer(const graph_t &g,
                                   p_manager_t &p_manager,
                                   bv_manager_t &bv_manager,
-                                  QuotientGraphT &q_graph,
-                                  DistanceOracleT &d_oracle,
-                                  block_conn_t &block_conn) {
-            rebalance<t_enable_q_graph, t_enable_block_conn>(g, p_manager, bv_manager, q_graph, d_oracle, block_conn);
-            rebalance_loop<t_enable_q_graph, t_enable_block_conn>(g, p_manager, bv_manager, q_graph, d_oracle, block_conn, true);
+                                  DistanceOracleT &d_oracle) {
+            rebalance(g, p_manager, bv_manager, d_oracle);
+            rebalance_loop(g, p_manager, bv_manager, d_oracle, true);
         }
 
     private:
         // =====================================================================
         // Move computation
         // =====================================================================
-
-        template<typename DistanceOracleT, typename QuotientGraphT>
-        RebalancerMove get_best_move(vertex_t u,
-                                     const graph_t &g,
-                                     const p_manager_t &p_manager,
-                                     [[maybe_unused]] const QuotientGraphT &q_graph,
-                                     const DistanceOracleT &d_oracle,
-                                     const block_conn_t &block_conn,
-                                     const u64 state_id) const {
-            RebalancerMove move(u, m_k, -std::numeric_limits<weight_t>::max(), state_id);
-
-            partition_t u_id = p_manager[u];
-            weight_t u_weight = g.v_weight(u);
-
-            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                const vertex_t v = g.edges_v[j];
-
-                partition_t v_id = p_manager[v];
-                if (p_manager.get_bweight(v_id) + u_weight > p_manager.get_lmax(v_id)) { continue; }
-
-                weight_t qap_delta = get_u_qap_delta(g, u, u_id, v_id, p_manager, d_oracle, block_conn);
-                if (qap_delta > move.best_qap || (qap_delta == move.best_qap && p_manager.get_bweight(v_id) < p_manager.get_bweight(move.best_id))) {
-                    move.best_qap = qap_delta;
-                    move.best_id = v_id;
-                }
-            }
-
-            if (move.best_id != m_k) { return move; }
-
-            for (partition_t v_id = 0; v_id < m_k; ++v_id) {
-                if (v_id == u_id) { continue; }
-                if (p_manager.get_bweight(v_id) + u_weight > p_manager.get_lmax(v_id)) { continue; }
-                if (!p_manager.is_active(v_id)) { continue; }
-
-                weight_t qap_delta = get_u_qap_delta(g, u, u_id, v_id, p_manager, d_oracle, block_conn);
-                if (qap_delta > move.best_qap || (qap_delta == move.best_qap && p_manager.get_bweight(v_id) < p_manager.get_bweight(move.best_id))) {
-                    move.best_qap = qap_delta;
-                    move.best_id = v_id;
-                }
-            }
-
-            return move;
-        }
 
         template<typename DistanceOracleT>
         RebalancerMove get_local_best_move(vertex_t u,
@@ -212,13 +163,11 @@ namespace HeiProMap {
         // Core rebalance loop (shared by rebalance and rebalance_last_layer)
         // =====================================================================
 
-        template<bool t_enable_q_graph, bool t_enable_block_conn, typename DistanceOracleT, typename QuotientGraphT>
+        template<typename DistanceOracleT>
         void rebalance_loop(const graph_t &g,
                             p_manager_t &p_manager,
                             bv_manager_t &bv_manager,
-                            QuotientGraphT &q_graph,
                             DistanceOracleT &d_oracle,
-                            block_conn_t &block_conn,
                             const bool last_layer) {
             const char *tag = last_layer ? "LL-Rebalancer" : "Rebalancer";
             HEIPROMAP_PROFILE_SCOPE("rebalance", tag, "allocate");
@@ -240,9 +189,6 @@ namespace HeiProMap {
             state_ids.initialize(g.n, 0);
 
             auto compute_move = [&](vertex_t u, u64 sid) -> RebalancerMove {
-                if (last_layer && t_enable_block_conn) {
-                    return get_best_move(u, g, p_manager, q_graph, d_oracle, block_conn, sid);
-                }
                 return get_local_best_move(u, g, p_manager, d_oracle, sid);
             };
 
@@ -333,8 +279,6 @@ namespace HeiProMap {
                     }
 
                     bv_manager.move(g, p_manager, u, u_id, best_id);
-                    if constexpr (t_enable_q_graph) { q_graph.move(g, p_manager, u, u_id, best_id); }
-                    if constexpr (t_enable_block_conn) { block_conn.move(g, u, u_id, best_id); }
                     p_manager.move(u, u_weight, u_id, best_id);
                     move_made = true;
 
@@ -358,13 +302,11 @@ namespace HeiProMap {
         // Residual overload resolution
         // =====================================================================
 
-        template<bool t_enable_q_graph, bool t_enable_block_conn, typename DistanceOracleT, typename QuotientGraphT>
+        template<typename DistanceOracleT>
         void resolve_residual_overloads(const graph_t &g,
                                         p_manager_t &p_manager,
                                         bv_manager_t &bv_manager,
-                                        QuotientGraphT &q_graph,
-                                        DistanceOracleT &d_oracle,
-                                        block_conn_t &block_conn) {
+                                        DistanceOracleT &d_oracle) {
             HEIPROMAP_PROFILE_SCOPE("rebalance", "Rebalancer", "resolve_residual");
 
             std::vector<vertex_t> candidates;
@@ -418,8 +360,6 @@ namespace HeiProMap {
                 if (best_id == m_k) continue;
 
                 bv_manager.move(g, p_manager, u, u_id, best_id);
-                if constexpr (t_enable_q_graph) { q_graph.move(g, p_manager, u, u_id, best_id); }
-                if constexpr (t_enable_block_conn) { block_conn.move(g, u, u_id, best_id); }
                 p_manager.move(u, u_w, u_id, best_id);
             }
         }
@@ -428,13 +368,11 @@ namespace HeiProMap {
         // Empty block filling
         // =====================================================================
 
-        template<bool t_enable_q_graph, bool t_enable_block_conn, typename DistanceOracleT, typename QuotientGraphT>
+        template<typename DistanceOracleT>
         void fill_empty_blocks(const graph_t &g,
                                p_manager_t &p_manager,
                                bv_manager_t &bv_manager,
-                               QuotientGraphT &q_graph,
                                DistanceOracleT &d_oracle,
-                               block_conn_t &block_conn,
                                f64 imbalance) {
             HEIPROMAP_PROFILE_SCOPE("rebalance", "Rebalancer", "fill_empty_blocks");
 
@@ -466,12 +404,7 @@ namespace HeiProMap {
 
                     for (partition_t move_id: blocks_to_fill) {
                         if (p_manager.get_bweight(move_id) + u_w <= lmax) {
-                            weight_t qap;
-                            if constexpr (t_enable_block_conn) {
-                                qap = get_u_qap_delta(g, u, id, move_id, p_manager, d_oracle, block_conn);
-                            } else {
-                                qap = get_u_qap_delta(g, u, id, move_id, p_manager, d_oracle);
-                            }
+                            const weight_t qap = get_u_qap_delta(g, u, id, move_id, p_manager, d_oracle);
 
                             if (qap > best_qap) {
                                 best_qap = qap;
@@ -499,8 +432,6 @@ namespace HeiProMap {
                 if (p_manager.get_bweight(new_id) + u_w > lmax) { continue; }
 
                 bv_manager.move(g, p_manager, u, u_id, new_id);
-                if constexpr (t_enable_q_graph) { q_graph.move(g, p_manager, u, u_id, new_id); }
-                if constexpr (t_enable_block_conn) { block_conn.move(g, u, u_id, new_id); }
                 p_manager.move(u, u_w, u_id, new_id);
 
                 if (p_manager.get_bweight(new_id) >= fill_value) {
@@ -522,12 +453,7 @@ namespace HeiProMap {
                     for (partition_t move_id: blocks_to_fill) {
                         if (blocks_to_fill_lookup[move_id] == false) { continue; }
                         if (p_manager.get_bweight(move_id) + v_w <= lmax) {
-                            weight_t qap;
-                            if constexpr (t_enable_block_conn) {
-                                qap = get_u_qap_delta(g, v, v_id, move_id, p_manager, d_oracle, block_conn);
-                            } else {
-                                qap = get_u_qap_delta(g, v, v_id, move_id, p_manager, d_oracle);
-                            }
+                            const weight_t qap = get_u_qap_delta(g, v, v_id, move_id, p_manager, d_oracle);
 
                             if (qap > best_qap) {
                                 best_qap = qap;
