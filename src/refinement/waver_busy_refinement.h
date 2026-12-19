@@ -43,6 +43,13 @@ namespace HeiProMap {
         bool verbose = false;
     };
 
+    // Orders blocks by their load, highest first.
+    struct WaverBusyLoadOrder {
+        const std::vector<f64> &loads;
+
+        bool operator()(const partition_t x, const partition_t y) const { return loads[x] > loads[y]; }
+    };
+
     // Busy-PE refinement: the makespan follows the busiest engine, not the total number of messages.
     //
     // The load of a block is what its engine handles: for each message it exchanges, alpha_end plus beta_end times the
@@ -87,6 +94,15 @@ namespace HeiProMap {
                 std::vector<partition_t> affected;
             };
 
+            // Adds val to the load change of blk in deltas (a new entry if blk has none yet).
+            static void add_load_delta(std::vector<std::pair<partition_t, f64> > &deltas, const partition_t blk,
+                                       const f64 val) {
+                for (auto &p : deltas) {
+                    if (p.first == blk) { p.second += val; return; }
+                }
+                deltas.emplace_back(blk, val);
+            }
+
             // Read-only exact evaluation of moving sorted `group` from `a` to `c` (requires !tracker.has_region_tracking()).
             bool eval_exact_readonly(const partition_t a,
                                      const partition_t c,
@@ -100,12 +116,6 @@ namespace HeiProMap {
                                      f64 &before_out,
                                      f64 &after_out) const {
                 deltas.clear();
-                auto add_delta = [&](const partition_t blk, const f64 val) {
-                    for (auto &p : deltas) {
-                        if (p.first == blk) { p.second += val; return; }
-                    }
-                    deltas.emplace_back(blk, val);
-                };
 
                 const auto &W = tracker.weights();
 
@@ -117,36 +127,36 @@ namespace HeiProMap {
                         dw_to_c = dw;
                     } else {
                         if (quotient.weight_const(a, d) == dw) {
-                            add_delta(a, -W.message);
-                            add_delta(d, -W.message);
+                            add_load_delta(deltas, a, -W.message);
+                            add_load_delta(deltas, d, -W.message);
                         }
                         if (quotient.weight_const(c, d) == 0) {
-                            add_delta(c, W.message);
-                            add_delta(d, W.message);
+                            add_load_delta(deltas, c, W.message);
+                            add_load_delta(deltas, d, W.message);
                         }
                     }
                 }
                 const weight_t new_w_ac = w_ac - dw_to_c + weight_to_own;
                 if (w_ac > 0 && new_w_ac == 0) {
-                    add_delta(a, -W.message);
-                    add_delta(c, -W.message);
+                    add_load_delta(deltas, a, -W.message);
+                    add_load_delta(deltas, c, -W.message);
                 } else if (w_ac == 0 && new_w_ac > 0) {
-                    add_delta(a, W.message);
-                    add_delta(c, W.message);
+                    add_load_delta(deltas, a, W.message);
+                    add_load_delta(deltas, c, W.message);
                 }
 
                 // 2. Internal edges inside G
                 if (e_in_G > 0) {
-                    add_delta(a, -W.local_nnz * static_cast<f64>(e_in_G));
-                    add_delta(c, W.local_nnz * static_cast<f64>(e_in_G));
+                    add_load_delta(deltas, a, -W.local_nnz * static_cast<f64>(e_in_G));
+                    add_load_delta(deltas, c, W.local_nnz * static_cast<f64>(e_in_G));
                 }
 
                 // 3. Vertices in G: old vs new foreign blocks
                 for (const vertex_t u : group) {
                     for (const auto &[blk, cnt] : tracker.connections(u)) {
                         if (blk != a) {
-                            add_delta(a, -W.send_value);
-                            add_delta(blk, -W.receive_value);
+                            add_load_delta(deltas, a, -W.send_value);
+                            add_load_delta(deltas, blk, -W.receive_value);
                         }
                     }
                     new_blks.clear();
@@ -158,8 +168,8 @@ namespace HeiProMap {
                     std::sort(new_blks.begin(), new_blks.end());
                     new_blks.erase(std::unique(new_blks.begin(), new_blks.end()), new_blks.end());
                     for (const partition_t blk : new_blks) {
-                        add_delta(c, W.send_value);
-                        add_delta(blk, W.receive_value);
+                        add_load_delta(deltas, c, W.send_value);
+                        add_load_delta(deltas, blk, W.receive_value);
                     }
                 }
 
@@ -167,19 +177,19 @@ namespace HeiProMap {
                 for (const auto &[v, cnt] : ext_nb) {
                     const partition_t b = pm[v];
                     if (b == a) {
-                        add_delta(a, -W.local_nnz * 2.0 * static_cast<f64>(cnt));
+                        add_load_delta(deltas, a, -W.local_nnz * 2.0 * static_cast<f64>(cnt));
                     } else if (b == c) {
-                        add_delta(c, W.local_nnz * 2.0 * static_cast<f64>(cnt));
+                        add_load_delta(deltas, c, W.local_nnz * 2.0 * static_cast<f64>(cnt));
                     }
                     const uint32_t old_a = tracker.edges_to(v, a);
                     const uint32_t old_c = tracker.edges_to(v, c);
                     if (b != a && old_a > 0 && old_a == cnt) {
-                        add_delta(b, -W.send_value);
-                        add_delta(a, -W.receive_value);
+                        add_load_delta(deltas, b, -W.send_value);
+                        add_load_delta(deltas, a, -W.receive_value);
                     }
                     if (b != c && old_c == 0 && cnt > 0) {
-                        add_delta(b, W.send_value);
-                        add_delta(c, W.receive_value);
+                        add_load_delta(deltas, b, W.send_value);
+                        add_load_delta(deltas, c, W.receive_value);
                     }
                 }
 
@@ -210,7 +220,7 @@ namespace HeiProMap {
                     for (partition_t x = 0; x < k; ++x) { order[x] = x; }
                     const size_t top = std::max<size_t>(1, static_cast<size_t>(busy.top_fraction * static_cast<f64>(k)));
                     std::partial_sort(order.begin(), order.begin() + std::min(top, order.size()), order.end(),
-                                      [&](const partition_t x, const partition_t y) { return loads[x] > loads[y]; });
+                                      WaverBusyLoadOrder{loads});
                     order.resize(std::min(top, order.size()));
                     const f64 threshold = loads[order.back()];
                     const f64 max_before = loads[order.front()];
@@ -458,6 +468,14 @@ namespace HeiProMap {
                 return c;
             }
 
+            // Undoes the moves in reverse order.
+            void undo_moves(const std::vector<typename Base::Move> &moves) {
+                for (size_t i = moves.size(); i-- > 0;) {
+                    typename Base::Move copy = moves[i];
+                    undo(copy);
+                }
+            }
+
             // Moves the group of a to the full block c, which then gives one of its own groups back (to a block with
             // room, often a itself), and keeps both moves if the loads of the blocks they touch go down (sum of the
             // loads to the power). Otherwise everything is restored. Returns whether the moves were kept.
@@ -473,14 +491,8 @@ namespace HeiProMap {
                     ok = eject(c, true, moves, total, received) && pm.bweights[received] <= pm.get_lmax(received);
                 }
                 for (const auto &m: moves) { for (const vertex_t u: m.group) { locked[u] = 0; } }
-                const auto restore = [&]() {
-                    for (size_t i = moves.size(); i-- > 0;) {
-                        typename Base::Move copy = moves[i];
-                        undo(copy);
-                    }
-                };
                 if (!ok) {
-                    restore();
+                    undo_moves(moves);
                     return false;
                 }
                 // the blocks the moves touch: where the groups were and are, and the blocks of their neighbors
@@ -499,7 +511,7 @@ namespace HeiProMap {
                 touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
                 const f64 after = cost(touched);
                 for (size_t i = moves.size(); i-- > 0;) { for (const vertex_t u: moves[i].group) { tracker.move(u, moves[i].to, moves[i].from); } }
-                restore();
+                undo_moves(moves);
                 const f64 before = cost(touched);
                 if (!(before - after > busy.min_gain * before)) { return false; }
                 // keep: make the moves again
