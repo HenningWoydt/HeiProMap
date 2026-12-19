@@ -7,7 +7,7 @@ temporary mappings) go to `build/refactor/`.
 |---|---|
 | `refactor_check.py --check` | Runs 4 cases with `--trace-hash 1` and compares metrics and trace hash with `refactor_ref.json`. `--save` writes a new reference (only from a commit known to be good). |
 | `first_diff.py <ref.trace> <cur.trace>` | The first differing trace line of a case that differs. |
-| `ab.py <total\|message\|chain> <bin_a> <bin_b> [runs] [cases...]` | A/B timing of two binaries, alternating runs, medians. `message`/`chain` sum the refiner's own time. |
+| `ab.py <total\|message\|chain\|profile:<Name>> <bin_a> <bin_b> [runs] [cases...]` | A/B timing of two binaries, alternating runs, medians. `message`/`chain` sum the refiner's own time; `profile:WaverScatterRefinement` reads any refiner's time from the profiler table. |
 | `chain_phases.py <bin>... <runs>` | Phase 1 and phase 2 time of chain refinement on scale_free_ba_16k. |
 | `perf_counters.py <bin>... <runs>` | Instructions, cycles and branch misses of single-thread runs pinned to one P-core. |
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """A/B timing of two binaries, alternating runs, medians.
 
-usage: ab.py <total|message|chain> <bin_a> <bin_b> [runs] [case names...]
+usage: ab.py <total|message|chain|profile:<Name>> <bin_a> <bin_b> [runs] [case names...]
   total:   solver time of the whole run
+  profile:<Name>: time of the profiler entry [F] <Name>, e.g. profile:WaverScatterRefinement
   message: summed time of the message refinement (--message-verbose 1)
   chain:   summed time of the chain refinement (--chain-verbose 1)
 """
@@ -14,7 +15,7 @@ mode, a, b = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv
 runs = int(sys.argv[4]) if len(sys.argv) > 4 else 5
 names = sys.argv[5:] or ["NACA0015_1T", "scale_free_ba_16k_8T"]
 cases = [c for c in rc.CASES if c[0] in names]
-extra = {"total": [], "message": ["--message-verbose", "1"], "chain": ["--chain-verbose", "1"]}[mode]
+extra = [] if mode.startswith("profile:") else {"total": [], "message": ["--message-verbose", "1"], "chain": ["--chain-verbose", "1"]}[mode]
 
 
 def run(binp, name, graph, topo, threads):
@@ -26,6 +27,10 @@ def run(binp, name, graph, topo, threads):
     out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
     if os.path.exists(part):
         os.remove(part)
+    if mode.startswith("profile:"):
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+        ms = [float(x) for x in re.findall(r"\[F\] " + re.escape(mode[8:]) + r"\s+-\s+([0-9.]+)", plain)]
+        return sum(ms), len(ms)
     if mode == "total":
         return rc.w.parse_waver_output(out).get("solver_time_s") * 1000, 1
     if mode == "message":

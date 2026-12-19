@@ -44,6 +44,7 @@
 
 #include "../definitions.h"
 #include "../utility/profiler.h"
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
 
 namespace HeiProMap {
@@ -73,16 +74,15 @@ namespace HeiProMap {
         using Move = Base::Move;
         using Ext = Base::Ext;
 
-        template<typename DistanceOracleT>
-        class ScatterEngine : public Base::Engine<DistanceOracleT> {
-            using E = Base::Engine<DistanceOracleT>;
+        class ScatterEngine : public Base::Engine<GridDistanceOracle> {
+            using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::blocks_by_degree; using E::quotient; using E::k; using E::epoch; using E::locked;
             using E::collect_group; using E::measure; using E::targets_of;
             using E::delta; using E::apply; using E::finish;
             const WaverScatterRefinementConfiguration &cfg;
 
         public:
-            ScatterEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
+            ScatterEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
                           const WaverScatterRefinementConfiguration &t_cfg,
                           const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                           MemoryPool *t_pool = nullptr)
@@ -126,13 +126,12 @@ namespace HeiProMap {
 
         // Lightweight thread-local worker (~8 KB) for read-only parallel scatter speculation.
         // Replaces 8 full ScatterEngine copies (8 x QuotientRows + 8 x in_group(n) + 8 x locked(n)).
-        template<typename DistanceOracleT>
         class ScatterWorker {
             const graph_t &g;
             const p_manager_t &pm;
             const bv_manager_t &bv;
             const typename Base::Quotient &shared_q;
-            const DistanceOracleT &oracle;
+            const GridDistanceOracle &oracle;
             const WaverScatterRefinementConfiguration &cfg;
             f64 alpha_end, beta_end, alpha_link, beta_link;
 
@@ -264,11 +263,11 @@ namespace HeiProMap {
             }
 
         public:
-            using ScatterPart = typename ScatterEngine<DistanceOracleT>::ScatterPart;
-            using ScatterPlan = typename ScatterEngine<DistanceOracleT>::ScatterPlan;
+            using ScatterPart = ScatterEngine::ScatterPart;
+            using ScatterPlan = ScatterEngine::ScatterPlan;
 
             ScatterWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
-                          const typename Base::Quotient &t_q, const DistanceOracleT &t_oracle,
+                          const typename Base::Quotient &t_q, const GridDistanceOracle &t_oracle,
                           const WaverScatterRefinementConfiguration &t_cfg,
                           const f64 t_ae, const f64 t_be, const f64 t_al, const f64 t_bl)
                 : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), oracle(t_oracle), cfg(t_cfg),
@@ -412,11 +411,10 @@ namespace HeiProMap {
         };
 
     public:
-        template<typename DistanceOracleT>
         static void refine(graph_t &g,
                            p_manager_t &p_manager,
                            bv_manager_t &bv_manager,
-                           const DistanceOracleT &d_oracle,
+                           const GridDistanceOracle &d_oracle,
                            const WaverScatterRefinementConfiguration &config,
                            const f64 alpha_end,
                            const f64 beta_end,
@@ -428,13 +426,13 @@ namespace HeiProMap {
 
             const u32 K = p_manager.get_k();
             {
-            ScatterEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
-                                                  alpha_end, beta_end, alpha_link, beta_link, pool);
+            ScatterEngine engine(g, p_manager, bv_manager, d_oracle, config,
+                                 alpha_end, beta_end, alpha_link, beta_link, pool);
 
             // Build all quotient rows once in parallel; Phase 2 updates them incrementally across rounds.
             engine.get_quotient().build_all_parallel(n_threads);
 
-            using ScatterPlan = typename ScatterEngine<DistanceOracleT>::ScatterPlan;
+            using ScatterPlan = ScatterEngine::ScatterPlan;
 
             std::vector<std::vector<ScatterPlan>> thread_plans(n_threads);
             std::vector<u32> block_touched_stamp(K, 0);
@@ -448,8 +446,8 @@ namespace HeiProMap {
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
-                    ScatterWorker<DistanceOracleT> worker(g, p_manager, bv_manager, engine.get_quotient(),
-                                                          d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
+                    ScatterWorker worker(g, p_manager, bv_manager, engine.get_quotient(),
+                                         d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
                     auto &local_plans = thread_plans[tid];
                     #pragma omp for schedule(dynamic, 64)
                     for (u32 a = 0; a < K; ++a) {
