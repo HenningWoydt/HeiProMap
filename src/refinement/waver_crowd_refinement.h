@@ -37,12 +37,75 @@ namespace HeiProMap {
         bool verbose = false;
     };
 
-    // Orders the messages (mean cover, (a, b)) by mean cover, highest first; ties broken by the message (a, b), since
-    // the gather order depends on the dynamic schedule.
+    // A message (a, b), a < b, with the mean cover inside its box.
+    struct WaverCrowdMessage {
+        f64 mean_cover;
+        partition_t a;
+        partition_t b;
+    };
+
+    // Orders the messages by mean cover, highest first; ties broken by the message (a, b), since the gather order
+    // depends on the dynamic schedule.
     struct WaverCrowdMessageOrder {
-        bool operator()(const std::pair<f64, std::pair<partition_t, partition_t>> &x,
-                        const std::pair<f64, std::pair<partition_t, partition_t>> &y) const {
-            return x.first != y.first ? x.first > y.first : x.second < y.second;
+        bool operator()(const WaverCrowdMessage &x, const WaverCrowdMessage &y) const {
+            if (x.mean_cover != y.mean_cover) { return x.mean_cover > y.mean_cover; }
+            return x.a != y.a ? x.a < y.a : x.b < y.b;
+        }
+    };
+
+    // A crowd move: the sender group of block from towards via moves to block to.
+    struct WaverCrowdCandidate {
+        partition_t from;
+        partition_t to;
+        partition_t via = 0; // the other end of the message the group was taken from; (from, via) is unique
+        weight_t group_weight;
+        int64_t gain; // -best_overlap
+        std::vector<vertex_t> group;
+    };
+
+    // Orders the candidates by gain, highest first. Ties broken by (from, to, via); (from, via) is unique per
+    // candidate, since two messages of one block can lead to the same target with different groups. The candidate
+    // order depends on the dynamic schedule, the greedy commit on the order.
+    struct WaverCrowdCandidateOrder {
+        bool operator()(const WaverCrowdCandidate &x, const WaverCrowdCandidate &y) const {
+            if (x.gain != y.gain) { return x.gain > y.gain; }
+            if (x.from != y.from) { return x.from < y.from; }
+            return x.to != y.to ? x.to < y.to : x.via < y.via;
+        }
+    };
+
+    // The bounding box [x0, x1] x [y0, y1] of a message on the PE grid.
+    struct WaverCrowdBox {
+        int64_t x0, x1, y0, y1;
+    };
+
+    // A box added (sign +1) or removed (sign -1) while a move is priced.
+    struct WaverCrowdAppliedBox {
+        WaverCrowdBox b;
+        int sign;
+    };
+
+    // The change delta of the weight of the block pair (p, q), p < q, in the crowd engine.
+    struct WaverCrowdPairChange {
+        partition_t p, q;
+        weight_t delta;
+    };
+
+    struct WaverCrowdPairChangeOrder {
+        bool operator()(const WaverCrowdPairChange &a, const WaverCrowdPairChange &b) const {
+            return a.p != b.p ? a.p < b.p : a.q < b.q;
+        }
+    };
+
+    // The change delta of the weight of the block pair (p, q), p < q, in a crowd worker.
+    struct WaverCrowdPairDelta {
+        partition_t p, q;
+        int64_t delta;
+    };
+
+    struct WaverCrowdPairDeltaOrder {
+        bool operator()(const WaverCrowdPairDelta &a, const WaverCrowdPairDelta &b) const {
+            return a.p != b.p ? a.p < b.p : a.q < b.q;
         }
     };
 
@@ -65,46 +128,14 @@ namespace HeiProMap {
         using bv_manager_t = BoundaryVertexManager;
         using Base = WaverGroupMoves;
 
-    public:
-        struct CrowdCandidate {
-            partition_t from;
-            partition_t to;
-            partition_t via = 0; // the other end of the message the group was taken from; (from, via) is unique
-            weight_t group_weight;
-            int64_t gain; // -best_overlap
-            std::vector<vertex_t> group;
-        };
-
-        // Orders the candidates by gain, highest first. Ties broken by (from, to, via); (from, via) is unique per
-        // candidate, since two messages of one block can lead to the same target with different groups. The
-        // candidate order depends on the dynamic schedule, the greedy commit on the order.
-        struct CrowdCandidateOrder {
-            bool operator()(const CrowdCandidate &x, const CrowdCandidate &y) const {
-                if (x.gain != y.gain) { return x.gain > y.gain; }
-                if (x.from != y.from) { return x.from < y.from; }
-                return x.to != y.to ? x.to < y.to : x.via < y.via;
-            }
-        };
-
-    private:
         class CrowdEngine : public Base::Engine<GridDistanceOracle> {
             using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::quotient;
             using E::collect_group; using E::measure; using E::apply; using E::targets_of;
 
-            struct PairChange {
-                partition_t p, q;   // p < q
-                weight_t delta;
-            };
-
-            struct PairChangeOrder {
-                bool operator()(const PairChange &a, const PairChange &b) const {
-                    return a.p != b.p ? a.p < b.p : a.q < b.q;
-                }
-            };
-
             // Adds the change d of the pair weight (p, q) to out, with p < q; skips p == q and d == 0.
-            static void add_pair_change(partition_t p, partition_t q, const weight_t d, std::vector<PairChange> &out) {
+            static void add_pair_change(partition_t p, partition_t q, const weight_t d,
+                                        std::vector<WaverCrowdPairChange> &out) {
                 if (p == q || d == 0) { return; }
                 if (p > q) { std::swap(p, q); }
                 out.push_back({p, q, d});
@@ -188,7 +219,7 @@ namespace HeiProMap {
             void set_ext_tracker(WaverRegionLoad *t) { ext_tracker = t; }
 
             // Returns the actual overlap change (< 0 means improvement, so gain = -actual_d)
-            int64_t commit_move(const CrowdCandidate &cand) {
+            int64_t commit_move(const WaverCrowdCandidate &cand) {
                 Base::Candidate group;
                 group.group = cand.group;
                 measure(cand.from, group);
@@ -211,11 +242,7 @@ namespace HeiProMap {
             std::vector<int64_t> cover;
             size_t degree_cap = 0;
 
-            struct Box {
-                int64_t x0, x1, y0, y1;
-            };
-
-            Box box_of(const partition_t p, const partition_t q) const {
+            WaverCrowdBox box_of(const partition_t p, const partition_t q) const {
                 int64_t px, py, qx, qy;
                 grid.xy(p, px, py);
                 grid.xy(q, qx, qy);
@@ -226,7 +253,7 @@ namespace HeiProMap {
 
             // Adds (+1) or removes (-1) the box of a message and returns the change of the sum of squared covers.
             int64_t change_box(const partition_t p, const partition_t q, const int sign) {
-                const Box b = box_of(p, q);
+                const WaverCrowdBox b = box_of(p, q);
                 int64_t d = 0;
                 for (int64_t y = b.y0; y <= b.y1; ++y) {
                     for (int64_t x = b.x0; x <= b.x1; ++x) {
@@ -245,14 +272,14 @@ namespace HeiProMap {
 
             // The change of the pair weights if the group moves from x to c.
             void pair_changes(const partition_t x, const partition_t c, const Base::Candidate &group,
-                              std::vector<PairChange> &out) const {
+                              std::vector<WaverCrowdPairChange> &out) const {
                 out.clear();
                 for (const auto &[d, w]: group.ext) {
                     add_pair_change(x, d, -w, out);
                     if (d != c) { add_pair_change(c, d, w, out); }
                 }
                 add_pair_change(x, c, group.weight_to_own, out);
-                std::sort(out.begin(), out.end(), PairChangeOrder());
+                std::sort(out.begin(), out.end(), WaverCrowdPairChangeOrder());
                 size_t w = 0;
                 for (size_t i = 0; i < out.size(); ++i) {
                     if (w > 0 && out[w - 1].p == out[i].p && out[w - 1].q == out[i].q) {
@@ -269,13 +296,13 @@ namespace HeiProMap {
             // removes or give some block too many neighbors. The grid is left as after the move.
             int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group,
                       std::vector<std::pair<std::pair<partition_t, partition_t>, int>> &applied, bool &ok) {
-                std::vector<PairChange> changes;
+                std::vector<WaverCrowdPairChange> changes;
                 pair_changes(x, c, group, changes);
                 int64_t d_overlap = 0;
                 int appear = 0, vanish = 0;
                 ok = true;
                 std::vector<std::pair<partition_t, int>> degree_change;
-                for (const PairChange &ch: changes) {
+                for (const WaverCrowdPairChange &ch: changes) {
                     const weight_t old_w = quotient.weight(ch.p, ch.q);
                     const weight_t new_w = old_w + ch.delta;
                     if (old_w == 0 && new_w > 0) {
@@ -325,16 +352,6 @@ namespace HeiProMap {
             size_t degree_cap;
             GridIndex grid;
 
-            struct Box { int64_t x0, x1, y0, y1; };
-            struct AppliedBox { Box b; int sign; };
-            struct PairChange { partition_t p, q; int64_t delta; };
-
-            struct PairChangeOrder {
-                bool operator()(const PairChange &a, const PairChange &b) const {
-                    return a.p != b.p ? a.p < b.p : a.q < b.q;
-                }
-            };
-
             // Adds the change d of the pair weight (p, q) to changes, with p < q; skips p == q and d == 0.
             void add_pair_change(partition_t p, partition_t q, const int64_t d) {
                 if (p == q || d == 0) { return; }
@@ -352,25 +369,25 @@ namespace HeiProMap {
             std::vector<vertex_t> grp;
             std::vector<std::pair<partition_t, weight_t>> ext;
             std::vector<partition_t> targets;
-            std::vector<PairChange> changes;
-            std::vector<AppliedBox> applied;
+            std::vector<WaverCrowdPairDelta> changes;
+            std::vector<WaverCrowdAppliedBox> applied;
             std::vector<std::pair<partition_t, int>> degree_change;
 
-            inline Box box_of(const partition_t p, const partition_t q) const {
+            inline WaverCrowdBox box_of(const partition_t p, const partition_t q) const {
                 int64_t px, py, qx, qy;
                 grid.xy(p, px, py);
                 grid.xy(q, qx, qy);
                 return {std::min(px, qx), std::max(px, qx), std::min(py, qy), std::max(py, qy)};
             }
 
-            inline int64_t rect_sum(const Box &b) const {
+            inline int64_t rect_sum(const WaverCrowdBox &b) const {
                 const size_t x0 = static_cast<size_t>(b.x0), x1 = static_cast<size_t>(b.x1 + 1);
                 const size_t y0 = static_cast<size_t>(b.y0), y1 = static_cast<size_t>(b.y1 + 1);
                 return cover_ps[y1 * W1 + x1] - cover_ps[y0 * W1 + x1]
                      - cover_ps[y1 * W1 + x0] + cover_ps[y0 * W1 + x0];
             }
 
-            static inline int64_t intersect_area(const Box &a, const Box &b) {
+            static inline int64_t intersect_area(const WaverCrowdBox &a, const WaverCrowdBox &b) {
                 const int64_t ix0 = std::max(a.x0, b.x0), ix1 = std::min(a.x1, b.x1);
                 if (ix0 > ix1) { return 0; }
                 const int64_t iy0 = std::max(a.y0, b.y0), iy1 = std::min(a.y1, b.y1);
@@ -386,7 +403,7 @@ namespace HeiProMap {
                     if (d != c) { add_pair_change(c, d, static_cast<int64_t>(w)); }
                 }
                 add_pair_change(x, c, static_cast<int64_t>(weight_to_own));
-                std::sort(changes.begin(), changes.end(), PairChangeOrder());
+                std::sort(changes.begin(), changes.end(), WaverCrowdPairDeltaOrder());
                 size_t wr = 0;
                 for (size_t i = 0; i < changes.size(); ++i) {
                     if (wr > 0 && changes[wr - 1].p == changes[i].p && changes[wr - 1].q == changes[i].q) {
@@ -403,7 +420,7 @@ namespace HeiProMap {
                 applied.clear();
                 degree_change.clear();
 
-                for (const PairChange &ch : changes) {
+                for (const WaverCrowdPairDelta &ch : changes) {
                     const int64_t old_w = static_cast<int64_t>(shared_q.weight_const(ch.p, ch.q));
                     const int64_t new_w = old_w + ch.delta;
                     int sign = 0;
@@ -419,7 +436,7 @@ namespace HeiProMap {
                         degree_change.push_back({ch.q, -1});
                     }
                     if (sign != 0) {
-                        const Box b = box_of(ch.p, ch.q);
+                        const WaverCrowdBox b = box_of(ch.p, ch.q);
                         const int64_t area = (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1);
                         int64_t sum_c = rect_sum(b);
                         for (const auto &ab : applied) {
@@ -454,7 +471,7 @@ namespace HeiProMap {
                 : g(t_g), pm(t_pm), bv(t_bv), shared_q(t_q), cover_ps(t_ps), crowd(t_crowd),
                   W(t_W), W1(static_cast<size_t>(t_W + 1)), degree_cap(t_cap), grid(static_cast<u64>(t_W)) {}
 
-            bool speculate_move(const partition_t x, const partition_t y, CrowdCandidate &cand) {
+            bool speculate_move(const partition_t x, const partition_t y, WaverCrowdCandidate &cand) {
                 grp.clear();
                 for (const vertex_t u : bv.boundary(x)) {
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -563,7 +580,7 @@ namespace HeiProMap {
             const size_t W1 = static_cast<size_t>(W + 1);
             const GridIndex grid(static_cast<u64>(W));
             std::vector<int64_t> cover_ps;
-            std::vector<std::vector<CrowdCandidate>> thread_candidates(n_threads);
+            std::vector<std::vector<WaverCrowdCandidate>> thread_candidates(n_threads);
             std::vector<u32> block_touched_stamp(K, 0);
             u32 current_stamp = 0;
 
@@ -571,8 +588,7 @@ namespace HeiProMap {
                 engine.build_cover_ps(cover_ps);
 
                 // Parallel gather_messages using O(1) 2D prefix sums
-                using MsgItem = std::pair<f64, std::pair<partition_t, partition_t>>;
-                std::vector<std::vector<MsgItem>> t_msgs(n_threads);
+                std::vector<std::vector<WaverCrowdMessage>> t_msgs(n_threads);
                 size_t max_degree = 0;
                 const auto &shared_q = engine.get_quotient();
 
@@ -597,7 +613,7 @@ namespace HeiProMap {
                             const int64_t sum = cover_ps[(y1 + 1) * W1 + (x1 + 1)] - cover_ps[y0 * W1 + (x1 + 1)]
                                               - cover_ps[(y1 + 1) * W1 + x0] + cover_ps[y0 * W1 + x0];
                             const int64_t area = static_cast<int64_t>((x1 - x0 + 1) * (y1 - y0 + 1));
-                            lm.push_back({static_cast<f64>(sum) / static_cast<f64>(area), {a, he.target}});
+                            lm.push_back({static_cast<f64>(sum) / static_cast<f64>(area), a, he.target});
                         }
                     }
                 }
@@ -606,7 +622,7 @@ namespace HeiProMap {
                 for (int t = 0; t < n_threads; ++t) { total_msgs += t_msgs[t].size(); }
                 if (total_msgs == 0) { break; }
 
-                std::vector<MsgItem> messages;
+                std::vector<WaverCrowdMessage> messages;
                 messages.reserve(total_msgs);
                 for (int t = 0; t < n_threads; ++t) {
                     messages.insert(messages.end(), t_msgs[t].begin(), t_msgs[t].end());
@@ -633,12 +649,13 @@ namespace HeiProMap {
                     auto &local_cands = thread_candidates[tid];
                     #pragma omp for schedule(dynamic, 32)
                     for (size_t i = 0; i < num_msgs; ++i) {
-                        const auto [a, b] = messages[i].second;
+                        const partition_t a = messages[i].a;
+                        const partition_t b = messages[i].b;
                         if (shared_q.weight_const(a, b) == 0) { continue; }
                         for (int side = 0; side < 2; ++side) {
                             const partition_t x = (side == 0 ? a : b);
                             const partition_t y = (side == 0 ? b : a);
-                            CrowdCandidate cand;
+                            WaverCrowdCandidate cand;
                             if (worker.speculate_move(x, y, cand)) {
                                 local_cands.push_back(std::move(cand));
                                 break;
@@ -648,7 +665,7 @@ namespace HeiProMap {
                 }
 
                 // Phase 2: Serial merge, sort descending by gain, check capacity/ownership, and commit
-                std::vector<CrowdCandidate> all_candidates;
+                std::vector<WaverCrowdCandidate> all_candidates;
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += thread_candidates[t].size();
                 all_candidates.reserve(total_cands);
@@ -663,7 +680,7 @@ namespace HeiProMap {
                 f64 round_gain = 0.0;
 
                 if (!all_candidates.empty()) {
-                    std::sort(all_candidates.begin(), all_candidates.end(), CrowdCandidateOrder());
+                    std::sort(all_candidates.begin(), all_candidates.end(), WaverCrowdCandidateOrder());
 
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) { total_theoretical_gain += static_cast<f64>(cand.gain); }
