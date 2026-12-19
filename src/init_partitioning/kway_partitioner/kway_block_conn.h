@@ -138,7 +138,6 @@ namespace GPU_HeiPa::ModifiedMetis {
         void add_ext_w(int v, int x) { ext_w[v] += x; }
         void set_int_w(int v, int x) { int_w[v] = x; }
         void set_ext_w(int v, int x) { ext_w[v] = x; }
-        void set_n_conns(int v, int x) { n_conns[v] = x; }
         int get_conn_id(int v, int i) const { return locator_list[v * k + i]; }
         int get_conn_w(int v, int i) const { return get(v, get_conn_id(v, i)); }
     };

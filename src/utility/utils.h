@@ -412,10 +412,6 @@ namespace HeiProMap {
         return 0; // fallback
     }
 
-    inline double get_memory_usage_gb() {
-        return (double) get_memory_usage_kb() / 1024.0 / 1024.0;
-    }
-
     inline constexpr u64 bitsNeeded64(u64 x) {
         if (x == 0) return 1;
         return 64u - static_cast<unsigned>(__builtin_clzll(x));
@@ -518,11 +514,6 @@ namespace HeiProMap {
         return x ^ (x >> 31);
     }
 
-    // Hash a vertex id (optionally salted by map_u)
-    static inline uint64_t hash_vertex(vertex_t v, vertex_t salt = 0) {
-        uint64_t x = static_cast<uint64_t>(v) ^ (static_cast<uint64_t>(salt) * 0x9E3779B97F4A7C15ull);
-        return splitmix64(x);
-    }
 }
 
 #endif //HEIPROMAP_UTILS_H

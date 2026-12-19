@@ -591,33 +591,6 @@ namespace HeiProMap {
          */
 
     private:
-        template<typename QGraphT>
-        bool has_clean_conflict(const QGraphT &q_graph, const partition_t x, const u32 epoch_clean) const {
-            if (m_valid_frozen[x] >= epoch_clean) return true;
-            if constexpr (LARGE_K) {
-                for (const auto &e1: q_graph.neighbors(x)) {
-                    if (m_valid_frozen[e1.target] >= epoch_clean) return true;
-                    for (const auto &e2: q_graph.neighbors(e1.target)) {
-                        if (m_valid_frozen[e2.target] >= epoch_clean) return true;
-                    }
-                }
-            } else {
-                bool found = false;
-                q_graph.for_each_neighbor(x, [&](const partition_t n1, const weight_t) {
-                    if (found) return;
-                    if (m_valid_frozen[n1] >= epoch_clean) {
-                        found = true;
-                        return;
-                    }
-                    q_graph.for_each_neighbor(n1, [&](const partition_t n2, const weight_t) {
-                        if (found) return;
-                        if (m_valid_frozen[n2] >= epoch_clean) { found = true; }
-                    });
-                });
-                return found;
-            }
-            return false;
-        }
     };
 }
 
