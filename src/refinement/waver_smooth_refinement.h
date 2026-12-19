@@ -166,11 +166,52 @@ namespace HeiProMap {
                            const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
                            const size_t capacity = 0, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "refine");
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
-            refine_parallel(g, p_manager, d_oracle, config, n_threads, pool, capacity, ext_tracker);
+            WaverSmoothRefinement r(g, p_manager, d_oracle, config, pool, capacity, ext_tracker);
+            r.run();
         }
 
     private:
+        graph_t &g;
+        p_manager_t &p_manager;
+        const WaverSmoothRefinementConfiguration &config;
+        const int n_threads;
+        const partition_t k;
+        const int64_t W;       // the width of the grid
+        const GridIndex grid;
+        // Single shared tracker (read-only during parallel phase 1, mutated sequentially in phase 2)
+        WaverRegionLoad local_tracker;
+        WaverRegionLoad &tracker;
+        // Keep flat CSR of boundary vertices directly (eliminates 862k block_boundary std::vector allocations!)
+        // plus a small flat extra_bnd list for newly created boundary vertices between rounds.
+        std::vector<size_t> bb_offset;
+        std::vector<vertex_t> bb_verts;
+        WaverCutTable cut;
+        std::vector<WaverSmoothScratch> t_sc;
+        // Dedicated touched flags for fast conflict filtering
+        std::vector<u32> block_touched_stamp;
+        u32 current_block_stamp = 0;
+        std::vector<std::pair<partition_t, vertex_t>> extra_bnd;
+        std::vector<size_t> extra_off;
+
+        WaverSmoothRefinement(graph_t &t_g, p_manager_t &t_p_manager, const GridDistanceOracle &d_oracle,
+                              const WaverSmoothRefinementConfiguration &t_config, MemoryPool *pool,
+                              const size_t capacity, WaverRegionLoad *ext_tracker)
+            : g(t_g), p_manager(t_p_manager), config(t_config),
+              n_threads(std::max(1, static_cast<int>(t_config.threads))), k(t_p_manager.get_k()),
+              W(static_cast<int64_t>(d_oracle.current_W())), grid(static_cast<u64>(W)),
+              tracker(ext_tracker ? *ext_tracker : local_tracker),
+              bb_offset(k + 1, 0), t_sc(n_threads), block_touched_stamp(k, 0) {
+            {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_tracker");
+                tracker.initialize(g, p_manager, k, config.costs, pool, capacity);
+            }
+            {
+                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
+                build_boundary();
+                build_cut_table();
+            }
+        }
+
         /// Returns elapsed milliseconds since `t`.
         static inline f64 elapsed_ms(const std::chrono::steady_clock::time_point t) {
             return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -213,139 +254,111 @@ namespace HeiProMap {
             }
         }
 
-        static void refine_parallel(graph_t &g, p_manager_t &p_manager, const GridDistanceOracle &d_oracle,
-                                    const WaverSmoothRefinementConfiguration &config, const int n_threads,
-                                    MemoryPool *pool = nullptr, const size_t capacity = 0,
-                                    WaverRegionLoad *ext_tracker = nullptr) {
-            const partition_t k = p_manager.get_k();
-            const int64_t W = static_cast<int64_t>(d_oracle.current_W());
+        // Builds the flat CSR of the boundary vertices of every block (bb_offset, bb_verts) in parallel.
+        void build_boundary() {
+            std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
+            std::vector<char> is_bnd(g.n, 0);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &local_cnt = thread_cnt[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const auto cv = tracker.connections(u);
+                    const size_t csz = cv.size();
+                    if (csz > 1 || (csz == 1 && cv[0].first != p_manager.partition[u])) {
+                        is_bnd[u] = 1;
+                        ++local_cnt[p_manager.partition[u]];
+                    }
+                }
+            }
+            size_t run = 0;
+            for (partition_t p = 0; p < k; ++p) {
+                bb_offset[p] = run;
+                for (int t = 0; t < n_threads; ++t) {
+                    const size_t c = thread_cnt[t][p];
+                    thread_cnt[t][p] = run;
+                    run += c;
+                }
+            }
+            bb_offset[k] = run;
+            bb_verts.resize(run);
+
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &local_off = thread_cnt[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    if (is_bnd[u]) {
+                        bb_verts[local_off[p_manager.partition[u]]++] = u;
+                    }
+                }
+            }
+        }
+
+        // Builds the cut table: the number of cut edges between every pair of blocks, from tracker.connections.
+        void build_cut_table() {
+            // Collect unique (key(x, y), count) pairs (y > x) in parallel directly from tracker.connections(u)
+            std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
+            {
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_pairs = t_pairs[tid];
+                std::vector<int64_t> acc(k, 0);
+                std::vector<partition_t> dirty;
+                #pragma omp for schedule(dynamic, 64)
+                for (partition_t x = 0; x < k; ++x) {
+                    const size_t beg = bb_offset[x], end = bb_offset[x + 1];
+                    if (beg == end) continue;
+                    for (size_t idx = beg; idx < end; ++idx) {
+                        const vertex_t u = bb_verts[idx];
+                        for (const auto &[y, cnt] : tracker.connections(u)) {
+                            if (y > x) {
+                                if (acc[y] == 0) dirty.push_back(y);
+                                acc[y] += static_cast<int64_t>(cnt);
+                            }
+                        }
+                    }
+                    for (const partition_t y : dirty) {
+                        my_pairs.emplace_back(WaverCutTable::pair_key(k, x, y), acc[y]);
+                        acc[y] = 0;
+                    }
+                    dirty.clear();
+                }
+            }
+
+            size_t total_pairs = 0;
+            for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
+            {
+            cut.init(total_pairs + 2048, n_threads);
+            #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
+            {
+                const int tid = omp_get_thread_num();
+                if (tid < n_threads) {
+                    for (const auto &[k_pair, c] : t_pairs[tid]) {
+                        cut.insert_unique_parallel(k_pair, c);
+                    }
+                    t_pairs[tid].clear();
+                }
+            }
+            if (total_pairs < 16384 || n_threads <= 1) {
+                for (int t = 0; t < n_threads; ++t) {
+                    for (const auto &[k_pair, c] : t_pairs[t]) {
+                        cut.add(k_pair, c);
+                    }
+                    t_pairs[t].clear();
+                }
+            }
+            }
+            }
+        }
+
+        void run() {
             const WaverRegionLoad::Weights &weights = config.costs;
-
-            // Single shared tracker (read-only during parallel phase 1, mutated sequentially in phase 2)
-            WaverRegionLoad local_tracker;
-            WaverRegionLoad &tracker = ext_tracker ? *ext_tracker : local_tracker;
-            {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "init_tracker");
-                tracker.initialize(g, p_manager, k, weights, pool, capacity);
-            }
-
-            const GridIndex grid(static_cast<u64>(W));
-
-            // Keep flat CSR of boundary vertices directly (eliminates 862k block_boundary std::vector allocations!)
-            // plus a small flat extra_bnd list for newly created boundary vertices between rounds.
-            std::vector<size_t> bb_offset(k + 1, 0);
-            std::vector<vertex_t> bb_verts;
-            WaverCutTable cut;
-            {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
-                {
-                    std::vector<std::vector<size_t>> thread_cnt(n_threads, std::vector<size_t>(k, 0));
-                    std::vector<char> is_bnd(g.n, 0);
-                    #pragma omp parallel num_threads(n_threads)
-                    {
-                        const int tid = omp_get_thread_num();
-                        auto &local_cnt = thread_cnt[tid];
-                        #pragma omp for schedule(static)
-                        for (vertex_t u = 0; u < g.n; ++u) {
-                            const auto cv = tracker.connections(u);
-                            const size_t csz = cv.size();
-                            if (csz > 1 || (csz == 1 && cv[0].first != p_manager.partition[u])) {
-                                is_bnd[u] = 1;
-                                ++local_cnt[p_manager.partition[u]];
-                            }
-                        }
-                    }
-                    size_t run = 0;
-                    for (partition_t p = 0; p < k; ++p) {
-                        bb_offset[p] = run;
-                        for (int t = 0; t < n_threads; ++t) {
-                            const size_t c = thread_cnt[t][p];
-                            thread_cnt[t][p] = run;
-                            run += c;
-                        }
-                    }
-                    bb_offset[k] = run;
-                    bb_verts.resize(run);
-
-                    #pragma omp parallel num_threads(n_threads)
-                    {
-                        const int tid = omp_get_thread_num();
-                        auto &local_off = thread_cnt[tid];
-                        #pragma omp for schedule(static)
-                        for (vertex_t u = 0; u < g.n; ++u) {
-                            if (is_bnd[u]) {
-                                bb_verts[local_off[p_manager.partition[u]]++] = u;
-                            }
-                        }
-                    }
-                }
-
-                // Collect unique (key(x, y), count) pairs (y > x) in parallel directly from tracker.connections(u)
-                std::vector<std::vector<std::pair<u64, int64_t>>> t_pairs(n_threads);
-                {
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &my_pairs = t_pairs[tid];
-                    std::vector<int64_t> acc(k, 0);
-                    std::vector<partition_t> dirty;
-                    #pragma omp for schedule(dynamic, 64)
-                    for (partition_t x = 0; x < k; ++x) {
-                        const size_t beg = bb_offset[x], end = bb_offset[x + 1];
-                        if (beg == end) continue;
-                        for (size_t idx = beg; idx < end; ++idx) {
-                            const vertex_t u = bb_verts[idx];
-                            for (const auto &[y, cnt] : tracker.connections(u)) {
-                                if (y > x) {
-                                    if (acc[y] == 0) dirty.push_back(y);
-                                    acc[y] += static_cast<int64_t>(cnt);
-                                }
-                            }
-                        }
-                        for (const partition_t y : dirty) {
-                            my_pairs.emplace_back(WaverCutTable::pair_key(k, x, y), acc[y]);
-                            acc[y] = 0;
-                        }
-                        dirty.clear();
-                    }
-                }
-
-                size_t total_pairs = 0;
-                for (int t = 0; t < n_threads; ++t) total_pairs += t_pairs[t].size();
-                {
-                cut.init(total_pairs + 2048, n_threads);
-                #pragma omp parallel num_threads(n_threads) if(total_pairs >= 16384 && n_threads > 1)
-                {
-                    const int tid = omp_get_thread_num();
-                    if (tid < n_threads) {
-                        for (const auto &[k_pair, c] : t_pairs[tid]) {
-                            cut.insert_unique_parallel(k_pair, c);
-                        }
-                        t_pairs[tid].clear();
-                    }
-                }
-                if (total_pairs < 16384 || n_threads <= 1) {
-                    for (int t = 0; t < n_threads; ++t) {
-                        for (const auto &[k_pair, c] : t_pairs[t]) {
-                            cut.add(k_pair, c);
-                        }
-                        t_pairs[t].clear();
-                    }
-                }
-                }
-                }
-            }
-
-            std::vector<WaverSmoothScratch> t_sc(n_threads);
-
             using clock = std::chrono::steady_clock;
             f64 total_p1_ms = 0.0, total_sort_ms = 0.0, total_p2_ms = 0.0;
-
-            // Dedicated touched flags for fast conflict filtering
-            std::vector<u32> block_touched_stamp(k, 0);
-            u32 current_block_stamp = 0;
-            std::vector<std::pair<partition_t, vertex_t>> extra_bnd;
-            std::vector<size_t> extra_off;
 
             u64 total_moves = 0;
             for (u64 round = 0; round < config.max_rounds; ++round) {
