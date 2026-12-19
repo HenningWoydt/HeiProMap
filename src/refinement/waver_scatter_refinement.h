@@ -439,128 +439,65 @@ namespace HeiProMap {
                            const f64 beta_link,
                            MemoryPool *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverScatterRefinement", "refine");
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
-
-            const u32 K = p_manager.get_k();
             {
-            ScatterEngine engine(g, p_manager, bv_manager, d_oracle, config,
-                                 alpha_end, beta_end, alpha_link, beta_link, pool);
+                WaverScatterRefinement r(g, p_manager, bv_manager, d_oracle, config,
+                                         alpha_end, beta_end, alpha_link, beta_link, pool);
+                r.run();
+            }
+            malloc_trim(0);
+        }
 
-            // Build all quotient rows once in parallel; Phase 2 updates them incrementally across rounds.
+    private:
+        graph_t &g;
+        p_manager_t &p_manager;
+        bv_manager_t &bv_manager;
+        const GridDistanceOracle &d_oracle;
+        const WaverScatterRefinementConfiguration &config;
+        const f64 alpha_end;
+        const f64 beta_end;
+        const f64 alpha_link;
+        const f64 beta_link;
+        const int n_threads;
+        const u32 K;
+
+        ScatterEngine engine; // applies the plans in phase 2; its quotient rows are shared read-only in phase 1
+        std::vector<std::vector<WaverScatterPlan>> thread_plans; // the plans found by each thread in phase 1
+        std::vector<u32> block_touched_stamp; // == current_stamp: the block was changed in the current round
+        u32 current_stamp = 0;
+        f64 first_gain = 0.0; // the gain of round 0, for the stop criterion min_round_gain
+        u64 committed = 0;    // the plans committed in the current round
+        f64 round_gain = 0.0; // their summed gain
+
+        WaverScatterRefinement(graph_t &t_g,
+                               p_manager_t &t_p_manager,
+                               bv_manager_t &t_bv_manager,
+                               const GridDistanceOracle &t_d_oracle,
+                               const WaverScatterRefinementConfiguration &t_config,
+                               const f64 t_alpha_end,
+                               const f64 t_beta_end,
+                               const f64 t_alpha_link,
+                               const f64 t_beta_link,
+                               MemoryPool *pool)
+            : g(t_g), p_manager(t_p_manager), bv_manager(t_bv_manager), d_oracle(t_d_oracle), config(t_config),
+              alpha_end(t_alpha_end), beta_end(t_beta_end), alpha_link(t_alpha_link), beta_link(t_beta_link),
+              n_threads(std::max(1, static_cast<int>(t_config.threads))), K(t_p_manager.get_k()),
+              engine(t_g, t_p_manager, t_bv_manager, t_d_oracle, t_config,
+                     t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
+              thread_plans(n_threads), block_touched_stamp(K, 0) {
+            // Build all quotient rows once in parallel; phase 2 updates them incrementally across rounds.
             engine.get_quotient().build_all_parallel(n_threads);
+        }
 
-            std::vector<std::vector<WaverScatterPlan>> thread_plans(n_threads);
-            std::vector<u32> block_touched_stamp(K, 0);
-            u32 current_stamp = 0;
-
-            f64 first_gain = 0.0;
+        void run() {
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 for (int t = 0; t < n_threads; ++t) { thread_plans[t].clear(); }
+                speculate();
 
-                // Phase 1: Parallel speculative exploration using lightweight read-only ScatterWorkers
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    ScatterWorker worker(g, p_manager, bv_manager, engine.get_quotient(),
-                                         d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
-                    auto &local_plans = thread_plans[tid];
-                    #pragma omp for schedule(dynamic, 64)
-                    for (u32 a = 0; a < K; ++a) {
-                        if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
-                            continue;
-                        }
-                        worker.explore_block(a, local_plans);
-                    }
-                }
-
-                // Phase 2: Serial merge, sort descending by gain, check capacity/ownership, and commit
                 std::vector<WaverScatterPlan> all_plans;
-                size_t total_cands = 0;
-                for (int t = 0; t < n_threads; ++t) total_cands += thread_plans[t].size();
-                all_plans.reserve(total_cands);
-                for (int t = 0; t < n_threads; ++t) {
-                    all_plans.insert(all_plans.end(),
-                                     std::make_move_iterator(thread_plans[t].begin()),
-                                     std::make_move_iterator(thread_plans[t].end()));
-                    thread_plans[t].clear();
-                }
-
-                u64 committed = 0;
-                f64 round_gain = 0.0;
-
-                if (!all_plans.empty()) {
-                    std::sort(all_plans.begin(), all_plans.end(), WaverScatterPlanOrder());
-
-                    f64 total_theoretical_gain = 0.0;
-                    for (const auto &plan : all_plans) { total_theoretical_gain += plan.gain; }
-                    const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
-                    f64 remaining_theoretical_gain = total_theoretical_gain;
-
-                    ++current_stamp;
-
-                    for (auto &plan : all_plans) {
-                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
-                            break;
-                        }
-                        remaining_theoretical_gain -= plan.gain;
-
-                        const partition_t a = plan.a;
-                        if (block_touched_stamp[a] == current_stamp) { continue; }
-                        bool conflict = false;
-                        for (const auto &part : plan.parts) {
-                            if (block_touched_stamp[part.to] == current_stamp) {
-                                conflict = true;
-                                break;
-                            }
-                        }
-                        if (conflict) { continue; }
-
-                        if (p_manager.bweights[a] - plan.total_weight < p_manager.get_lmin(a)) {
-                            continue;
-                        }
-
-                        // Check room on all target blocks
-                        bool room_ok = true;
-                        for (const auto &part : plan.parts) {
-                            if (p_manager.bweights[part.to] + part.weight > p_manager.get_lmax(part.to)) {
-                                room_ok = false;
-                                break;
-                            }
-                        }
-                        if (!room_ok) { continue; }
-
-                        // Check that all vertices still belong to block a
-                        bool vertices_ok = true;
-                        for (const auto &part : plan.parts) {
-                            for (const vertex_t u : part.vertices) {
-                                if (p_manager.partition[u] != a) {
-                                    vertices_ok = false;
-                                    break;
-                                }
-                            }
-                            if (!vertices_ok) break;
-                        }
-                        if (!vertices_ok) { continue; }
-
-                        // Apply the scatter moves serially via single engine (1 measure per part)
-                        f64 actual_gain = 0.0;
-                        for (auto &part : plan.parts) {
-                            actual_gain += engine.eval_and_commit_scatter_part(a, part.to, part.vertices);
-                        }
-
-                        if (actual_gain > config.min_gain) {
-                            round_gain += actual_gain;
-                            ++committed;
-                            block_touched_stamp[a] = current_stamp;
-                            for (const auto &part : plan.parts) { block_touched_stamp[part.to] = current_stamp; }
-                        } else {
-                            // Rollback if gain degraded
-                            for (size_t i = plan.parts.size(); i-- > 0;) {
-                                engine.commit_scatter_part(plan.parts[i].to, a, plan.parts[i].vertices);
-                            }
-                        }
-                    }
-                }
+                gather_plans(all_plans);
+                committed = 0;
+                round_gain = 0.0;
+                if (!all_plans.empty()) { commit_plans(all_plans); }
 
                 if (config.verbose) {
                     std::cout << "[scatter] round " << round << ": " << all_plans.size() << " candidates, "
@@ -573,8 +510,110 @@ namespace HeiProMap {
             }
 
             engine.release_memory();
+        }
+
+        // Phase 1: every thread explores its blocks with a lightweight read-only ScatterWorker.
+        void speculate() {
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                ScatterWorker worker(g, p_manager, bv_manager, engine.get_quotient(),
+                                     d_oracle, config, alpha_end, beta_end, alpha_link, beta_link);
+                auto &local_plans = thread_plans[tid];
+                #pragma omp for schedule(dynamic, 64)
+                for (u32 a = 0; a < K; ++a) {
+                    if (bv_manager.size(a) == 0 || p_manager.bweights[a] <= p_manager.get_lmin(a)) {
+                        continue;
+                    }
+                    worker.explore_block(a, local_plans);
+                }
             }
-            malloc_trim(0);
+        }
+
+        // Moves the plans found by the threads into all_plans.
+        void gather_plans(std::vector<WaverScatterPlan> &all_plans) {
+            size_t total_cands = 0;
+            for (int t = 0; t < n_threads; ++t) total_cands += thread_plans[t].size();
+            all_plans.reserve(total_cands);
+            for (int t = 0; t < n_threads; ++t) {
+                all_plans.insert(all_plans.end(),
+                                 std::make_move_iterator(thread_plans[t].begin()),
+                                 std::make_move_iterator(thread_plans[t].end()));
+                thread_plans[t].clear();
+            }
+        }
+
+        // Phase 2: commits the plans serially, highest gain first, if they are still valid.
+        void commit_plans(std::vector<WaverScatterPlan> &all_plans) {
+            std::sort(all_plans.begin(), all_plans.end(), WaverScatterPlanOrder());
+
+            f64 total_theoretical_gain = 0.0;
+            for (const auto &plan : all_plans) { total_theoretical_gain += plan.gain; }
+            const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
+            f64 remaining_theoretical_gain = total_theoretical_gain;
+
+            ++current_stamp;
+
+            for (auto &plan : all_plans) {
+                if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
+                    break;
+                }
+                remaining_theoretical_gain -= plan.gain;
+
+                if (plan_touched(plan)) { continue; }
+                if (p_manager.bweights[plan.a] - plan.total_weight < p_manager.get_lmin(plan.a)) { continue; }
+                if (!plan_has_room(plan)) { continue; }
+                if (!plan_vertices_in_a(plan)) { continue; }
+                apply_plan(plan);
+            }
+        }
+
+        // True if block a or a target block of plan was already changed in the current round.
+        bool plan_touched(const WaverScatterPlan &plan) const {
+            if (block_touched_stamp[plan.a] == current_stamp) { return true; }
+            for (const auto &part : plan.parts) {
+                if (block_touched_stamp[part.to] == current_stamp) { return true; }
+            }
+            return false;
+        }
+
+        // True if every target block can still take its part.
+        bool plan_has_room(const WaverScatterPlan &plan) const {
+            for (const auto &part : plan.parts) {
+                if (p_manager.bweights[part.to] + part.weight > p_manager.get_lmax(part.to)) { return false; }
+            }
+            return true;
+        }
+
+        // True if all vertices of plan still belong to block a.
+        bool plan_vertices_in_a(const WaverScatterPlan &plan) const {
+            for (const auto &part : plan.parts) {
+                for (const vertex_t u : part.vertices) {
+                    if (p_manager.partition[u] != plan.a) { return false; }
+                }
+            }
+            return true;
+        }
+
+        // Applies the parts of plan (1 measure per part); keeps them if the actual gain is large enough,
+        // otherwise moves them back in reverse order.
+        void apply_plan(const WaverScatterPlan &plan) {
+            const partition_t a = plan.a;
+            f64 actual_gain = 0.0;
+            for (const auto &part : plan.parts) {
+                actual_gain += engine.eval_and_commit_scatter_part(a, part.to, part.vertices);
+            }
+
+            if (actual_gain > config.min_gain) {
+                round_gain += actual_gain;
+                ++committed;
+                block_touched_stamp[a] = current_stamp;
+                for (const auto &part : plan.parts) { block_touched_stamp[part.to] = current_stamp; }
+            } else {
+                for (size_t i = plan.parts.size(); i-- > 0;) {
+                    engine.commit_scatter_part(plan.parts[i].to, a, plan.parts[i].vertices);
+                }
+            }
         }
     };
 } // namespace HeiProMap
