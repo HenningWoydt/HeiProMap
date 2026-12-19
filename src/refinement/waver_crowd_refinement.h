@@ -228,7 +228,6 @@ namespace HeiProMap {
 
             auto &get_quotient() { return quotient; }
 
-            void set_degree_cap(size_t cap) { degree_cap = cap; }
 
             // Execute a committed move on the primary engine (updates quotient, cover, partition)
             WaverRegionLoad *ext_tracker = nullptr;
@@ -239,8 +238,7 @@ namespace HeiProMap {
                 Base::Candidate group;
                 group.group = cand.group;
                 measure(cand.from, group);
-                bool ok = true;
-                const int64_t d = price(cand.from, cand.to, group, ok); // leaves cover updated!
+                const int64_t d = price(cand.from, cand.to, group); // leaves cover updated!
                 apply(group, cand.from, cand.to);
                 if (ext_tracker) {
                     for (const vertex_t u : group.group) { ext_tracker->move(u, cand.from, cand.to); }
@@ -252,7 +250,6 @@ namespace HeiProMap {
             int64_t W = 1, H = 1;
             GridIndex grid;
             std::vector<int64_t> cover;
-            size_t degree_cap = 0;
 
 
             // Adds (+1) or removes (-1) the box of a message and returns the change of the sum of squared covers.
@@ -275,45 +272,19 @@ namespace HeiProMap {
             }
 
             // Prices the move of `group` from x to c: updates the cover grid for the boxes that appear and disappear,
-            // and returns the change of the overlap sum. `ok` is false if the move would create more messages than it
-            // removes or give some block too many neighbors. The grid is left as after the move.
-            int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group,
-                          bool &ok) {
+            // and returns the change of the overlap sum. The grid is left as after the move.
+            int64_t price(const partition_t x, const partition_t c, const Base::Candidate &group) {
                 std::vector<WaverCrowdPairChange> changes;
                 waver_crowd_pair_changes(x, c, group.ext, group.weight_to_own, changes);
                 int64_t d_overlap = 0;
-                int appear = 0, vanish = 0;
-                ok = true;
-                std::vector<std::pair<partition_t, int>> degree_change;
                 for (const WaverCrowdPairChange &ch: changes) {
                     const int64_t old_w = static_cast<int64_t>(quotient.weight(ch.p, ch.q));
                     const int64_t new_w = old_w + ch.delta;
                     if (old_w == 0 && new_w > 0) {
-                        ++appear;
                         d_overlap += change_box(ch.p, ch.q, +1);
-                        degree_change.push_back({ch.p, 1});
-                        degree_change.push_back({ch.q, 1});
                     } else if (old_w > 0 && new_w <= 0) {
-                        ++vanish;
                         d_overlap += change_box(ch.p, ch.q, -1);
-                        degree_change.push_back({ch.p, -1});
-                        degree_change.push_back({ch.q, -1});
                     }
-                }
-                if (appear > vanish) { ok = false; }
-                std::sort(degree_change.begin(), degree_change.end());
-                for (size_t i = 0; i < degree_change.size() && ok;) {
-                    size_t j = i;
-                    int net = 0;
-                    while (j < degree_change.size() && degree_change[j].first == degree_change[i].first) {
-                        net += degree_change[j].second;
-                        ++j;
-                    }
-                    if (net > 0 && quotient.neighbors(degree_change[i].first).size() + static_cast<size_t>(net) >
-                                       degree_cap) {
-                        ok = false;
-                    }
-                    i = j;
                 }
                 return d_overlap;
             }
@@ -559,7 +530,6 @@ namespace HeiProMap {
                 if (!gather_messages(messages, max_degree)) { break; }
                 keep_most_crowded(messages);
 
-                engine.set_degree_cap(max_degree);
                 for (int t = 0; t < n_threads; ++t) { thread_candidates[t].clear(); }
                 speculate(messages, max_degree);
 
