@@ -293,17 +293,34 @@ namespace HeiProMap {
 
             // Explore all quotient edges (a, b) of block a in a single boundary scan of a.
             void explore_block(const partition_t a, std::vector<WaverScatterPlan> &out_plans) {
+                const size_t n_nbr = shared_q.neighbors_const(a).size();
+                if (n_nbr == 0) { return; }
+                collect_groups(a);
+
+                const weight_t a_avail = pm.bweights[a] - pm.get_lmin(a);
+                for (size_t idx = 0; idx < n_nbr; ++idx) {
+                    const weight_t gw = group_weights[idx];
+                    if (gw == 0 || gw > a_avail) { continue; }
+                    const auto &grp = groups[idx];
+                    const partition_t b = nbr_targets[idx];
+                    if (!targets_with_room(a, b, gw)) { continue; }
+                    if (!assign_by_affinity(grp)) { continue; }
+                    evaluate_plan(a, b, gw, out_plans);
+                }
+            }
+
+        private:
+            // Collects all sender groups S_{a, b} of block a in one O(n) pass over bv(a): groups[slot] and
+            // group_weights[slot] for every neighbor block nbr_targets[slot] of a.
+            void collect_groups(const partition_t a) {
                 const auto &row_a = shared_q.neighbors_const(a);
                 const size_t n_nbr = row_a.size();
-                if (n_nbr == 0) { return; }
-
                 nbr_targets.resize(n_nbr);
                 for (size_t i = 0; i < n_nbr; ++i) { nbr_targets[i] = row_a[i].target; }
                 if (groups.size() < n_nbr) { groups.resize(n_nbr); }
                 for (size_t i = 0; i < n_nbr; ++i) { groups[i].clear(); }
                 group_weights.assign(n_nbr, 0);
 
-                // Collect all sender groups S_{a, b} in one O(n) pass over bv(a)
                 for (const vertex_t u : bv.boundary(a)) {
                     const weight_t vw = g.v_weight(u);
                     for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -329,100 +346,106 @@ namespace HeiProMap {
                         }
                     }
                 }
+            }
 
-                const weight_t a_avail = pm.bweights[a] - pm.get_lmin(a);
-                for (size_t idx = 0; idx < n_nbr; ++idx) {
-                    const weight_t gw = group_weights[idx];
-                    if (gw == 0 || gw > a_avail) { continue; }
-                    const auto &grp = groups[idx];
-                    const partition_t b = nbr_targets[idx];
+            // Fills targets with b and its quotient neighbors except a, and room with their free capacity.
+            // False if all of them together cannot take the group weight gw.
+            bool targets_with_room(const partition_t a, const partition_t b, const weight_t gw) {
+                targets.clear();
+                targets.push_back(b);
+                for (const auto &he : shared_q.neighbors_const(b)) {
+                    if (he.target != a) { targets.push_back(he.target); }
+                }
+                const size_t nt = targets.size();
+                room.resize(nt);
+                weight_t total_room = 0;
+                for (size_t t = 0; t < nt; ++t) {
+                    const weight_t r = pm.bweights[targets[t]] < pm.get_lmax(targets[t])
+                                           ? (pm.get_lmax(targets[t]) - pm.bweights[targets[t]])
+                                           : 0;
+                    room[t] = r;
+                    total_room += r;
+                }
+                return total_room >= gw;
+            }
 
-                    targets.clear();
-                    targets.push_back(b);
-                    for (const auto &he : shared_q.neighbors_const(b)) {
-                        if (he.target != a) { targets.push_back(he.target); }
-                    }
-                    const size_t nt = targets.size();
-                    room.resize(nt);
-                    weight_t total_room = 0;
-                    for (size_t t = 0; t < nt; ++t) {
-                        const weight_t r = pm.bweights[targets[t]] < pm.get_lmax(targets[t])
-                                               ? (pm.get_lmax(targets[t]) - pm.bweights[targets[t]])
-                                               : 0;
-                        room[t] = r;
-                        total_room += r;
-                    }
-                    if (total_room < gw) { continue; }
-
-                    const size_t nv = grp.size();
-                    affinity.assign(nv * nt, 0.0);
-                    for (size_t i = 0; i < nv; ++i) {
-                        const vertex_t u = grp[i];
-                        f64 *row = &affinity[i * nt];
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t d = pm[g.edges_v[j]];
-                            for (size_t t = 0; t < nt; ++t) {
-                                if (targets[t] == d) {
-                                    row[t] += static_cast<f64>(g.edge_w(j));
-                                    break;
-                                }
+            // Splits grp into parts[t]: the vertices, highest best affinity first, each go to the target with room
+            // they have the most edge weight to. False if a vertex finds no such target.
+            bool assign_by_affinity(const std::vector<vertex_t> &grp) {
+                const size_t nt = targets.size();
+                const size_t nv = grp.size();
+                affinity.assign(nv * nt, 0.0);
+                for (size_t i = 0; i < nv; ++i) {
+                    const vertex_t u = grp[i];
+                    f64 *row = &affinity[i * nt];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t d = pm[g.edges_v[j]];
+                        for (size_t t = 0; t < nt; ++t) {
+                            if (targets[t] == d) {
+                                row[t] += static_cast<f64>(g.edge_w(j));
+                                break;
                             }
                         }
                     }
+                }
 
-                    best_affinity.assign(nv, 0.0);
-                    for (size_t i = 0; i < nv; ++i) {
-                        for (size_t t = 0; t < nt; ++t) {
-                            best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]);
-                        }
-                    }
-                    order.resize(nv);
-                    for (size_t i = 0; i < nv; ++i) { order[i] = i; }
-                    std::stable_sort(order.begin(), order.end(), WaverScatterAffinityOrder{best_affinity});
-
-                    if (parts.size() < nt) { parts.resize(nt); }
-                    for (size_t t = 0; t < nt; ++t) { parts[t].clear(); }
-
-                    bool feasible = true;
-                    for (const size_t i : order) {
-                        const weight_t vw = g.v_weight(grp[i]);
-                        size_t best = nt;
-                        for (size_t t = 0; t < nt; ++t) {
-                            if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
-                            if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
-                        }
-                        if (best == nt) { feasible = false; break; }
-                        room[best] -= vw;
-                        parts[best].push_back(grp[i]);
-                    }
-                    if (!feasible) { continue; }
-
-                    q_overlay.clear();
-                    WaverScatterPlan plan;
-                    plan.a = a;
-                    plan.b = b;
-                    plan.total_weight = gw;
-                    plan.gain = 0.0;
-
+                best_affinity.assign(nv, 0.0);
+                for (size_t i = 0; i < nv; ++i) {
                     for (size_t t = 0; t < nt; ++t) {
-                        if (parts[t].empty()) { continue; }
-                        weight_t w_own = 0, p_w = 0;
-                        measure_part(a, parts[t], part_ext, w_own, p_w);
-                        const partition_t to = targets[t];
-                        const f64 d = delta_with_overlay(a, to, part_ext, w_own);
-                        plan.gain += d;
-                        for (const auto &[nb, w] : part_ext) {
-                            add_q_delta(a, nb, -static_cast<int64_t>(w));
-                            if (nb != to) { add_q_delta(to, nb, static_cast<int64_t>(w)); }
-                        }
-                        if (w_own > 0) {
-                            add_q_delta(a, to, static_cast<int64_t>(w_own));
-                        }
-                        plan.parts.push_back(WaverScatterPart{to, std::move(parts[t]), {}, w_own, p_w});
+                        best_affinity[i] = std::max(best_affinity[i], affinity[i * nt + t]);
                     }
-                    if (plan.gain > cfg.min_gain) {
-                        out_plans.push_back(std::move(plan));
+                }
+                order.resize(nv);
+                for (size_t i = 0; i < nv; ++i) { order[i] = i; }
+                std::stable_sort(order.begin(), order.end(), WaverScatterAffinityOrder{best_affinity});
+
+                if (parts.size() < nt) { parts.resize(nt); }
+                for (size_t t = 0; t < nt; ++t) { parts[t].clear(); }
+
+                for (const size_t i : order) {
+                    const weight_t vw = g.v_weight(grp[i]);
+                    size_t best = nt;
+                    for (size_t t = 0; t < nt; ++t) {
+                        if (room[t] < vw || affinity[i * nt + t] <= 0.0) { continue; }
+                        if (best == nt || affinity[i * nt + t] > affinity[i * nt + best]) { best = t; }
                     }
+                    if (best == nt) { return false; }
+                    room[best] -= vw;
+                    parts[best].push_back(grp[i]);
+                }
+                return true;
+            }
+
+            // Prices the parts one after the other, each against the quotient left by the previous ones (q_overlay),
+            // and adds the plan to out_plans if its gain is above min_gain.
+            void evaluate_plan(const partition_t a, const partition_t b, const weight_t gw,
+                               std::vector<WaverScatterPlan> &out_plans) {
+                const size_t nt = targets.size();
+                q_overlay.clear();
+                WaverScatterPlan plan;
+                plan.a = a;
+                plan.b = b;
+                plan.total_weight = gw;
+                plan.gain = 0.0;
+
+                for (size_t t = 0; t < nt; ++t) {
+                    if (parts[t].empty()) { continue; }
+                    weight_t w_own = 0, p_w = 0;
+                    measure_part(a, parts[t], part_ext, w_own, p_w);
+                    const partition_t to = targets[t];
+                    const f64 d = delta_with_overlay(a, to, part_ext, w_own);
+                    plan.gain += d;
+                    for (const auto &[nb, w] : part_ext) {
+                        add_q_delta(a, nb, -static_cast<int64_t>(w));
+                        if (nb != to) { add_q_delta(to, nb, static_cast<int64_t>(w)); }
+                    }
+                    if (w_own > 0) {
+                        add_q_delta(a, to, static_cast<int64_t>(w_own));
+                    }
+                    plan.parts.push_back(WaverScatterPart{to, std::move(parts[t]), {}, w_own, p_w});
+                }
+                if (plan.gain > cfg.min_gain) {
+                    out_plans.push_back(std::move(plan));
                 }
             }
         };
