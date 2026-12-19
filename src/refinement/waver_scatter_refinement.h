@@ -196,55 +196,6 @@ namespace HeiProMap {
                 q_overlay.push_back({lo, hi, dw});
             }
 
-            // True if v is in grp: binary search if grp is sorted, linear search otherwise.
-            static bool group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
-                if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
-                for (const vertex_t gv : grp) { if (gv == v) { return true; } }
-                return false;
-            }
-
-            void measure_part(const partition_t a, std::vector<vertex_t> &grp,
-                              Ext &ext, weight_t &weight_to_own, weight_t &grp_weight) const {
-                grp_weight = 0;
-                weight_to_own = 0;
-                if (g.uniform_v_weights) {
-                    grp_weight = static_cast<weight_t>(grp.size());
-                } else {
-                    for (const vertex_t u : grp) { grp_weight += g.v_weight(u); }
-                }
-                const bool use_bsearch = grp.size() > 16;
-                if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
-                ext.clear();
-                for (const vertex_t u : grp) {
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const vertex_t v = g.edges_v[j];
-                        const partition_t d = pm[v];
-                        const weight_t w = g.edge_w(j);
-                        if (d == a) {
-                            if (!group_contains(grp, v, use_bsearch)) { weight_to_own += w; }
-                            continue;
-                        }
-                        if (!ext.empty() && ext.back().first == d) {
-                            ext.back().second += w;
-                        } else {
-                            ext.emplace_back(d, w);
-                        }
-                    }
-                }
-                if (ext.size() > 1) {
-                    std::sort(ext.begin(), ext.end(), PairFirstLess());
-                    size_t wr = 0;
-                    for (size_t rd = 1; rd < ext.size(); ++rd) {
-                        if (ext[rd].first == ext[wr].first) {
-                            ext[wr].second += ext[rd].second;
-                        } else {
-                            ext[++wr] = ext[rd];
-                        }
-                    }
-                    ext.resize(wr + 1);
-                }
-            }
-
             f64 delta_with_overlay(const partition_t A, const partition_t C,
                                    const Ext &ext, const weight_t weight_to_A) const {
                 f64 d = 0.0;
@@ -430,8 +381,9 @@ namespace HeiProMap {
 
                 for (size_t t = 0; t < nt; ++t) {
                     if (parts[t].empty()) { continue; }
-                    weight_t w_own = 0, p_w = 0;
-                    measure_part(a, parts[t], part_ext, w_own, p_w);
+                    const weight_t p_w = waver_group_weight(g, parts[t]);
+                    weight_t w_own = 0;
+                    waver_group_ext(g, pm, a, parts[t], part_ext, w_own);
                     const partition_t to = targets[t];
                     const f64 d = delta_with_overlay(a, to, part_ext, w_own);
                     plan.gain += d;

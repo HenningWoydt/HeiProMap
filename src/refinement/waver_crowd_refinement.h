@@ -341,13 +341,6 @@ namespace HeiProMap {
             size_t degree_cap;
             GridIndex grid;
 
-            // True if v is in grp: binary search if grp is sorted, linear search otherwise.
-            static bool group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
-                if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
-                for (const vertex_t gv : grp) { if (gv == v) { return true; } }
-                return false;
-            }
-
             std::vector<vertex_t> grp;
             std::vector<std::pair<partition_t, weight_t>> ext;
             std::vector<partition_t> targets;
@@ -443,44 +436,11 @@ namespace HeiProMap {
                 }
                 if (grp.empty()) { return false; }
 
-                weight_t gw = 0;
-                if (g.uniform_v_weights) {
-                    gw = static_cast<weight_t>(grp.size());
-                } else {
-                    for (const vertex_t u : grp) { gw += g.v_weight(u); }
-                }
+                const weight_t gw = waver_group_weight(g, grp);
                 if (pm.bweights[x] - gw < pm.get_lmin(x)) { return false; }
 
-                const bool use_bsearch = grp.size() > 16;
-                if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
-
                 weight_t weight_to_own = 0;
-                ext.clear();
-                for (const vertex_t u : grp) {
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const vertex_t v = g.edges_v[j];
-                        const partition_t d = pm[v];
-                        const weight_t w = g.edge_w(j);
-                        if (d == x) {
-                            if (!group_contains(grp, v, use_bsearch)) { weight_to_own += w; }
-                            continue;
-                        }
-                        if (!ext.empty() && ext.back().first == d) {
-                            ext.back().second += w;
-                        } else {
-                            ext.emplace_back(d, w);
-                        }
-                    }
-                }
-                if (ext.size() > 1) {
-                    std::sort(ext.begin(), ext.end(), PairFirstLess());
-                    size_t wr = 0;
-                    for (size_t rd = 1; rd < ext.size(); ++rd) {
-                        if (ext[rd].first == ext[wr].first) { ext[wr].second += ext[rd].second; }
-                        else { ext[++wr] = ext[rd]; }
-                    }
-                    ext.resize(wr + 1);
-                }
+                waver_group_ext(g, pm, x, grp, ext, weight_to_own);
 
                 targets.clear();
                 targets.push_back(y);

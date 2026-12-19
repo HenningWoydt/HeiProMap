@@ -443,6 +443,59 @@ namespace HeiProMap {
             }
         };
     };
+
+    // The summed vertex weight of the group grp.
+    inline weight_t waver_group_weight(const CSRGraph &g, const std::vector<vertex_t> &grp) {
+        if (g.uniform_v_weights) { return static_cast<weight_t>(grp.size()); }
+        weight_t gw = 0;
+        for (const vertex_t u : grp) { gw += g.v_weight(u); }
+        return gw;
+    }
+
+    // True if v is in grp: binary search if grp is sorted, linear search otherwise.
+    inline bool waver_group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
+        if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
+        for (const vertex_t gv : grp) { if (gv == v) { return true; } }
+        return false;
+    }
+
+    // The edge weights of the group grp of block own without dense scratch arrays: weight_to_own to the rest of own,
+    // and ext, sorted by block, to every other block. Sorts grp if it has more than 16 vertices.
+    inline void waver_group_ext(const CSRGraph &g, const PartitionManager &pm, const partition_t own,
+                                std::vector<vertex_t> &grp, WaverGroupMoves::Ext &ext, weight_t &weight_to_own) {
+        const bool use_bsearch = grp.size() > 16;
+        if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
+        weight_to_own = 0;
+        ext.clear();
+        for (const vertex_t u : grp) {
+            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                const vertex_t v = g.edges_v[j];
+                const partition_t d = pm[v];
+                const weight_t w = g.edge_w(j);
+                if (d == own) {
+                    if (!waver_group_contains(grp, v, use_bsearch)) { weight_to_own += w; }
+                    continue;
+                }
+                if (!ext.empty() && ext.back().first == d) {
+                    ext.back().second += w;
+                } else {
+                    ext.emplace_back(d, w);
+                }
+            }
+        }
+        if (ext.size() > 1) {
+            std::sort(ext.begin(), ext.end(), PairFirstLess());
+            size_t wr = 0;
+            for (size_t rd = 1; rd < ext.size(); ++rd) {
+                if (ext[rd].first == ext[wr].first) {
+                    ext[wr].second += ext[rd].second;
+                } else {
+                    ext[++wr] = ext[rd];
+                }
+            }
+            ext.resize(wr + 1);
+        }
+    }
 } // namespace HeiProMap
 
 #endif //HEIPROMAP_WAVER_GROUP_MOVES_H
