@@ -118,24 +118,6 @@ namespace HeiProMap {
         return v;
     }
 
-    inline void line_to_ints(const std::string &line, std::vector<u64> &ints) {
-        ints.resize(line.size());
-        u64 idx = 0;
-        u64 curr_number = 0;
-        for (char c: line) {
-            if (c == ' ') {
-                ints[idx] = curr_number;
-                idx += curr_number != 0;
-                curr_number = 0;
-            } else {
-                curr_number = curr_number * 10 + (c - '0');
-            }
-        }
-        ints[idx] = curr_number;
-        idx += curr_number != 0;
-        ints.resize(idx);
-    }
-
     /**
      * Multiplies all elements in the vector.
      *
@@ -214,32 +196,6 @@ namespace HeiProMap {
         return static_cast<f64>(m) / static_cast<f64>(vec.size());
     }
 
-    template<typename T>
-    size_t argmin(const std::vector<T> &vec) {
-        size_t idx = 0;
-
-        for (size_t i = 1; i < vec.size(); ++i) {
-            if (vec[i] < vec[idx]) {
-                idx = i;
-            }
-        }
-
-        return idx;
-    }
-
-    template<typename T>
-    size_t argmax(const std::vector<T> &vec) {
-        size_t idx = 0;
-
-        for (size_t i = 1; i < vec.size(); ++i) {
-            if (vec[i] > vec[idx]) {
-                idx = i;
-            }
-        }
-
-        return idx;
-    }
-
     /**
      * Determines if an element exists in the vector. The "==" operator is used
      * to determine if elements are equal.
@@ -296,17 +252,6 @@ namespace HeiProMap {
      * @param vec The vector.
      * @return True if no duplicate exists, false else.
      */
-    template<typename T>
-    bool no_duplicates(const std::vector<T> &vec) {
-        for (u64 i = 0; i < vec.size(); ++i) {
-            for (u64 j = i + 1; j < vec.size(); ++j) {
-                if (vec[i] == vec[j]) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
 
     template<typename T>
     bool no_duplicates_sorted(const std::vector<T> &vec) {
@@ -324,13 +269,6 @@ namespace HeiProMap {
     inline bool file_exists(const std::string &path) {
         std::ifstream f(path.c_str());
         return f.good();
-    }
-
-    inline std::string read_file(const std::string &path) {
-        std::ifstream t(path);
-        std::stringstream buffer;
-        buffer << t.rdbuf();
-        return buffer.str();
     }
 
     template<typename T>
@@ -363,39 +301,6 @@ namespace HeiProMap {
         return s;
     }
 
-    template<typename T>
-    std::string concat(const std::vector<T> &vec) {
-        std::string s;
-        if (vec.empty()) {
-            s = "[]";
-            return s;
-        }
-        s = "[";
-        for (size_t i = 0; i < vec.size() - 1; ++i) {
-            s += vec[i] + ", ";
-        }
-        s += vec.back() + "]";
-
-        return s;
-    }
-
-    inline void busyFunction(float duration) {
-        auto start = std::chrono::high_resolution_clock::now();
-        auto end = start;
-        volatile float uselessResult = 0.0f;
-
-        // Continue running until the specified duration has passed
-        while (std::chrono::duration<float>(end - start).count() < duration) {
-            // Perform some meaningless calculations
-            for (int i = 0; i < 1000; ++i) {
-                uselessResult += std::sqrt(static_cast<float>(i)) * std::sqrt(static_cast<float>(i + 1));
-                uselessResult -= std::sqrt(static_cast<float>(i + 1)) * std::sqrt(static_cast<float>(i));
-            }
-            // Update the end time
-            end = std::chrono::high_resolution_clock::now();
-        }
-    }
-
     // Function to trim leading and trailing spaces
     inline std::string trim(std::string str) {
         if (str.empty()) {
@@ -416,22 +321,6 @@ namespace HeiProMap {
 
         // Resize and move the string to contain only the trimmed part
         return str.substr(start, end - start + 1);
-    }
-
-    inline bool startsWith(const std::string &s, const std::string &start) {
-        if (s.size() < start.size()) return false;
-        return s.compare(0, start.size(), start) == 0;
-    }
-
-    inline bool endsWith(const std::string &s, const std::string &end) {
-        if (s.size() < end.size()) return false;
-        return s.compare(s.size() - end.size(), end.size(), end) == 0;
-    }
-
-    inline void locked_print(std::mutex &lock, const std::string &s) {
-        lock.lock();
-        std::cout << s << std::endl;
-        lock.unlock();
     }
 
     inline f64 get_seconds(std::chrono::high_resolution_clock::time_point sp, std::chrono::high_resolution_clock::time_point ep) {
@@ -471,52 +360,6 @@ namespace HeiProMap {
         std::reverse(edges.begin(), edges.end());
     }
 
-    inline size_t own_lower_bound_guaranteed(const std::vector<EdgeVW> &edges, vertex_t v) {
-        if (edges[0].v == v) { return 0; }
-        if (edges[1].v == v) { return 1; }
-        if (edges[2].v == v) { return 2; }
-        if (edges[3].v == v) { return 3; }
-        if (edges[4].v == v) { return 4; }
-        if (edges[5].v == v) { return 5; }
-        if (edges[6].v == v) { return 6; }
-        if (edges[7].v == v) { return 7; }
-
-        size_t left = 8;
-        size_t right = edges.size();
-
-        while (left < right) {
-            size_t mid = left + (right - left) / 2;
-
-            if (edges[mid].v < v) {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-
-        // At this point, left should be the position of the vertex v.
-        return left;
-    }
-
-    inline size_t own_lower_bound_not_guaranteed(const std::vector<EdgeVW> &edges, vertex_t v) {
-        size_t left = 0;
-        size_t right = edges.size();
-
-        while (left < right) {
-            size_t mid = left + (right - left) / 2;
-
-            if (edges[mid].v < v) {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-
-        // After the loop, left is the position where `v` would go if it exists.
-        // It could be the first element that is not less than `v`.
-        return left;
-    }
-
     inline void write_partition(const std::vector<partition_t> &partition, const std::string &file_path) {
         std::ofstream out(file_path, std::ios::binary); // Open file in binary mode for faster writing
         if (!out.is_open()) return; // Ensure the file is open before proceeding
@@ -527,66 +370,6 @@ namespace HeiProMap {
         }
 
         out.close();
-    }
-
-    inline void read_partition(const std::string &file_path, std::vector<partition_t> &p) {
-        partition_t x;
-        std::fstream in(file_path);
-        vertex_t u = 0;
-        while (in >> x) {
-            p[u++] = x;
-        }
-    }
-
-    inline void move_while(const char *arr, size_t &i, const char &x, size_t size) {
-        while (i < size && arr[i] == x) {
-            ++i;
-        }
-    }
-
-    inline void move_while_not(const char *arr, size_t &i, const char &x, size_t size) {
-        while (i < size - 4) {
-            if (arr[i] == x) { return; }
-            if (arr[i + 1] == x) {
-                i += 1;
-                return;
-            }
-            if (arr[i + 2] == x) {
-                i += 2;
-                return;
-            }
-            if (arr[i + 3] == x) {
-                i += 3;
-                return;
-            }
-            i += 4;
-        }
-
-        while (i < size && arr[i] != x) {
-            ++i;
-        }
-    }
-
-    inline void str_to_ints(const std::string &str,
-                            std::vector<u64> &ints) {
-        ints.resize(str.size());
-
-        u64 idx = 0;
-        u64 curr_number = 0;
-
-        for (const char c: str) {
-            if (c == ' ') {
-                ints[idx] = curr_number;
-                idx += curr_number != 0;
-                curr_number = 0;
-            } else {
-                curr_number = curr_number * 10 + (c - '0');
-            }
-        }
-
-        ints[idx] = curr_number;
-        idx += curr_number != 0;
-        ints.resize(idx);
     }
 
     inline size_t round_up_64(std::size_t x) {
@@ -636,23 +419,6 @@ namespace HeiProMap {
     inline constexpr u64 bitsNeeded64(u64 x) {
         if (x == 0) return 1;
         return 64u - static_cast<unsigned>(__builtin_clzll(x));
-    }
-
-    // Generic for any unsigned type
-    template<typename T>
-    std::string toBinary(T value) {
-        static_assert(std::is_unsigned<T>::value, "Use unsigned types for bit printing");
-
-        constexpr size_t bits = std::numeric_limits<T>::digits; // number of value bits
-        std::string out;
-        out.reserve(bits);
-
-        for (size_t i = 0; i < bits; ++i) {
-            // Check bit from MSB (bits-1) down to LSB (0)
-            size_t shift = bits - 1 - i;
-            out.push_back((value & (T{1} << shift)) ? '1' : '0');
-        }
-        return out;
     }
 
     inline auto get_time_point() {

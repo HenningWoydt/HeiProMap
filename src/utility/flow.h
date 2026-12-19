@@ -277,8 +277,6 @@ namespace HeiProMap {
             }
         }
 
-        vertex_t get_n_scc() const { return n_scc; }
-
         void reduce() {
             scc_s_successors.clear();
             scc_t_predecessors.clear();

@@ -589,60 +589,6 @@ namespace HeiProMap {
          * Pass 2: Validate dirty pairs against clean endpoints + each other.
          * dirty_blocks should include the 2-hop neighborhood of structurally changed blocks.
          */
-        template<typename QGraphT>
-        void filter_valid_matching_incremental(const QGraphT &q_graph,
-                                               const std::vector<std::pair<partition_t, partition_t> > &input_matching,
-                                               const AlignedArray<u8> &dirty_blocks,
-                                               std::vector<std::pair<partition_t, partition_t> > &filtered_matching) {
-            filtered_matching.clear();
-            if (input_matching.empty()) {
-                return;
-            }
-
-            if (m_valid_epoch >= std::numeric_limits<u32>::max() - 3) {
-                m_valid_frozen.fill(0);
-                m_valid_epoch = 1;
-            }
-            const u32 epoch_dist2 = m_valid_epoch;
-            const u32 epoch_dist1 = m_valid_epoch + 1;
-            const u32 epoch_clean = m_valid_epoch + 2;
-            m_valid_epoch += 3;
-
-            // Pass 1: Accept clean pairs, mark endpoints at epoch_clean
-            for (const auto &pair: input_matching) {
-                const partition_t u = pair.first;
-                const partition_t v = pair.second;
-                if (!dirty_blocks[u] && !dirty_blocks[v]) {
-                    filtered_matching.push_back(pair);
-                    m_valid_frozen[u] = epoch_clean;
-                    m_valid_frozen[v] = epoch_clean;
-                }
-            }
-
-            // Pass 2: Validate dirty pairs
-            for (const auto &pair: input_matching) {
-                const partition_t u = pair.first;
-                const partition_t v = pair.second;
-                if (!dirty_blocks[u] && !dirty_blocks[v]) continue;
-
-                if (!q_graph.has_edge(u, v)) continue;
-
-                // Check against already-accepted dirty pairs (epoch_dist2 marks)
-                if (m_valid_frozen[u] >= epoch_dist2 || m_valid_frozen[v] >= epoch_dist2) {
-                    continue;
-                }
-
-                // Check distance-3 against clean pairs: 2-hop BFS for clean endpoints
-                if (has_clean_conflict(q_graph, u, epoch_clean) ||
-                    has_clean_conflict(q_graph, v, epoch_clean)) {
-                    continue;
-                }
-
-                filtered_matching.push_back(pair);
-                freeze_validation(q_graph, u, epoch_dist1, epoch_dist2);
-                freeze_validation(q_graph, v, epoch_dist1, epoch_dist2);
-            }
-        }
 
     private:
         template<typename QGraphT>

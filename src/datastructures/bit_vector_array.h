@@ -99,22 +99,6 @@ namespace HeiProMap {
             return &m_data[element_idx * m_words_per_element];
         }
 
-        inline void or_into(const size_t element_idx, u64 *dst) const {
-            ASSERT(element_idx < m_n);
-            const u64 *src = &m_data[element_idx * m_words_per_element];
-            for (size_t w = 0; w < m_words_per_element; ++w) {
-                dst[w] |= src[w];
-            }
-        }
-
-        inline void or_from(const size_t element_idx, const u64 *src) {
-            ASSERT(element_idx < m_n);
-            u64 *dst = &m_data[element_idx * m_words_per_element];
-            for (size_t w = 0; w < m_words_per_element; ++w) {
-                dst[w] |= src[w];
-            }
-        }
-
         /**
          * Finds the first bit (0 .. m_num_bits - 1) that is 0 in the combined mask.
          * Returns m_num_bits if all bits are 1.

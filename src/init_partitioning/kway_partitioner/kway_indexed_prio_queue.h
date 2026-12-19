@@ -144,15 +144,6 @@ namespace GPU_HeiPa::ModifiedMetis {
             placeAt(i, node, newkey);
         }
 
-        void updateOrInsert(int node, T key) {
-            ssize_t pos = locator_[node];
-            if (pos != -1) {
-                update(node, key);
-            } else {
-                insert(node, key);
-            }
-        }
-
         T top_key() {
             return heap_[0].key;
         }

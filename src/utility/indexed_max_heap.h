@@ -177,14 +177,6 @@ namespace HeiProMap {
             }
         }
 
-        void push_increment(const size_t key, const T val) {
-            if (entry_exists(key)) {
-                increment(key, val);
-            } else {
-                push(key, val);
-            }
-        }
-
         bool entry_exists(const size_t key) const {
             ASSERT(key < m_n);
             return m_iteration_counter[key] == m_iteration && m_indices[key] != HEAP_TOMBSTONE;

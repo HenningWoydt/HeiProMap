@@ -114,10 +114,6 @@ namespace GPU_HeiPa::ModifiedMetis {
             return heap[0].val;
         }
 
-        T topKey() const {
-            return heap[0].key;
-        }
-
         void insert(int node, T key) {
             ssize_t i = static_cast<ssize_t>(n++);
             siftUp(i, key);

@@ -377,21 +377,6 @@ namespace HeiProMap {
         }
 
     private:
-        void rebuild_managers() {
-            u64 num_blocks = p_manager.k;
-            p_manager.initialize(g.n, (partition_t) num_blocks, g.g_weight);
-            p_manager.activate_all_blocks();
-            bv_manager.initialize(g.n, (partition_t) num_blocks);
-            b_conn.initialize(g.n, g.m, (partition_t) num_blocks);
-            q.initialize((partition_t) num_blocks);
-
-            // This is a full rebuild, so we just iterate over the current graph
-            for (vertex_t u = 0; u < g.n; ++u) {
-                if (!g.vertex_exists(u)) continue;
-                // Note: partition was updated elsewhere, we need to populate managers
-                // But in partition() or refine(), managers are usually built from scratch anyway
-            }
-        }
 
         void rebuild_q(QuotientGraph &target_q) {
             u64 num_blocks = p_manager.k;

@@ -103,8 +103,6 @@ namespace HeiProMap {
             matches_size = 0;
         }
 
-        vertex_t get_partner(const vertex_t u) const { return partner[u]; }
-
         bool is_matched(const vertex_t u) const { return partner[u] != u; }
 
         void set_translation() {

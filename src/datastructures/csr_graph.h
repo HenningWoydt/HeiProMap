@@ -818,37 +818,6 @@ namespace HeiProMap {
             }
         }
 
-        void print_degree_distribution() const {
-            std::unordered_map<size_t, size_t> degree_count;
-
-            size_t max_deg = 0;
-
-            // compute degrees
-            for (vertex_t u = 0; u < n; ++u) {
-                size_t deg = neighborhoods[u + 1] - neighborhoods[u];
-                degree_count[deg]++;
-                if (deg > max_deg) {
-                    max_deg = deg;
-                }
-            }
-
-            // move to vector for sorted output
-            std::vector<std::pair<size_t, size_t> > dist;
-            dist.reserve(degree_count.size());
-
-            for (auto &p: degree_count) {
-                dist.emplace_back(p); // (degree, count)
-            }
-
-            std::sort(dist.begin(), dist.end());
-
-            // print
-            std::cout << "#degree count\n";
-            for (auto &[deg, count]: dist) {
-                std::cout << deg << " " << count << "\n";
-            }
-        }
-
     private:
         template<bool has_v_weights, bool has_e_weights>
         void read_edges(char *p, const char *end) {
