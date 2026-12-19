@@ -41,83 +41,125 @@ namespace HeiProMap {
         bool verbose = false;
     };
 
+    // Fast open-addressing hash table for the cut edges between block pairs (pair_key -> count).
+    struct WaverCutTable {
+        struct Entry {
+            u64 key = 0;
+            int64_t count = 0;
+        };
+        std::vector<Entry> table;
+        u64 mask = 0;
+
+        void init(size_t expected_elements, const int n_threads = 1) {
+            size_t cap = 16;
+            while (cap < expected_elements * 2) { cap <<= 1; }
+            mask = cap - 1;
+            table.resize(cap);
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(cap >= 65536 && n_threads > 1)
+            for (size_t i = 0; i < cap; ++i) {
+                table[i] = {0, 0};
+            }
+        }
+
+        // Lock-free parallel insert when caller guarantees all keys are unique and non-zero.
+        inline void insert_unique_parallel(u64 k, int64_t val) {
+            u64 idx = hash(k) & mask;
+            while (true) {
+                u64 cur = __atomic_load_n(&table[idx].key, __ATOMIC_RELAXED);
+                if (cur == 0) {
+                    u64 expected = 0;
+                    if (__atomic_compare_exchange_n(&table[idx].key, &expected, k, false,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                        table[idx].count = val;
+                        return;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        // Encodes an unordered block pair (x, y) of k blocks into a non-zero key (0 is the empty sentinel).
+        static inline u64 pair_key(const partition_t k, const partition_t x, const partition_t y) {
+            const u64 lo = std::min(x, y), hi = std::max(x, y);
+            return lo * static_cast<u64>(k) + hi + 1; // +1 ensures key is never 0 (empty sentinel)
+        }
+
+        static inline u64 hash(u64 x) {
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebULL;
+            x ^= x >> 31;
+            return x;
+        }
+
+        inline int64_t get(u64 k) const {
+            u64 idx = hash(k) & mask;
+            while (true) {
+                if (table[idx].key == k) { return table[idx].count; }
+                if (table[idx].key == 0) { return 0; }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        inline void add(u64 k, int64_t delta) {
+            u64 idx = hash(k) & mask;
+            while (true) {
+                if (table[idx].key == k) {
+                    table[idx].count += delta;
+                    return;
+                }
+                if (table[idx].key == 0) {
+                    table[idx].key = k;
+                    table[idx].count = delta;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+
+    // A move of smooth refinement: vertex u (weight) from block from to block to; delta < 0 is an improvement.
+    struct WaverSmoothCandidate {
+        vertex_t u;
+        partition_t from;
+        partition_t to;
+        weight_t weight;
+        f64 delta; // negative is improvement in smooth
+    };
+
+    // A block around a boundary vertex of block a: count edges of the vertex into it, cut_a the cut between a and it,
+    // (bx, by) its grid position and dist_a its grid distance to a.
+    struct WaverSmoothAround {
+        partition_t block = NO_ID;
+        int64_t count = 0;
+        int64_t cut_a = 0;
+        int64_t bx = 0;
+        int64_t by = 0;
+        f64 dist_a = 0.0;
+    };
+
+    // The thread-local scratch of smooth refinement.
+    struct WaverSmoothScratch {
+        std::vector<WaverSmoothAround> around;
+        std::vector<partition_t> touched;
+        std::vector<WaverSmoothCandidate> candidates;
+    };
+
+    // Orders the candidates by most negative delta (largest gain) first. Ties broken by the vertex (one candidate per
+    // vertex and round): the thread-local lists depend on the dynamic schedule, and the greedy commit on the order.
+    struct WaverSmoothCandidateOrder {
+        bool operator()(const WaverSmoothCandidate &x, const WaverSmoothCandidate &y) const {
+            if (x.delta != y.delta) { return x.delta < y.delta; }
+            return x.u < y.u;
+        }
+    };
+
     // Smooth refinement: single boundary vertices move to another cell where they have neighbors, if that lowers
     //   (neighbor cells) * message weight + (send regions, receive regions, values) * their weights + hops of cut edges.
     class WaverSmoothRefinement {
         using graph_t = CSRGraph;
         using p_manager_t = PartitionManager;
-
-        // Fast open-addressing hash table for cut edges between blocks (u64 key -> int64_t count)
-        struct FastCutTable {
-            struct Entry {
-                u64 key = 0;
-                int64_t count = 0;
-            };
-            std::vector<Entry> table;
-            u64 mask = 0;
-
-            void init(size_t expected_elements, const int n_threads = 1) {
-                size_t cap = 16;
-                while (cap < expected_elements * 2) { cap <<= 1; }
-                mask = cap - 1;
-                table.resize(cap);
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(cap >= 65536 && n_threads > 1)
-                for (size_t i = 0; i < cap; ++i) {
-                    table[i] = {0, 0};
-                }
-            }
-
-            // Lock-free parallel insert when caller guarantees all keys are unique and non-zero.
-            inline void insert_unique_parallel(u64 k, int64_t val) {
-                u64 idx = hash(k) & mask;
-                while (true) {
-                    u64 cur = __atomic_load_n(&table[idx].key, __ATOMIC_RELAXED);
-                    if (cur == 0) {
-                        u64 expected = 0;
-                        if (__atomic_compare_exchange_n(&table[idx].key, &expected, k, false,
-                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                            table[idx].count = val;
-                            return;
-                        }
-                    }
-                    idx = (idx + 1) & mask;
-                }
-            }
-
-            static inline u64 hash(u64 x) {
-                x ^= x >> 30;
-                x *= 0xbf58476d1ce4e5b9ULL;
-                x ^= x >> 27;
-                x *= 0x94d049bb133111ebULL;
-                x ^= x >> 31;
-                return x;
-            }
-
-            inline int64_t get(u64 k) const {
-                u64 idx = hash(k) & mask;
-                while (true) {
-                    if (table[idx].key == k) { return table[idx].count; }
-                    if (table[idx].key == 0) { return 0; }
-                    idx = (idx + 1) & mask;
-                }
-            }
-
-            inline void add(u64 k, int64_t delta) {
-                u64 idx = hash(k) & mask;
-                while (true) {
-                    if (table[idx].key == k) {
-                        table[idx].count += delta;
-                        return;
-                    }
-                    if (table[idx].key == 0) {
-                        table[idx].key = k;
-                        table[idx].count = delta;
-                        return;
-                    }
-                    idx = (idx + 1) & mask;
-                }
-            }
-        };
 
     public:
         static void refine(graph_t &g, p_manager_t &p_manager, const GridDistanceOracle &d_oracle,
@@ -129,68 +171,31 @@ namespace HeiProMap {
         }
 
     private:
-        struct CandidateMove {
-            vertex_t u;
-            partition_t from;
-            partition_t to;
-            weight_t weight;
-            f64 delta; // negative is improvement in smooth
-        };
-
-        struct AroundEntry {
-            partition_t block = NO_ID;
-            int64_t count = 0;
-            int64_t cut_a = 0;
-            int64_t bx = 0;
-            int64_t by = 0;
-            f64 dist_a = 0.0;
-        };
-
-        struct ThreadScratch {
-            std::vector<AroundEntry> around;
-            std::vector<partition_t> touched;
-            std::vector<CandidateMove> candidates;
-        };
-
-        /// Encodes an unordered block pair (x, y) into a non-zero 64-bit FastCutTable key.
-        static inline u64 pair_key(const partition_t k, const partition_t x, const partition_t y) {
-            const u64 lo = std::min(x, y), hi = std::max(x, y);
-            return lo * static_cast<u64>(k) + hi + 1; // +1 ensures key is never 0 (empty sentinel)
-        }
-
         /// Returns elapsed milliseconds since `t`.
         static inline f64 elapsed_ms(const std::chrono::steady_clock::time_point t) {
             return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
         }
 
-        /// Comparator ordering CandidateMove by most negative delta (largest gain) first.
-        static inline bool cmp_candidate_gain(const CandidateMove &x, const CandidateMove &y) {
-            // Ties broken by the vertex (one candidate per vertex and round): the thread-local lists depend on the
-            // dynamic schedule, and the greedy commit depends on the order.
-            if (x.delta != y.delta) { return x.delta < y.delta; }
-            return x.u < y.u;
-        }
-
         /// Sorts and merges thread-local candidate lists into `all_candidates` by descending gain.
-        static void sort_candidates_parallel(std::vector<ThreadScratch> &t_sc, const int n_threads,
-                                             const size_t total_cands, std::vector<CandidateMove> &all_candidates) {
+        static void sort_candidates_parallel(std::vector<WaverSmoothScratch> &t_sc, const int n_threads,
+                                             const size_t total_cands, std::vector<WaverSmoothCandidate> &all_candidates) {
             if (n_threads > 1 && total_cands >= 16384) {
                 #pragma omp parallel for schedule(static) num_threads(n_threads)
                 for (int t = 0; t < n_threads; ++t) {
-                    std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), cmp_candidate_gain);
+                    std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), WaverSmoothCandidateOrder());
                 }
-                std::vector<std::vector<CandidateMove>> cur(n_threads);
+                std::vector<std::vector<WaverSmoothCandidate>> cur(n_threads);
                 for (int t = 0; t < n_threads; ++t) cur[t] = std::move(t_sc[t].candidates);
                 while (cur.size() > 1) {
                     const size_t pairs = cur.size() / 2;
                     const size_t next_sz = (cur.size() + 1) / 2;
-                    std::vector<std::vector<CandidateMove>> nxt(next_sz);
+                    std::vector<std::vector<WaverSmoothCandidate>> nxt(next_sz);
                     #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(pairs)))
                     for (size_t i = 0; i < pairs; ++i) {
                         nxt[i].resize(cur[2 * i].size() + cur[2 * i + 1].size());
                         std::merge(cur[2 * i].begin(), cur[2 * i].end(),
                                    cur[2 * i + 1].begin(), cur[2 * i + 1].end(),
-                                   nxt[i].begin(), cmp_candidate_gain);
+                                   nxt[i].begin(), WaverSmoothCandidateOrder());
                     }
                     if (cur.size() % 2 == 1) { nxt[next_sz - 1] = std::move(cur.back()); }
                     cur = std::move(nxt);
@@ -204,7 +209,7 @@ namespace HeiProMap {
                                           std::make_move_iterator(t_sc[t].candidates.end()));
                     t_sc[t].candidates.clear();
                 }
-                std::sort(all_candidates.begin(), all_candidates.end(), cmp_candidate_gain);
+                std::sort(all_candidates.begin(), all_candidates.end(), WaverSmoothCandidateOrder());
             }
         }
 
@@ -230,7 +235,7 @@ namespace HeiProMap {
             // plus a small flat extra_bnd list for newly created boundary vertices between rounds.
             std::vector<size_t> bb_offset(k + 1, 0);
             std::vector<vertex_t> bb_verts;
-            FastCutTable cut;
+            WaverCutTable cut;
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "build_cut");
                 {
@@ -298,7 +303,7 @@ namespace HeiProMap {
                             }
                         }
                         for (const partition_t y : dirty) {
-                            my_pairs.emplace_back(pair_key(k, x, y), acc[y]);
+                            my_pairs.emplace_back(WaverCutTable::pair_key(k, x, y), acc[y]);
                             acc[y] = 0;
                         }
                         dirty.clear();
@@ -331,7 +336,7 @@ namespace HeiProMap {
                 }
             }
 
-            std::vector<ThreadScratch> t_sc(n_threads);
+            std::vector<WaverSmoothScratch> t_sc(n_threads);
 
             using clock = std::chrono::steady_clock;
             f64 total_p1_ms = 0.0, total_sort_ms = 0.0, total_p2_ms = 0.0;
@@ -423,7 +428,7 @@ namespace HeiProMap {
 
                         const size_t n_ar = sc.around.size();
                         for (auto &e: sc.around) {
-                            e.cut_a = cut.get(pair_key(k, a, e.block));
+                            e.cut_a = cut.get(WaverCutTable::pair_key(k, a, e.block));
                             grid.xy(e.block, e.bx, e.by);
                             e.dist_a = grid_distance(ax, ay, e.bx, e.by);
                         }
@@ -439,7 +444,7 @@ namespace HeiProMap {
                             for (size_t i = 0; i < n_ar; ++i) {
                                 for (size_t j = i + 1; j < n_ar; ++j) {
                                     if (has_room_small[i] || has_room_small[j]) {
-                                        const int64_t c_ij = cut.get(pair_key(k, sc.around[i].block, sc.around[j].block));
+                                        const int64_t c_ij = cut.get(WaverCutTable::pair_key(k, sc.around[i].block, sc.around[j].block));
                                         cut_bc_small[i][j] = c_ij;
                                         cut_bc_small[j][i] = c_ij;
                                     }
@@ -468,7 +473,7 @@ namespace HeiProMap {
                                     const auto &other = sc.around[oi];
                                     const int64_t n_c = other.count;
                                     const int64_t before_a = other.cut_a, after_a = before_a - n_c;
-                                    const int64_t before_b = use_small_cache ? cut_bc_small[ci][oi] : cut.get(pair_key(k, b, other.block));
+                                    const int64_t before_b = use_small_cache ? cut_bc_small[ci][oi] : cut.get(WaverCutTable::pair_key(k, b, other.block));
                                     const int64_t after_b = before_b + n_c;
                                     pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
                                     const f64 d_bc = grid_distance(cand.bx, cand.by, other.bx, other.by);
@@ -513,7 +518,7 @@ namespace HeiProMap {
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
 
-                std::vector<CandidateMove> all_candidates;
+                std::vector<WaverSmoothCandidate> all_candidates;
                 if (total_cands > 0) {
                     sort_candidates_parallel(t_sc, n_threads, total_cands, all_candidates);
                     total_sort_ms += elapsed_ms(t_sort_start);
@@ -565,14 +570,14 @@ namespace HeiProMap {
 
                         // Apply the move
                         for (const auto &e: sc0.around) {
-                            cut.add(pair_key(k, a, e.block), -e.count);
+                            cut.add(WaverCutTable::pair_key(k, a, e.block), -e.count);
                         }
                         if (to_a > 0) {
-                            cut.add(pair_key(k, best, a), to_a);
+                            cut.add(WaverCutTable::pair_key(k, best, a), to_a);
                         }
                         for (const auto &e: sc0.around) {
                             if (e.block != best) {
-                                cut.add(pair_key(k, best, e.block), e.count);
+                                cut.add(WaverCutTable::pair_key(k, best, e.block), e.count);
                             }
                         }
 
