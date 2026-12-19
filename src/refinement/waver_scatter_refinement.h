@@ -66,6 +66,41 @@ namespace HeiProMap {
         bool verbose = false;     // print the statistics of every round
     };
 
+    // One part of a scatter plan: the vertices of the group that move to block to.
+    struct WaverScatterPart {
+        partition_t to;
+        std::vector<vertex_t> vertices;
+        WaverGroupMoves::Ext ext;
+        weight_t weight_to_own;
+        weight_t weight;
+    };
+
+    // A scatter plan: spreads the sender group of block a towards b (total_weight) over b and its neighbors.
+    struct WaverScatterPlan {
+        partition_t a = NO_ID;
+        partition_t b = NO_ID;
+        weight_t total_weight = 0;
+        f64 gain = 0.0;
+        std::vector<WaverScatterPart> parts;
+    };
+
+    // Orders plans by gain, highest first; ties broken by (a, b), unique per plan: the order of the plans depends on
+    // the thread schedule of phase 1.
+    struct WaverScatterPlanOrder {
+        bool operator()(const WaverScatterPlan &x, const WaverScatterPlan &y) const {
+            if (x.gain != y.gain) { return x.gain > y.gain; }
+            if (x.a != y.a) { return x.a < y.a; }
+            return x.b < y.b;
+        }
+    };
+
+    // A pending change dw of the quotient edge weight between blocks x < y in the overlay of a scatter worker.
+    struct WaverScatterQDelta {
+        partition_t x;
+        partition_t y;
+        int64_t dw;
+    };
+
     // Orders the vertices of a scatter group by their best affinity to a target, highest first.
     struct WaverScatterAffinityOrder {
         const std::vector<f64> &best_affinity;
@@ -95,33 +130,6 @@ namespace HeiProMap {
                           const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                           MemoryPool *t_pool = nullptr)
                 : E(t_g, t_pm, t_bv, t_oracle, t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, t_pool), cfg(t_cfg) {}
-
-
-            struct ScatterPart {
-                partition_t to;
-                std::vector<vertex_t> vertices;
-                Ext ext;
-                weight_t weight_to_own;
-                weight_t weight;
-            };
-
-            struct ScatterPlan {
-                partition_t a = NO_ID;
-                partition_t b = NO_ID;
-                weight_t total_weight = 0;
-                f64 gain = 0.0;
-                std::vector<ScatterPart> parts;
-            };
-
-            // Orders plans by gain, highest first; ties broken by (a, b), unique per plan: the order of the plans
-            // depends on the thread schedule of phase 1.
-            struct ScatterPlanOrder {
-                bool operator()(const ScatterPlan &x, const ScatterPlan &y) const {
-                    if (x.gain != y.gain) { return x.gain > y.gain; }
-                    if (x.a != y.a) { return x.a < y.a; }
-                    return x.b < y.b;
-                }
-            };
 
             auto &get_quotient() { return quotient; }
 
@@ -153,12 +161,6 @@ namespace HeiProMap {
             const WaverScatterRefinementConfiguration &cfg;
             f64 alpha_end, beta_end, alpha_link, beta_link;
 
-            struct QDelta {
-                partition_t x;
-                partition_t y;
-                int64_t dw;
-            };
-
             std::vector<partition_t> nbr_targets;
             std::vector<std::vector<vertex_t>> groups;
             std::vector<weight_t> group_weights;
@@ -168,7 +170,7 @@ namespace HeiProMap {
             std::vector<f64> best_affinity;
             std::vector<size_t> order;
             std::vector<std::vector<vertex_t>> parts;
-            std::vector<QDelta> q_overlay;
+            std::vector<WaverScatterQDelta> q_overlay;
             Ext part_ext;
 
             weight_t eff_weight(const partition_t u, const partition_t v) const {
@@ -282,9 +284,6 @@ namespace HeiProMap {
             }
 
         public:
-            using ScatterPart = ScatterEngine::ScatterPart;
-            using ScatterPlan = ScatterEngine::ScatterPlan;
-
             ScatterWorker(const graph_t &t_g, const p_manager_t &t_pm, const bv_manager_t &t_bv,
                           const typename Base::Quotient &t_q, const GridDistanceOracle &t_oracle,
                           const WaverScatterRefinementConfiguration &t_cfg,
@@ -293,7 +292,7 @@ namespace HeiProMap {
                   alpha_end(t_ae), beta_end(t_be), alpha_link(t_al), beta_link(t_bl) {}
 
             // Explore all quotient edges (a, b) of block a in a single boundary scan of a.
-            void explore_block(const partition_t a, std::vector<ScatterPlan> &out_plans) {
+            void explore_block(const partition_t a, std::vector<WaverScatterPlan> &out_plans) {
                 const auto &row_a = shared_q.neighbors_const(a);
                 const size_t n_nbr = row_a.size();
                 if (n_nbr == 0) { return; }
@@ -399,7 +398,7 @@ namespace HeiProMap {
                     if (!feasible) { continue; }
 
                     q_overlay.clear();
-                    ScatterPlan plan;
+                    WaverScatterPlan plan;
                     plan.a = a;
                     plan.b = b;
                     plan.total_weight = gw;
@@ -419,7 +418,7 @@ namespace HeiProMap {
                         if (w_own > 0) {
                             add_q_delta(a, to, static_cast<int64_t>(w_own));
                         }
-                        plan.parts.push_back(ScatterPart{to, std::move(parts[t]), {}, w_own, p_w});
+                        plan.parts.push_back(WaverScatterPart{to, std::move(parts[t]), {}, w_own, p_w});
                     }
                     if (plan.gain > cfg.min_gain) {
                         out_plans.push_back(std::move(plan));
@@ -450,9 +449,7 @@ namespace HeiProMap {
             // Build all quotient rows once in parallel; Phase 2 updates them incrementally across rounds.
             engine.get_quotient().build_all_parallel(n_threads);
 
-            using ScatterPlan = ScatterEngine::ScatterPlan;
-
-            std::vector<std::vector<ScatterPlan>> thread_plans(n_threads);
+            std::vector<std::vector<WaverScatterPlan>> thread_plans(n_threads);
             std::vector<u32> block_touched_stamp(K, 0);
             u32 current_stamp = 0;
 
@@ -477,7 +474,7 @@ namespace HeiProMap {
                 }
 
                 // Phase 2: Serial merge, sort descending by gain, check capacity/ownership, and commit
-                std::vector<ScatterPlan> all_plans;
+                std::vector<WaverScatterPlan> all_plans;
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += thread_plans[t].size();
                 all_plans.reserve(total_cands);
@@ -492,7 +489,7 @@ namespace HeiProMap {
                 f64 round_gain = 0.0;
 
                 if (!all_plans.empty()) {
-                    std::sort(all_plans.begin(), all_plans.end(), ScatterEngine::ScatterPlanOrder());
+                    std::sort(all_plans.begin(), all_plans.end(), WaverScatterPlanOrder());
 
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &plan : all_plans) { total_theoretical_gain += plan.gain; }
