@@ -18,6 +18,7 @@
 #include "../utility/profiler.h"
 #include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
+#include "waver_quotient_rows.h"
 #include "waver_region_load.h"
 
 namespace HeiProMap {
@@ -34,6 +35,15 @@ namespace HeiProMap {
         f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         u64 threads = 1;
         bool verbose = false;
+    };
+
+    // Orders the messages (mean cover, (a, b)) by mean cover, highest first; ties broken by the message (a, b), since
+    // the gather order depends on the dynamic schedule.
+    struct WaverCrowdMessageOrder {
+        bool operator()(const std::pair<f64, std::pair<partition_t, partition_t>> &x,
+                        const std::pair<f64, std::pair<partition_t, partition_t>> &y) const {
+            return x.first != y.first ? x.first > y.first : x.second < y.second;
+        }
     };
 
     // Crowd refinement: shortens and separates the bounding boxes of the messages.
@@ -65,6 +75,17 @@ namespace HeiProMap {
             std::vector<vertex_t> group;
         };
 
+        // Orders the candidates by gain, highest first. Ties broken by (from, to, via); (from, via) is unique per
+        // candidate, since two messages of one block can lead to the same target with different groups. The
+        // candidate order depends on the dynamic schedule, the greedy commit on the order.
+        struct CrowdCandidateOrder {
+            bool operator()(const CrowdCandidate &x, const CrowdCandidate &y) const {
+                if (x.gain != y.gain) { return x.gain > y.gain; }
+                if (x.from != y.from) { return x.from < y.from; }
+                return x.to != y.to ? x.to < y.to : x.via < y.via;
+            }
+        };
+
     private:
         class CrowdEngine : public Base::Engine<GridDistanceOracle> {
             using E = Base::Engine<GridDistanceOracle>;
@@ -75,6 +96,19 @@ namespace HeiProMap {
                 partition_t p, q;   // p < q
                 weight_t delta;
             };
+
+            struct PairChangeOrder {
+                bool operator()(const PairChange &a, const PairChange &b) const {
+                    return a.p != b.p ? a.p < b.p : a.q < b.q;
+                }
+            };
+
+            // Adds the change d of the pair weight (p, q) to out, with p < q; skips p == q and d == 0.
+            static void add_pair_change(partition_t p, partition_t q, const weight_t d, std::vector<PairChange> &out) {
+                if (p == q || d == 0) { return; }
+                if (p > q) { std::swap(p, q); }
+                out.push_back({p, q, d});
+            }
 
         public:
             CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
@@ -212,20 +246,13 @@ namespace HeiProMap {
             // The change of the pair weights if the group moves from x to c.
             void pair_changes(const partition_t x, const partition_t c, const Base::Candidate &group,
                               std::vector<PairChange> &out) const {
-                auto add = [&](partition_t p, partition_t q, weight_t d) {
-                    if (p == q || d == 0) { return; }
-                    if (p > q) { std::swap(p, q); }
-                    out.push_back({p, q, d});
-                };
                 out.clear();
                 for (const auto &[d, w]: group.ext) {
-                    add(x, d, -w);
-                    if (d != c) { add(c, d, w); }
+                    add_pair_change(x, d, -w, out);
+                    if (d != c) { add_pair_change(c, d, w, out); }
                 }
-                add(x, c, group.weight_to_own);
-                std::sort(out.begin(), out.end(), [](const PairChange &a, const PairChange &b) {
-                    return a.p != b.p ? a.p < b.p : a.q < b.q;
-                });
+                add_pair_change(x, c, group.weight_to_own, out);
+                std::sort(out.begin(), out.end(), PairChangeOrder());
                 size_t w = 0;
                 for (size_t i = 0; i < out.size(); ++i) {
                     if (w > 0 && out[w - 1].p == out[i].p && out[w - 1].q == out[i].q) {
@@ -302,6 +329,26 @@ namespace HeiProMap {
             struct AppliedBox { Box b; int sign; };
             struct PairChange { partition_t p, q; int64_t delta; };
 
+            struct PairChangeOrder {
+                bool operator()(const PairChange &a, const PairChange &b) const {
+                    return a.p != b.p ? a.p < b.p : a.q < b.q;
+                }
+            };
+
+            // Adds the change d of the pair weight (p, q) to changes, with p < q; skips p == q and d == 0.
+            void add_pair_change(partition_t p, partition_t q, const int64_t d) {
+                if (p == q || d == 0) { return; }
+                if (p > q) { std::swap(p, q); }
+                changes.push_back({p, q, d});
+            }
+
+            // True if v is in grp: binary search if grp is sorted, linear search otherwise.
+            static bool group_contains(const std::vector<vertex_t> &grp, const vertex_t v, const bool sorted) {
+                if (sorted) { return std::binary_search(grp.begin(), grp.end(), v); }
+                for (const vertex_t gv : grp) { if (gv == v) { return true; } }
+                return false;
+            }
+
             std::vector<vertex_t> grp;
             std::vector<std::pair<partition_t, weight_t>> ext;
             std::vector<partition_t> targets;
@@ -333,20 +380,13 @@ namespace HeiProMap {
 
             int64_t price_readonly(const partition_t x, const partition_t c,
                                    const weight_t weight_to_own, bool &ok) {
-                auto add = [&](partition_t p, partition_t q, int64_t d) {
-                    if (p == q || d == 0) { return; }
-                    if (p > q) { std::swap(p, q); }
-                    changes.push_back({p, q, d});
-                };
                 changes.clear();
                 for (const auto &[d, w] : ext) {
-                    add(x, d, -static_cast<int64_t>(w));
-                    if (d != c) { add(c, d, static_cast<int64_t>(w)); }
+                    add_pair_change(x, d, -static_cast<int64_t>(w));
+                    if (d != c) { add_pair_change(c, d, static_cast<int64_t>(w)); }
                 }
-                add(x, c, static_cast<int64_t>(weight_to_own));
-                std::sort(changes.begin(), changes.end(), [](const PairChange &a, const PairChange &b) {
-                    return a.p != b.p ? a.p < b.p : a.q < b.q;
-                });
+                add_pair_change(x, c, static_cast<int64_t>(weight_to_own));
+                std::sort(changes.begin(), changes.end(), PairChangeOrder());
                 size_t wr = 0;
                 for (size_t i = 0; i < changes.size(); ++i) {
                     if (wr > 0 && changes[wr - 1].p == changes[i].p && changes[wr - 1].q == changes[i].q) {
@@ -436,11 +476,6 @@ namespace HeiProMap {
 
                 const bool use_bsearch = grp.size() > 16;
                 if (use_bsearch) { std::sort(grp.begin(), grp.end()); }
-                auto in_grp = [&](const vertex_t v) {
-                    if (use_bsearch) { return std::binary_search(grp.begin(), grp.end(), v); }
-                    for (const vertex_t gv : grp) { if (gv == v) { return true; } }
-                    return false;
-                };
 
                 weight_t weight_to_own = 0;
                 ext.clear();
@@ -450,7 +485,7 @@ namespace HeiProMap {
                         const partition_t d = pm[v];
                         const weight_t w = g.edge_w(j);
                         if (d == x) {
-                            if (!in_grp(v)) { weight_to_own += w; }
+                            if (!group_contains(grp, v, use_bsearch)) { weight_to_own += w; }
                             continue;
                         }
                         if (!ext.empty() && ext.back().first == d) {
@@ -461,7 +496,7 @@ namespace HeiProMap {
                     }
                 }
                 if (ext.size() > 1) {
-                    std::sort(ext.begin(), ext.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+                    std::sort(ext.begin(), ext.end(), PairFirstLess());
                     size_t wr = 0;
                     for (size_t rd = 1; rd < ext.size(); ++rd) {
                         if (ext[rd].first == ext[wr].first) { ext[wr].second += ext[rd].second; }
@@ -505,6 +540,9 @@ namespace HeiProMap {
                 return true;
             }
         };
+
+        // One FNV-1a step of the determinism trace hashes.
+        static u64 trace_mix(const u64 h, const u64 x) { return (h ^ x) * 1099511628211ULL; }
 
     public:
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
@@ -577,11 +615,8 @@ namespace HeiProMap {
 
                 const size_t keep_n = std::max<size_t>(1, static_cast<size_t>(config.top_fraction * static_cast<f64>(messages.size())));
                 if (keep_n < messages.size()) {
-                    // Ties broken by the message (a, b): the gather order depends on the dynamic schedule.
                     std::nth_element(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(keep_n), messages.end(),
-                                     [](const auto &x, const auto &y) {
-                                         return x.first != y.first ? x.first > y.first : x.second < y.second;
-                                     });
+                                     WaverCrowdMessageOrder());
                     messages.resize(keep_n);
                 }
 
@@ -628,15 +663,7 @@ namespace HeiProMap {
                 f64 round_gain = 0.0;
 
                 if (!all_candidates.empty()) {
-                    std::sort(all_candidates.begin(), all_candidates.end(),
-                              [](const CrowdCandidate &x, const CrowdCandidate &y) {
-                                  // Ties broken by (from, to, via); (from, via) is unique per candidate, since two
-                                  // messages of one block can lead to the same target with different groups. The
-                                  // candidate order depends on the dynamic schedule, the greedy commit on the order.
-                                  if (x.gain != y.gain) { return x.gain > y.gain; }
-                                  if (x.from != y.from) { return x.from < y.from; }
-                                  return x.to != y.to ? x.to < y.to : x.via < y.via;
-                              });
+                    std::sort(all_candidates.begin(), all_candidates.end(), CrowdCandidateOrder());
 
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) { total_theoretical_gain += static_cast<f64>(cand.gain); }
@@ -687,19 +714,18 @@ namespace HeiProMap {
                 if (config.verbose) {
                     // Determinism tracing: the candidates in commit order (with their vertex groups, as sets and in
                     // order) and the partition after the round.
-                    const auto mix = [](u64 h, const u64 x) { return (h ^ x) * 1099511628211ULL; };
                     u64 h_cand = 1469598103934665603ULL, h_group_set = h_cand, h_group_order = h_cand;
                     for (const auto &cand : all_candidates) {
-                        h_cand = mix(mix(mix(h_cand, cand.from), cand.to), static_cast<u64>(cand.gain));
+                        h_cand = trace_mix(trace_mix(trace_mix(h_cand, cand.from), cand.to), static_cast<u64>(cand.gain));
                         u64 members = 0;
                         for (const vertex_t u : cand.group) {
-                            members += mix(1469598103934665603ULL, u);
-                            h_group_order = mix(h_group_order, u);
+                            members += trace_mix(1469598103934665603ULL, u);
+                            h_group_order = trace_mix(h_group_order, u);
                         }
-                        h_group_set = mix(mix(h_group_set, cand.group.size()), members);
+                        h_group_set = trace_mix(trace_mix(h_group_set, cand.group.size()), members);
                     }
                     u64 h_part = 1469598103934665603ULL;
-                    for (vertex_t u = 0; u < g.n; ++u) { h_part = mix(h_part, p_manager.partition[u]); }
+                    for (vertex_t u = 0; u < g.n; ++u) { h_part = trace_mix(h_part, p_manager.partition[u]); }
                     std::cout << "[crowd] round " << round << ": " << all_candidates.size() << " candidates, "
                               << committed << " committed, overlap gain " << round_gain << std::hex
                               << " cand=" << h_cand << " group_set=" << h_group_set << " group_order=" << h_group_order
