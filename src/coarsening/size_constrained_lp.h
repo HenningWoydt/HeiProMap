@@ -600,6 +600,66 @@ namespace HeiProMap {
         // Core LP iterations
         // =====================================================================
 
+        /// the cluster u joins: the neighbouring cluster with the highest rating that has room, its own if it ties
+        template<bool t_uniform_v_weights, bool t_uniform_e_weights, EdgeRatingFunction t_rating_function>
+        inline vertex_t best_cluster(const graph_t &g, const p_manager_t &p_manager, const Mapping &mapping, const weight_t max_w,
+                                     const vertex_t u, const weight_t u_w, FlatMap<vertex_t, f32> &flat_map,
+                                     std::unordered_map<vertex_t, f32> &hash_map) {
+            const partition_t u_id = p_manager[u];
+            const vertex_t current_id = mapping.get(u);
+            f32 current_id_w = 0;
+
+            vertex_t best_id = current_id;
+            f32 best_weight = 0;
+
+            const size_t deg_u = g.deg(u);
+            const bool use_hash = deg_u > 256;
+            if (use_hash) { hash_map.clear(); }
+            else { flat_map.clear(); }
+
+            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                const vertex_t v = g.edges_v[j];
+                if (u_id != p_manager[v]) { continue; }
+
+                const weight_t v_w = t_uniform_v_weights ? 1 : g.v_weight(v);
+                const weight_t ew = t_uniform_e_weights ? 1 : g.edges_w[j];
+                const f32 edge_rating = compute_edge_rating<t_uniform_v_weights, t_uniform_e_weights, t_rating_function>(g, u, v, u_w, v_w, ew);
+
+                const vertex_t id = mapping.get(v);
+                if (id == current_id) {
+                    current_id_w += edge_rating;
+                } else if (u_w + cluster_weights[id] <= max_w) {
+                    if (use_hash) {
+                        auto it = hash_map.find(id);
+                        if (it != hash_map.end()) {
+                            it->second += edge_rating;
+                            if (it->second > best_weight) {
+                                best_weight = it->second;
+                                best_id = id;
+                            }
+                        } else {
+                            hash_map.emplace(id, edge_rating);
+                            if (edge_rating > best_weight) {
+                                best_weight = edge_rating;
+                                best_id = id;
+                            }
+                        }
+                    } else {
+                        const f32 new_w = flat_map.add_and_ret(id, edge_rating);
+                        if (new_w > best_weight) {
+                            best_weight = new_w;
+                            best_id = id;
+                        }
+                    }
+                }
+            }
+
+            if (current_id_w >= best_weight) {
+                best_id = current_id;
+            }
+            return best_id;
+        }
+
         template<bool t_uniform_v_weights, bool t_uniform_e_weights, EdgeRatingFunction t_rating_function>
         u64 cluster_threaded(const graph_t &g,
                              const p_manager_t &p_manager,
@@ -622,58 +682,8 @@ namespace HeiProMap {
                     if (active[u] == 0) { continue; }
 
                     const weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);
-                    const partition_t u_id = p_manager[u];
                     const vertex_t current_id = mapping.get(u);
-                    f32 current_id_w = 0;
-
-                    vertex_t best_id = current_id;
-                    f32 best_weight = 0;
-
-                    const size_t deg_u = g.deg(u);
-                    const bool use_hash = deg_u > 256;
-                    if (use_hash) { hash_map.clear(); }
-                    else { flat_map.clear(); }
-
-                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                        const vertex_t v = g.edges_v[j];
-                        if (u_id != p_manager[v]) { continue; }
-
-                        const weight_t v_w = t_uniform_v_weights ? 1 : g.v_weight(v);
-                        const weight_t ew = t_uniform_e_weights ? 1 : g.edges_w[j];
-                        const f32 edge_rating = compute_edge_rating<t_uniform_v_weights, t_uniform_e_weights, t_rating_function>(g, u, v, u_w, v_w, ew);
-
-                        const vertex_t id = mapping.get(v);
-                        if (id == current_id) {
-                            current_id_w += edge_rating;
-                        } else if (u_w + cluster_weights[id] <= max_w) {
-                            if (use_hash) {
-                                auto it = hash_map.find(id);
-                                if (it != hash_map.end()) {
-                                    it->second += edge_rating;
-                                    if (it->second > best_weight) {
-                                        best_weight = it->second;
-                                        best_id = id;
-                                    }
-                                } else {
-                                    hash_map.emplace(id, edge_rating);
-                                    if (edge_rating > best_weight) {
-                                        best_weight = edge_rating;
-                                        best_id = id;
-                                    }
-                                }
-                            } else {
-                                const f32 new_w = flat_map.add_and_ret(id, edge_rating);
-                                if (new_w > best_weight) {
-                                    best_weight = new_w;
-                                    best_id = id;
-                                }
-                            }
-                        }
-                    }
-
-                    if (current_id_w >= best_weight) {
-                        best_id = current_id;
-                    }
+                    const vertex_t best_id = best_cluster<t_uniform_v_weights, t_uniform_e_weights, t_rating_function>(g, p_manager, mapping, max_w, u, u_w, flat_map, hash_map);
 
                     if (best_id != current_id) {
                         mapping.set(u, best_id);
@@ -712,60 +722,9 @@ namespace HeiProMap {
                 const vertex_t u = flat_vertices[i];
                 if (active[u] == 0) { continue; }
 
-                const weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);
-                const partition_t u_id = p_manager[u];
-                const vertex_t current_id = mapping.get(u);
-                f32 current_id_w = 0;
-
-                vertex_t best_id = current_id;
-                f32 best_weight = 0;
-
-                const size_t deg_u = g.deg(u);
-                const bool use_hash = deg_u > 256;
-                if (use_hash) { hash_map.clear(); }
-                else { flat_map.clear(); }
-
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const vertex_t v = g.edges_v[j];
-                    if (u_id != p_manager[v]) { continue; }
-
-                    const weight_t v_w = t_uniform_v_weights ? 1 : g.v_weight(v);
-                    const weight_t ew = t_uniform_e_weights ? 1 : g.edges_w[j];
-                    const f32 edge_rating = compute_edge_rating<t_uniform_v_weights, t_uniform_e_weights, t_rating_function>(g, u, v, u_w, v_w, ew);
-
-                    const vertex_t id = mapping.get(v);
-                    if (id == current_id) {
-                        current_id_w += edge_rating;
-                    } else if (u_w + cluster_weights[id] <= max_w) {
-                        if (use_hash) {
-                            auto it = hash_map.find(id);
-                            if (it != hash_map.end()) {
-                                it->second += edge_rating;
-                                if (it->second > best_weight) {
-                                    best_weight = it->second;
-                                    best_id = id;
-                                }
-                            } else {
-                                hash_map.emplace(id, edge_rating);
-                                if (edge_rating > best_weight) {
-                                    best_weight = edge_rating;
-                                    best_id = id;
-                                }
-                            }
-                        } else {
-                            const f32 new_w = flat_map.add_and_ret(id, edge_rating);
-                            if (new_w > best_weight) {
-                                best_weight = new_w;
-                                best_id = id;
-                            }
-                        }
-                    }
-                }
-
-                if (current_id_w >= best_weight) {
-                    best_weight = current_id_w;
-                    best_id = current_id;
-                }
+            const weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);
+            const vertex_t current_id = mapping.get(u);
+            const vertex_t best_id = best_cluster<t_uniform_v_weights, t_uniform_e_weights, t_rating_function>(g, p_manager, mapping, max_w, u, u_w, flat_map, hash_map);
 
                 if (best_id != current_id) {
                     mapping.set(u, best_id);
