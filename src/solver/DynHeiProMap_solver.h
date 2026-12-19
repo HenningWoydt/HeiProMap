@@ -42,7 +42,7 @@
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/block_conn.h"
 #include "../init_partitioning/heipromap_partition.h"
-#include "../refinement/label_propagation_refinement.h"
+#include "../refinement/simple_label_propagation_refinement.h"
 #include "../configuration/DynHeiProMap_configuration.h"
 #include "../utility/profiler.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
@@ -69,7 +69,6 @@ namespace HeiProMap {
 
         PartitionManager p_manager;
         BoundaryVertexManager bv_manager;
-        BlockConn b_conn;
 
         std::vector<partition_t> previous_partition;
         std::vector<partition_t> initial_partition;
@@ -188,7 +187,6 @@ namespace HeiProMap {
                 p_manager.initialize(g.n, (partition_t) num_blocks, g.g_weight);
                 p_manager.activate_all_blocks();
                 bv_manager.initialize(g.n, (partition_t) num_blocks);
-                b_conn.initialize(g.n, g.m, (partition_t) num_blocks);
                 q.initialize((partition_t) num_blocks);
                 initial_q.initialize((partition_t) num_blocks);
 
@@ -311,7 +309,6 @@ namespace HeiProMap {
             p_manager.initialize(0, (partition_t) num_blocks, 0);
             p_manager.activate_all_blocks();
             bv_manager.initialize(0, (partition_t) num_blocks);
-            b_conn.initialize(0, 0, (partition_t) num_blocks);
             q.initialize((partition_t) num_blocks);
             initial_q.initialize((partition_t) num_blocks);
 
@@ -539,35 +536,9 @@ namespace HeiProMap {
                 }
             }
 
-            // Initialize managers (fully for now, later incrementally)
+            // Boundary vertices of the current partition (rebuilt for now, later incrementally)
             bv_manager.initialize(csr_g.n, (partition_t) num_blocks);
-            b_conn.initialize(csr_g.n, csr_g.m, (partition_t) num_blocks);
-            b_conn.reset_build();
-            q.initialize((partition_t) num_blocks);
-
-            // Populate structures
-            for (vertex_t u = 0; u < csr_g.n; ++u) {
-                b_conn.begin_vertex(csr_g, u);
-                partition_t u_id = p_manager[u];
-                for (size_t i = csr_g.neighborhoods[u]; i < csr_g.neighborhoods[u + 1]; ++i) {
-                    vertex_t v = csr_g.edges_v[i];
-                    weight_t w = csr_g.edge_w(i);
-                    partition_t v_id = p_manager[v];
-                    b_conn.add_connection(u, v_id, w);
-                    if (u_id != v_id) {
-                        bv_manager.add(u, u_id);
-                        if (u < v) q.add_edge(u_id, v_id, w);
-                    }
-                }
-            }
-
-            // Initialize and run refinement
-            ::HeiProMap::LabelPropagationConfiguration lp_config("Label Propagation");
-            lp_config.enabled = true;
-            lp_config.max_iteration = num_iterations;
-
-            ::HeiProMap::LabelPropagationRefinement<false> lp_refine;
-            lp_refine.initialize(csr_g.n, csr_g.m, (partition_t) num_blocks, (u32) config.n_threads, (u32) config.seed, lp_config);
+            bv_manager.build_from_graph(csr_g, p_manager, config.n_threads);
 
             // the refiner reads the per-block limits from the partition manager
             const weight_t lmax = std::ceil((1.0 + config.imbalance) * ((f64) csr_g.g_weight / (f64) num_blocks));
@@ -575,7 +546,18 @@ namespace HeiProMap {
                 p_manager.set_lmax(i, lmax);
             }
 
-            lp_refine.refine(csr_g, oracle, bv_manager, p_manager, q, b_conn);
+            // Initialize and run refinement. The simple refiner needs neither the quotient graph nor the block
+            // connectivity (both switched off), the arguments only fill its interface.
+            ::HeiProMap::SimpleLabelPropagationConfiguration lp_config("Simple Label Propagation");
+            lp_config.enabled = true;
+            lp_config.max_iteration = num_iterations;
+            lp_config.enable_q_graph = false;
+            lp_config.enable_block_conn = false;
+
+            BlockConn no_block_conn;
+            ::HeiProMap::SimpleLabelPropagationRefinement<false> lp_refine;
+            lp_refine.initialize(csr_g.n, csr_g.m, (partition_t) num_blocks, (u32) config.n_threads, (u32) config.seed, lp_config);
+            lp_refine.refine(csr_g, oracle, bv_manager, p_manager, q, no_block_conn);
 
 
             total_migration_cost_from_start += calculate_migration_cost(partition_before, p_manager.partition.get_vector());

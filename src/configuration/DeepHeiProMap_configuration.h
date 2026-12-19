@@ -304,10 +304,8 @@ namespace HeiProMap {
 
         // refinement
         SimpleLabelPropagationConfiguration deep_label_propagation_refinement_config = SimpleLabelPropagationConfiguration("Deep Label Propagation Refinement");
-        QuotientGraphRefinementConfiguration deep_quotient_graph_refinement_config = QuotientGraphRefinementConfiguration("Deep Quotient Graph Refinement");
         SimpleQuotientGraphRefinementConfiguration deep_simple_qg_refinement_config = SimpleQuotientGraphRefinementConfiguration("Deep Simple QG Refinement");
         SimpleFlowBasedRefinementConfiguration deep_simple_flow_based_refinement_config = SimpleFlowBasedRefinementConfiguration("Deep Simple Flow Based Refinement");
-        FlowBasedRefinementConfiguration deep_flow_based_refinement_config = FlowBasedRefinementConfiguration("Deep Flow Based Refinement");
 
         // datastructure flags
         bool enable_q_graph = true;
@@ -532,12 +530,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_quotient_graph_refinement_config.enabled = false;
-            deep_quotient_graph_refinement_config.max_iteration = 2;
-            deep_quotient_graph_refinement_config.alpha = 5.0;
-            deep_quotient_graph_refinement_config.min_n_steps = 3;
-            deep_quotient_graph_refinement_config.use_preemptive_exit = true;
-
             deep_simple_qg_refinement_config.enabled = true;
             deep_simple_qg_refinement_config.max_iteration = 2;
             deep_simple_qg_refinement_config.alpha = 5.0;
@@ -546,16 +538,6 @@ namespace HeiProMap {
 
             deep_simple_flow_based_refinement_config.enabled = false;
             deep_simple_flow_based_refinement_config.max_global_iteration = 1;
-
-            deep_flow_based_refinement_config.enabled = false;
-            deep_flow_based_refinement_config.max_global_iteration = 1;
-            deep_flow_based_refinement_config.max_local_iteration = 1;
-            deep_flow_based_refinement_config.alpha = 1.0;
-            deep_flow_based_refinement_config.alpha_upper_bound = 64.0;
-            deep_flow_based_refinement_config.alpha_modifier = 2.0;
-            deep_flow_based_refinement_config.use_closed_vertex_set = true;
-            deep_flow_based_refinement_config.always_include_boundary = true;
-            deep_flow_based_refinement_config.closed_vertex_sets_repeats = 500;
 
             // datastructure flags
             enable_q_graph = false;
@@ -583,8 +565,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_quotient_graph_refinement_config.enabled = false;
-
             deep_simple_qg_refinement_config.enabled = true;
             deep_simple_qg_refinement_config.max_iteration = 2;
             deep_simple_qg_refinement_config.alpha = 5.0;
@@ -593,18 +573,6 @@ namespace HeiProMap {
 
             deep_simple_flow_based_refinement_config.enabled = false;
             deep_simple_flow_based_refinement_config.max_global_iteration = 1;
-
-            deep_flow_based_refinement_config.enabled = false;
-            deep_flow_based_refinement_config.use_active_block_scheduling = true;
-            deep_flow_based_refinement_config.max_global_iteration = 5;
-            deep_flow_based_refinement_config.max_local_iteration = 5;
-            deep_flow_based_refinement_config.alpha = 2.0;
-            deep_flow_based_refinement_config.alpha_upper_bound = 64.0;
-            deep_flow_based_refinement_config.alpha_modifier = 2.0;
-            deep_flow_based_refinement_config.use_closed_vertex_set = false;
-            deep_flow_based_refinement_config.closed_vertex_sets_repeats = 500;
-            deep_flow_based_refinement_config.always_include_boundary = true;
-            deep_flow_based_refinement_config.growth_strategy = GrowthStrategy::BFS;
 
             // datastructure flags
             enable_q_graph = false;
@@ -632,8 +600,6 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enable_q_graph = false;
             deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_quotient_graph_refinement_config.enabled = false;
-
             deep_simple_qg_refinement_config.enabled = true;
             deep_simple_qg_refinement_config.max_iteration = 2;
             deep_simple_qg_refinement_config.alpha = 5.0;
@@ -642,8 +608,6 @@ namespace HeiProMap {
 
             deep_simple_flow_based_refinement_config.enabled = true;
             deep_simple_flow_based_refinement_config.max_global_iteration = 1;
-
-            deep_flow_based_refinement_config.enabled = false;
 
             // datastructure flags
             enable_q_graph = false;
@@ -666,24 +630,27 @@ namespace HeiProMap {
             deep_label_propagation_refinement_config.enabled = true;
             deep_label_propagation_refinement_config.max_iteration = 25;
             deep_label_propagation_refinement_config.force_parallel_alg = true;
+            deep_label_propagation_refinement_config.enable_q_graph = false;
+            deep_label_propagation_refinement_config.enable_block_conn = false;
 
-            deep_quotient_graph_refinement_config.enabled = true;
-            deep_quotient_graph_refinement_config.max_iteration = 2;
-            deep_quotient_graph_refinement_config.alpha = 5.0;
-            deep_quotient_graph_refinement_config.min_n_steps = 3;
-            deep_quotient_graph_refinement_config.use_preemptive_exit = true;
+            deep_simple_qg_refinement_config.enabled = true;
+            deep_simple_qg_refinement_config.max_iteration = 2;
+            deep_simple_qg_refinement_config.alpha = 5.0;
+            deep_simple_qg_refinement_config.min_n_steps = 3;
+            deep_simple_qg_refinement_config.use_preemptive_exit = true;
 
-            deep_flow_based_refinement_config.enabled = true;
-            deep_flow_based_refinement_config.use_active_block_scheduling = true;
-            deep_flow_based_refinement_config.max_global_iteration = 5;
-            deep_flow_based_refinement_config.max_local_iteration = 5;
-            deep_flow_based_refinement_config.alpha = 2.0;
-            deep_flow_based_refinement_config.alpha_upper_bound = 64.0;
-            deep_flow_based_refinement_config.alpha_modifier = 2.0;
-            deep_flow_based_refinement_config.use_closed_vertex_set = false;
-            deep_flow_based_refinement_config.closed_vertex_sets_repeats = 500;
-            deep_flow_based_refinement_config.always_include_boundary = true;
-            deep_flow_based_refinement_config.growth_strategy = GrowthStrategy::BFS;
+            deep_simple_flow_based_refinement_config.enabled = true;
+            deep_simple_flow_based_refinement_config.max_global_iteration = 5;
+            deep_simple_flow_based_refinement_config.max_local_iteration = 5;
+            deep_simple_flow_based_refinement_config.alpha = 2.0;
+            deep_simple_flow_based_refinement_config.alpha_upper_bound = 64.0;
+            deep_simple_flow_based_refinement_config.alpha_modifier = 2.0;
+            deep_simple_flow_based_refinement_config.use_closed_vertex_set = false;
+            deep_simple_flow_based_refinement_config.closed_vertex_sets_repeats = 500;
+            deep_simple_flow_based_refinement_config.always_include_boundary = true;
+
+            enable_q_graph = false;
+            enable_block_conn = false;
         }
 
         // =====================================================================

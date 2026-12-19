@@ -401,12 +401,12 @@ namespace HeiProMap {
         std::string coarsest_graph_out;
         bool use_parallel_contraction = false;
 
-        // if true: no quotient graph / block connectivity datastructures, simple refiners are used
-        // parallel suite: automatically enabled when threads > 1 (or forced with --force-parallel-suite)
+        // parallel suite: parallel contraction and label propagation, enabled when threads > 1 (or forced with
+        // --force-parallel-suite)
         bool parallel_suite = false;
         bool jet_refinement = false;
         bool jet_replace_qg = false;
-        bool simple_refinement = false;
+        bool simple_refinement = true; // the simple refiners (Jet, no quotient graph / block connectivity); false: the original ones
         bool simple_accept_zero_gain = true;
         bool simple_skip_clean_pairs = false;
         u64 qg_coarse_iterations = 0; // simple quotient graph refinement: iterations on levels with few vertices per block (0 = off)
@@ -555,7 +555,6 @@ namespace HeiProMap {
                 const std::string val = get("--force-parallel-suite");
                 parallel_suite = parallel_suite || (val == "true" || val == "1" || val == "yes");
             }
-            simple_refinement = parallel_suite;
             if (is_set("--simple-refinement")) {
                 const std::string val = get("--simple-refinement");
                 simple_refinement = (val == "true" || val == "1" || val == "yes");

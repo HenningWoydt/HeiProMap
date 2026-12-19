@@ -62,9 +62,7 @@
 #include "../coarsening/heavy_edge_matching.h"
 #include "../coarsening/global_path_algorithm.h"
 #include "../coarsening/size_constrained_lp.h"
-#include "../refinement/quotient_graph_refinement.h"
 #include "../refinement/simple_quotient_graph_refinement.h"
-#include "../refinement/flow_based_refinement.h"
 #include "../refinement/simple_flow_based_refinement.h"
 #include "../refinement/simple_label_propagation_refinement.h"
 #include "../init_partitioning/kaffpa_partitioner.h"
@@ -106,10 +104,8 @@ namespace HeiProMap {
 
         // refinement
         SimpleLabelPropagationRefinement<LARGE_K> lp_refine;
-        QuotientGraphRefinement<LARGE_K> qg_refine;
         SimpleQuotientGraphRefinement<LARGE_K> simple_qg_refine;
         SimpleFlowBasedRefinement<LARGE_K> simple_flow_based_refinement;
-        FlowBasedRefinement<LARGE_K> flow_based_refinement;
 
         std::vector<partition_t> inter_ids;
         std::vector<partition_t> inter_id_to_dense;
@@ -196,17 +192,11 @@ namespace HeiProMap {
             if (ac.deep_label_propagation_refinement_config.enabled) {
                 lp_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_label_propagation_refinement_config, &m_pool);
             }
-            if (ac.deep_quotient_graph_refinement_config.enabled) {
-                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_quotient_graph_refinement_config, &m_pool);
-            }
             if (ac.deep_simple_qg_refinement_config.enabled) {
                 simple_qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_simple_qg_refinement_config, &m_pool);
             }
             if (ac.deep_simple_flow_based_refinement_config.enabled) {
                 simple_flow_based_refinement.initialize(graphs[0].n, ac.k, ac.threads, random_engine.get_u64(), ac.deep_simple_flow_based_refinement_config, &m_pool);
-            }
-            if (ac.deep_flow_based_refinement_config.enabled) {
-                flow_based_refinement.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_flow_based_refinement_config, &m_pool);
             }
         }
 
@@ -262,17 +252,11 @@ namespace HeiProMap {
             if (ac.deep_label_propagation_refinement_config.enabled) {
                 lp_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_label_propagation_refinement_config, &m_pool);
             }
-            if (ac.deep_quotient_graph_refinement_config.enabled) {
-                qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_quotient_graph_refinement_config, &m_pool);
-            }
             if (ac.deep_simple_qg_refinement_config.enabled) {
                 simple_qg_refine.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_simple_qg_refinement_config, &m_pool);
             }
             if (ac.deep_simple_flow_based_refinement_config.enabled) {
                 simple_flow_based_refinement.initialize(graphs[0].n, ac.k, ac.threads, random_engine.get_u64(), ac.deep_simple_flow_based_refinement_config, &m_pool);
-            }
-            if (ac.deep_flow_based_refinement_config.enabled) {
-                flow_based_refinement.initialize(graphs[0].n, graphs[0].m, ac.k, ac.threads, random_engine.get_u64(), ac.deep_flow_based_refinement_config, &m_pool);
             }
         }
 
@@ -707,13 +691,6 @@ namespace HeiProMap {
                 lp_refine_ms += get_milli_seconds(sp_local, get_time_point());
             }
 
-            if (ac.deep_quotient_graph_refinement_config.enabled) {
-                auto sp_local = get_time_point();
-                qg_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
-                qg_refine_ms += get_milli_seconds(sp_local, get_time_point());
-                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, ac.enable_q_graph, ac.enable_block_conn));
-            }
-
             if (ac.deep_simple_qg_refinement_config.enabled) {
                 auto sp_local = get_time_point();
                 simple_qg_refine.refine(graphs.back(), d_oracle, bv_manager, p_manager);
@@ -724,13 +701,6 @@ namespace HeiProMap {
                 auto sp_local = get_time_point();
                 simple_flow_based_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager);
                 flow_refine_ms += get_milli_seconds(sp_local, get_time_point());
-            }
-
-            if (ac.deep_flow_based_refinement_config.enabled) {
-                auto sp_local = get_time_point();
-                flow_based_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn);
-                flow_refine_ms += get_milli_seconds(sp_local, get_time_point());
-                HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, ac.enable_q_graph, ac.enable_block_conn));
             }
 
             refinement_ms += get_milli_seconds(p, get_time_point());
