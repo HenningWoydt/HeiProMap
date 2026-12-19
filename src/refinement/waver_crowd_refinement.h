@@ -487,194 +487,230 @@ namespace HeiProMap {
                            const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
                            MemoryPool *pool = nullptr, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverCrowdRefinement", "refine");
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
-
-            const u32 K = p_manager.get_k();
             {
-            CrowdEngine engine(g, p_manager, bv_manager, d_oracle, config,
-                               alpha_end, beta_end, alpha_link, beta_link, pool);
+                WaverCrowdRefinement r(g, p_manager, bv_manager, d_oracle, config,
+                                       alpha_end, beta_end, alpha_link, beta_link, pool, ext_tracker);
+                r.run();
+            }
+            malloc_trim(0);
+        }
+
+    private:
+        graph_t &g;
+        p_manager_t &p_manager;
+        bv_manager_t &bv_manager;
+        const WaverCrowdRefinementConfiguration &config;
+        const int n_threads;
+        const u32 K;
+
+        CrowdEngine engine; // commits the moves in phase 2; its quotient rows are shared read-only in phase 1
+        const int64_t W;    // the width of the grid
+        const size_t W1;    // W + 1, the row length of cover_ps
+        const GridIndex grid;
+        std::vector<int64_t> cover_ps; // the 2D prefix sums of the cover grid, rebuilt every round
+        std::vector<std::vector<WaverCrowdCandidate>> thread_candidates; // the candidates found by each thread
+        std::vector<u32> block_touched_stamp; // == current_stamp: the block was changed in the current round
+        u32 current_stamp = 0;
+        u64 committed = 0;    // the moves committed in the current round
+        f64 round_gain = 0.0; // their summed overlap gain
+
+        WaverCrowdRefinement(graph_t &t_g, p_manager_t &t_p_manager, bv_manager_t &t_bv_manager,
+                             const GridDistanceOracle &t_d_oracle, const WaverCrowdRefinementConfiguration &t_config,
+                             const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
+                             MemoryPool *pool, WaverRegionLoad *ext_tracker)
+            : g(t_g), p_manager(t_p_manager), bv_manager(t_bv_manager), config(t_config),
+              n_threads(std::max(1, static_cast<int>(t_config.threads))), K(t_p_manager.get_k()),
+              engine(t_g, t_p_manager, t_bv_manager, t_d_oracle, t_config,
+                     t_alpha_end, t_beta_end, t_alpha_link, t_beta_link, pool),
+              W(engine.grid_W()), W1(static_cast<size_t>(W + 1)), grid(static_cast<u64>(W)),
+              thread_candidates(n_threads), block_touched_stamp(K, 0) {
             engine.set_ext_tracker(ext_tracker);
             engine.init_cover();
+        }
 
-            const int64_t W = engine.grid_W();
-            const size_t W1 = static_cast<size_t>(W + 1);
-            const GridIndex grid(static_cast<u64>(W));
-            std::vector<int64_t> cover_ps;
-            std::vector<std::vector<WaverCrowdCandidate>> thread_candidates(n_threads);
-            std::vector<u32> block_touched_stamp(K, 0);
-            u32 current_stamp = 0;
-
+        void run() {
             for (u64 round = 0; round < config.max_rounds; ++round) {
                 engine.build_cover_ps(cover_ps);
 
-                // Parallel gather_messages using O(1) 2D prefix sums
-                std::vector<std::vector<WaverCrowdMessage>> t_msgs(n_threads);
-                size_t max_degree = 0;
-                const auto &shared_q = engine.get_quotient();
-
-                #pragma omp parallel num_threads(n_threads) reduction(max:max_degree)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &lm = t_msgs[tid];
-                    #pragma omp for schedule(dynamic, 256)
-                    for (u32 a = 0; a < K; ++a) {
-                        const auto &row = shared_q.neighbors_const(a);
-                        if (row.size() > max_degree) { max_degree = row.size(); }
-                        int64_t ax, ay;
-                        grid.xy(a, ax, ay);
-                        for (const auto &he : row) {
-                            if (a >= he.target) { continue; }
-                            int64_t bx, by;
-                            grid.xy(he.target, bx, by);
-                            const size_t x0 = static_cast<size_t>(std::min(ax, bx));
-                            const size_t x1 = static_cast<size_t>(std::max(ax, bx));
-                            const size_t y0 = static_cast<size_t>(std::min(ay, by));
-                            const size_t y1 = static_cast<size_t>(std::max(ay, by));
-                            const int64_t sum = cover_ps[(y1 + 1) * W1 + (x1 + 1)] - cover_ps[y0 * W1 + (x1 + 1)]
-                                              - cover_ps[(y1 + 1) * W1 + x0] + cover_ps[y0 * W1 + x0];
-                            const int64_t area = static_cast<int64_t>((x1 - x0 + 1) * (y1 - y0 + 1));
-                            lm.push_back({static_cast<f64>(sum) / static_cast<f64>(area), a, he.target});
-                        }
-                    }
-                }
-
-                size_t total_msgs = 0;
-                for (int t = 0; t < n_threads; ++t) { total_msgs += t_msgs[t].size(); }
-                if (total_msgs == 0) { break; }
-
                 std::vector<WaverCrowdMessage> messages;
-                messages.reserve(total_msgs);
-                for (int t = 0; t < n_threads; ++t) {
-                    messages.insert(messages.end(), t_msgs[t].begin(), t_msgs[t].end());
-                    t_msgs[t].clear();
-                }
-
-                const size_t keep_n = std::max<size_t>(1, static_cast<size_t>(config.top_fraction * static_cast<f64>(messages.size())));
-                if (keep_n < messages.size()) {
-                    std::nth_element(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(keep_n), messages.end(),
-                                     WaverCrowdMessageOrder());
-                    messages.resize(keep_n);
-                }
+                size_t max_degree = 0;
+                if (!gather_messages(messages, max_degree)) { break; }
+                keep_most_crowded(messages);
 
                 engine.set_degree_cap(max_degree);
                 for (int t = 0; t < n_threads; ++t) { thread_candidates[t].clear(); }
+                speculate(messages, max_degree);
 
-                const size_t num_msgs = messages.size();
-
-                // Phase 1: Parallel speculative exploration using lightweight read-only CrowdWorkers
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    CrowdWorker worker(g, p_manager, bv_manager, shared_q, cover_ps, config, W, max_degree);
-                    auto &local_cands = thread_candidates[tid];
-                    #pragma omp for schedule(dynamic, 32)
-                    for (size_t i = 0; i < num_msgs; ++i) {
-                        const partition_t a = messages[i].a;
-                        const partition_t b = messages[i].b;
-                        if (shared_q.weight_const(a, b) == 0) { continue; }
-                        for (int side = 0; side < 2; ++side) {
-                            const partition_t x = (side == 0 ? a : b);
-                            const partition_t y = (side == 0 ? b : a);
-                            WaverCrowdCandidate cand;
-                            if (worker.speculate_move(x, y, cand)) {
-                                local_cands.push_back(std::move(cand));
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // Phase 2: Serial merge, sort descending by gain, check capacity/ownership, and commit
                 std::vector<WaverCrowdCandidate> all_candidates;
-                size_t total_cands = 0;
-                for (int t = 0; t < n_threads; ++t) total_cands += thread_candidates[t].size();
-                all_candidates.reserve(total_cands);
-                for (int t = 0; t < n_threads; ++t) {
-                    all_candidates.insert(all_candidates.end(),
-                                          std::make_move_iterator(thread_candidates[t].begin()),
-                                          std::make_move_iterator(thread_candidates[t].end()));
-                    thread_candidates[t].clear();
-                }
+                gather_candidates(all_candidates);
+                committed = 0;
+                round_gain = 0.0;
+                if (!all_candidates.empty()) { commit_candidates(all_candidates); }
 
-                u64 committed = 0;
-                f64 round_gain = 0.0;
-
-                if (!all_candidates.empty()) {
-                    std::sort(all_candidates.begin(), all_candidates.end(), WaverCrowdCandidateOrder());
-
-                    f64 total_theoretical_gain = 0.0;
-                    for (const auto &cand : all_candidates) { total_theoretical_gain += static_cast<f64>(cand.gain); }
-                    const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
-                    f64 remaining_theoretical_gain = total_theoretical_gain;
-
-                    ++current_stamp;
-
-                    for (const auto &cand : all_candidates) {
-                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
-                            break;
-                        }
-                        remaining_theoretical_gain -= static_cast<f64>(cand.gain);
-
-                        const partition_t from = cand.from;
-                        const partition_t to = cand.to;
-
-                        if (block_touched_stamp[from] == current_stamp || block_touched_stamp[to] == current_stamp) {
-                            continue;
-                        }
-
-                        if (p_manager.bweights[from] - cand.group_weight < p_manager.get_lmin(from)) {
-                            continue;
-                        }
-                        if (p_manager.bweights[to] + cand.group_weight > p_manager.get_lmax(to)) {
-                            continue;
-                        }
-
-                        bool vertices_ok = true;
-                        for (const vertex_t u : cand.group) {
-                            if (p_manager.partition[u] != from) {
-                                vertices_ok = false;
-                                break;
-                            }
-                        }
-                        if (!vertices_ok) { continue; }
-
-                        const int64_t d = engine.commit_move(cand);
-                        if (static_cast<f64>(d) < -config.min_gain) {
-                            round_gain += -static_cast<f64>(d);
-                            ++committed;
-                            block_touched_stamp[from] = current_stamp;
-                            block_touched_stamp[to] = current_stamp;
-                        }
-                    }
-                }
-
-                if (config.verbose) {
-                    // Determinism tracing: the candidates in commit order (with their vertex groups, as sets and in
-                    // order) and the partition after the round.
-                    u64 h_cand = 1469598103934665603ULL, h_group_set = h_cand, h_group_order = h_cand;
-                    for (const auto &cand : all_candidates) {
-                        h_cand = trace_mix(trace_mix(trace_mix(h_cand, cand.from), cand.to), static_cast<u64>(cand.gain));
-                        u64 members = 0;
-                        for (const vertex_t u : cand.group) {
-                            members += trace_mix(1469598103934665603ULL, u);
-                            h_group_order = trace_mix(h_group_order, u);
-                        }
-                        h_group_set = trace_mix(trace_mix(h_group_set, cand.group.size()), members);
-                    }
-                    u64 h_part = 1469598103934665603ULL;
-                    for (vertex_t u = 0; u < g.n; ++u) { h_part = trace_mix(h_part, p_manager.partition[u]); }
-                    std::cout << "[crowd] round " << round << ": " << all_candidates.size() << " candidates, "
-                              << committed << " committed, overlap gain " << round_gain << std::hex
-                              << " cand=" << h_cand << " group_set=" << h_group_set << " group_order=" << h_group_order
-                              << " part=" << h_part << std::dec << std::endl;
-                }
+                if (config.verbose) { print_round(round, all_candidates); }
 
                 if (committed == 0) { break; }
             }
 
             engine.release_memory();
+        }
+
+        // Computes in parallel the mean cover inside the box of every message (O(1) by the 2D prefix sums) and the
+        // largest block degree. False if there is no message.
+        bool gather_messages(std::vector<WaverCrowdMessage> &messages, size_t &max_degree) {
+            std::vector<std::vector<WaverCrowdMessage>> t_msgs(n_threads);
+            const auto &shared_q = engine.get_quotient();
+
+            #pragma omp parallel num_threads(n_threads) reduction(max:max_degree)
+            {
+                const int tid = omp_get_thread_num();
+                auto &lm = t_msgs[tid];
+                #pragma omp for schedule(dynamic, 256)
+                for (u32 a = 0; a < K; ++a) {
+                    const auto &row = shared_q.neighbors_const(a);
+                    if (row.size() > max_degree) { max_degree = row.size(); }
+                    int64_t ax, ay;
+                    grid.xy(a, ax, ay);
+                    for (const auto &he : row) {
+                        if (a >= he.target) { continue; }
+                        int64_t bx, by;
+                        grid.xy(he.target, bx, by);
+                        const size_t x0 = static_cast<size_t>(std::min(ax, bx));
+                        const size_t x1 = static_cast<size_t>(std::max(ax, bx));
+                        const size_t y0 = static_cast<size_t>(std::min(ay, by));
+                        const size_t y1 = static_cast<size_t>(std::max(ay, by));
+                        const int64_t sum = cover_ps[(y1 + 1) * W1 + (x1 + 1)] - cover_ps[y0 * W1 + (x1 + 1)]
+                                          - cover_ps[(y1 + 1) * W1 + x0] + cover_ps[y0 * W1 + x0];
+                        const int64_t area = static_cast<int64_t>((x1 - x0 + 1) * (y1 - y0 + 1));
+                        lm.push_back({static_cast<f64>(sum) / static_cast<f64>(area), a, he.target});
+                    }
+                }
             }
-            malloc_trim(0);
+
+            size_t total_msgs = 0;
+            for (int t = 0; t < n_threads; ++t) { total_msgs += t_msgs[t].size(); }
+            if (total_msgs == 0) { return false; }
+
+            messages.reserve(total_msgs);
+            for (int t = 0; t < n_threads; ++t) {
+                messages.insert(messages.end(), t_msgs[t].begin(), t_msgs[t].end());
+                t_msgs[t].clear();
+            }
+            return true;
+        }
+
+        // Keeps only the top_fraction most crowded messages (at least one).
+        void keep_most_crowded(std::vector<WaverCrowdMessage> &messages) const {
+            const size_t keep_n = std::max<size_t>(1, static_cast<size_t>(config.top_fraction * static_cast<f64>(messages.size())));
+            if (keep_n < messages.size()) {
+                std::nth_element(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(keep_n), messages.end(),
+                                 WaverCrowdMessageOrder());
+                messages.resize(keep_n);
+            }
+        }
+
+        // Phase 1: every thread speculates on its messages with a lightweight read-only CrowdWorker; per message the
+        // move of the first side (a, then b) that finds one.
+        void speculate(const std::vector<WaverCrowdMessage> &messages, const size_t max_degree) {
+            const size_t num_msgs = messages.size();
+            const auto &shared_q = engine.get_quotient();
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                CrowdWorker worker(g, p_manager, bv_manager, shared_q, cover_ps, config, W, max_degree);
+                auto &local_cands = thread_candidates[tid];
+                #pragma omp for schedule(dynamic, 32)
+                for (size_t i = 0; i < num_msgs; ++i) {
+                    const partition_t a = messages[i].a;
+                    const partition_t b = messages[i].b;
+                    if (shared_q.weight_const(a, b) == 0) { continue; }
+                    for (int side = 0; side < 2; ++side) {
+                        const partition_t x = (side == 0 ? a : b);
+                        const partition_t y = (side == 0 ? b : a);
+                        WaverCrowdCandidate cand;
+                        if (worker.speculate_move(x, y, cand)) {
+                            local_cands.push_back(std::move(cand));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Moves the candidates found by the threads into all_candidates.
+        void gather_candidates(std::vector<WaverCrowdCandidate> &all_candidates) {
+            size_t total_cands = 0;
+            for (int t = 0; t < n_threads; ++t) total_cands += thread_candidates[t].size();
+            all_candidates.reserve(total_cands);
+            for (int t = 0; t < n_threads; ++t) {
+                all_candidates.insert(all_candidates.end(),
+                                      std::make_move_iterator(thread_candidates[t].begin()),
+                                      std::make_move_iterator(thread_candidates[t].end()));
+                thread_candidates[t].clear();
+            }
+        }
+
+        // Phase 2: commits the candidates serially, highest gain first, if they are still valid.
+        void commit_candidates(std::vector<WaverCrowdCandidate> &all_candidates) {
+            std::sort(all_candidates.begin(), all_candidates.end(), WaverCrowdCandidateOrder());
+
+            f64 total_theoretical_gain = 0.0;
+            for (const auto &cand : all_candidates) { total_theoretical_gain += static_cast<f64>(cand.gain); }
+            const f64 cutoff_gain = config.gain_cutoff_fraction * total_theoretical_gain;
+            f64 remaining_theoretical_gain = total_theoretical_gain;
+
+            ++current_stamp;
+
+            for (const auto &cand : all_candidates) {
+                if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
+                    break;
+                }
+                remaining_theoretical_gain -= static_cast<f64>(cand.gain);
+                if (!candidate_valid(cand)) { continue; }
+
+                const int64_t d = engine.commit_move(cand);
+                if (static_cast<f64>(d) < -config.min_gain) {
+                    round_gain += -static_cast<f64>(d);
+                    ++committed;
+                    block_touched_stamp[cand.from] = current_stamp;
+                    block_touched_stamp[cand.to] = current_stamp;
+                }
+            }
+        }
+
+        // True if neither block of cand was changed in the current round, from stays above lmin, to below lmax, and
+        // all vertices of the group are still in from.
+        bool candidate_valid(const WaverCrowdCandidate &cand) const {
+            const partition_t from = cand.from;
+            const partition_t to = cand.to;
+            if (block_touched_stamp[from] == current_stamp || block_touched_stamp[to] == current_stamp) { return false; }
+            if (p_manager.bweights[from] - cand.group_weight < p_manager.get_lmin(from)) { return false; }
+            if (p_manager.bweights[to] + cand.group_weight > p_manager.get_lmax(to)) { return false; }
+            for (const vertex_t u : cand.group) {
+                if (p_manager.partition[u] != from) { return false; }
+            }
+            return true;
+        }
+
+        // Determinism tracing: the candidates in commit order (with their vertex groups, as sets and in order) and the
+        // partition after the round.
+        void print_round(const u64 round, const std::vector<WaverCrowdCandidate> &all_candidates) const {
+            u64 h_cand = 1469598103934665603ULL, h_group_set = h_cand, h_group_order = h_cand;
+            for (const auto &cand : all_candidates) {
+                h_cand = trace_mix(trace_mix(trace_mix(h_cand, cand.from), cand.to), static_cast<u64>(cand.gain));
+                u64 members = 0;
+                for (const vertex_t u : cand.group) {
+                    members += trace_mix(1469598103934665603ULL, u);
+                    h_group_order = trace_mix(h_group_order, u);
+                }
+                h_group_set = trace_mix(trace_mix(h_group_set, cand.group.size()), members);
+            }
+            u64 h_part = 1469598103934665603ULL;
+            for (vertex_t u = 0; u < g.n; ++u) { h_part = trace_mix(h_part, p_manager.partition[u]); }
+            std::cout << "[crowd] round " << round << ": " << all_candidates.size() << " candidates, "
+                      << committed << " committed, overlap gain " << round_gain << std::hex
+                      << " cand=" << h_cand << " group_set=" << h_group_set << " group_order=" << h_group_order
+                      << " part=" << h_part << std::dec << std::endl;
         }
     };
 } // namespace HeiProMap
