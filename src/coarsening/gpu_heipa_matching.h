@@ -53,6 +53,23 @@ namespace HeiProMap {
         TwoHopMatching m_two_hop;
         FirstFitMatching m_first_fit;
 
+        // Fraction of the vertices without a neighbour of higher id. First-fit only looks at higher ids, so these
+        // vertices can never start a match. KKT systems (nlpkkt: all constraint rows come last and only touch
+        // lower ids) have about half of them; meshes have almost none. There first-fit pairs the variables with each
+        // other and the coarse graphs are 8-13% worse than with the rated matching.
+        static double id_sink_fraction(const graph_t &g, u64 threads) {
+            if (g.n == 0) return 0.0;
+            u64 sinks = 0;
+            #pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : sinks) if (threads > 1 && g.n >= 65536)
+            for (vertex_t u = 0; u < g.n; ++u) {
+                bool higher = false;
+                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1] && !higher; ++j) higher = g.edges_v[j] > u;
+                sinks += !higher;
+            }
+            return static_cast<double>(sinks) / static_cast<double>(g.n);
+        }
+        static constexpr double FIRST_FIT_MAX_SINK_FRACTION = 0.45;
+
         // all vertex weights equal and all edge weights equal: every neighbour has the same rating
         static bool all_weights_equal(const graph_t &g, u64 threads) {
             if (g.n == 0) return true;
@@ -238,7 +255,7 @@ namespace HeiProMap {
                 HEIPROMAP_PROFILE_SCOPE("coarsening", "GpuHeiPaMatching", "weight_check");
                 equal_weights = all_weights_equal(g, threads);
             }
-            if (equal_weights) {
+            if (equal_weights && id_sink_fraction(g, threads) < FIRST_FIT_MAX_SINK_FRACTION) {
                 HEIPROMAP_PROFILE_SCOPE("coarsening", "GpuHeiPaMatching", "first_fit");
                 m_first_fit.match(g, p_manager, mapping, lmax, threads);
                 return;
