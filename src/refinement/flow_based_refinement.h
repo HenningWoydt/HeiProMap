@@ -273,11 +273,6 @@ namespace HeiProMap {
                 }
             }
 
-            if (config->use_closed_vertex_set) {
-                // std::cout << "[FlowBasedRefinement] SCC closure search summary: "
-                //           << "Successes = " << m_scc_successes << ", "
-                //           << "Failures = " << m_scc_failures << std::endl;
-            }
 
             if (config->measure_flow_edge_cut) {
                 std::cout << "[FlowEdgeCutMeasure] time_build_penalty=" << time_build_penalty
@@ -432,8 +427,8 @@ namespace HeiProMap {
                 u32 right_mark = region_mark;
                 seen_mark += 2;
 
-                weight_t left_region_weight = determine_region<t_uniform_v_weights>(g, p_manager, left_id, left_mark, left_max_weight, left_boundary, left_region, left_boundary_weight, seen, seen_mark, region_marker, region_mark, queue);
-                weight_t right_region_weight = determine_region<t_uniform_v_weights>(g, p_manager, right_id, right_mark, right_max_weight, right_boundary, right_region, right_boundary_weight, seen, seen_mark, region_marker, region_mark, queue);
+                weight_t left_region_weight = determine_region<t_uniform_v_weights>(g, p_manager, left_id, left_mark, left_max_weight, left_boundary, left_region, seen, seen_mark, region_marker, queue);
+                weight_t right_region_weight = determine_region<t_uniform_v_weights>(g, p_manager, right_id, right_mark, right_max_weight, right_boundary, right_region, seen, seen_mark, region_marker, queue);
 
                 if (left_region.size() + right_region.size() == 0) {
                     if (alpha >= alpha_upper_bound) { return; }
@@ -555,14 +550,6 @@ namespace HeiProMap {
                     continue;
                 }
 
-                // check if cut improves qap
-                // weight_t gain = calculate_gain<t_uniform_e_weights>(g, p_manager, d_oracle, is_left, left_id, right_id, left_region, right_region, translation_table, region_marker, region_mark);
-
-                // if (gain == 0) {
-                //     // cut changes the partition but has no better qap, so search again but without increasing alpha
-                //     continue;
-                // }
-
                 // cut is valid, positive and changes the partition, increase alpha
                 alpha = std::min(alpha * alpha_modifier, alpha_upper_bound);
 
@@ -627,11 +614,9 @@ namespace HeiProMap {
                                   weight_t max_weight,
                                   const std::vector<vertex_t> &boundary,
                                   std::vector<vertex_t> &region,
-                                  [[maybe_unused]] weight_t boundary_weight,
                                   AlignedArray<u32> &seen,
                                   u32 &seen_mark,
                                   AlignedArray<u32> &region_marker,
-                                  [[maybe_unused]] u32 &region_mark_ref,
                                   std::vector<vertex_t> &queue) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "FlowBasedRefinement", "determine_regions");
 
@@ -1083,9 +1068,6 @@ namespace HeiProMap {
                                         AlignedArray<u32> &region_marker,
                                         u32 &region_mark) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "FlowBasedRefinement", "change_boundary");
-
-            [[maybe_unused]] u32 left_mark = region_mark - 1;
-            [[maybe_unused]] u32 right_mark = region_mark;
 
             std::vector<u8> changed(is_left.size(), 0);
 

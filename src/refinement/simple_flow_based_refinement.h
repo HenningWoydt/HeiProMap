@@ -516,7 +516,7 @@ namespace HeiProMap {
 
                 if (!is_valid) {
                     build_residual_from_cut(
-                        g, pr, left_region, right_region, translation_table, region_marker, region_mark, s_connected, t_connected, residual_flow_network);
+                        g, pr, left_region, right_region, residual_flow_network);
                     residual_flow_network.finalize();
 
                     scc_graph.initialize(residual_flow_network, g, translation_table);
@@ -947,11 +947,6 @@ namespace HeiProMap {
                                      const PushRelabel<weight_t> &pr,
                                      const std::vector<vertex_t> &left_region,
                                      const std::vector<vertex_t> &right_region,
-                                     [[maybe_unused]] const TranslationTable<vertex_t> &translation_table,
-                                     [[maybe_unused]] const AlignedArray<u32> &region_marker,
-                                     [[maybe_unused]] u32 region_mark,
-                                     [[maybe_unused]] const std::vector<u8> &s_connected,
-                                     [[maybe_unused]] const std::vector<u8> &t_connected,
                                      ResidualFlowNetwork &residual_flow_network) {
             vertex_t flow_n = left_region.size() + right_region.size();
             residual_flow_network.initialize(flow_n);

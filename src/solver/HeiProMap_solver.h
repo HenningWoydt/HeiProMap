@@ -854,7 +854,6 @@ namespace HeiProMap {
             graphs.emplace_back(); // coarse the graph
 
             graphs.back().contract(graphs[prev_idx], mappings.back(), ac.threads, ac.use_parallel_contraction);
-            // p_manager.contract(mappings.back());
 
             auto ep = get_time_point();
             contraction_ms += get_milli_seconds(sp, ep);
@@ -1059,13 +1058,6 @@ namespace HeiProMap {
                 qg_refine_ms += get_milli_seconds(sp_local, get_time_point());
                 HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, !ac.simple_refinement, !ac.simple_refinement));
             }
-
-            // if (ac.negative_cycle_config.enabled) {
-            //     auto sp_local = get_time_point();
-            //     negative_cycle_refinement.refine(graphs.back(), d_oracle, bv_manager, p_manager, q_graph, block_conn, p_manager.lmax, graphs.back().uniform_v_weights, graphs.back().uniform_e_weights);
-            //     negative_cycle_refine_ms += get_milli_seconds(sp_local, get_time_point());
-            //     HEAVYASSERT(assert_state_after_partitioning(graphs.back(), p_manager, bv_manager, q_graph, block_conn, ac.k, ac.threads, !ac.simple_refinement, !ac.simple_refinement));
-            // }
 
             if (!ac.simple_refinement && ac.flow_based_refinement_config.enabled) {
                 auto sp_local = get_time_point();

@@ -287,8 +287,6 @@ namespace HeiProMap {
             // store change
             weight_t curr_qap_gain = 0;
             weight_t max_qap_gain = 0;
-            // weight_t curr_edge_cut_gain = 0;
-            // weight_t max_edge_cut_gain = 0;
             size_t best_idx = 0;
 
             u64 steps_since_last_improvement = 0;
