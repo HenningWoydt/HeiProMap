@@ -55,6 +55,18 @@ namespace HeiProMap {
         std::vector<partition_t> affected;
     };
 
+    // The thread-local scratch of the parallel busy refinement.
+    struct WaverBusyScratch {
+        std::vector<std::pair<weight_t, partition_t> > cand;   // the cheapest messages of the block: (weight, receiver)
+        std::vector<std::vector<vertex_t> > cand_groups;      // the sender group towards each of them
+        std::vector<std::pair<partition_t, weight_t> > ext;   // the external edge weights of a group, by block
+        std::vector<std::pair<vertex_t, uint32_t> > ext_nb;   // the outside neighbors of a group with edge counts
+        std::vector<vertex_t> ext_nb_raw;
+        std::vector<partition_t> targets;
+        std::vector<std::pair<partition_t, f64> > deltas;     // the load changes of a move, by block
+        std::vector<partition_t> new_blks;
+    };
+
     // Orders blocks by their load, highest first.
     struct WaverBusyLoadOrder {
         const std::vector<f64> &loads;
@@ -352,109 +364,7 @@ namespace HeiProMap {
                 std::vector<partition_t> next_active;
                 for (int wave = 0; wave < 4 && active.size() >= 32; ++wave) {
                     std::vector<WaverBusySpecMove> spec(active.size());
-                    #pragma omp parallel num_threads(n_threads)
-                    {
-                        std::vector<std::pair<weight_t, partition_t> > cand;
-                        std::vector<std::vector<vertex_t> > cand_groups;
-                        std::vector<std::pair<partition_t, weight_t> > ext;
-                        std::vector<std::pair<vertex_t, uint32_t> > ext_nb;
-                        std::vector<vertex_t> ext_nb_raw;
-                        std::vector<partition_t> targets;
-                        std::vector<std::pair<partition_t, f64> > deltas;
-                        std::vector<partition_t> new_blks;
-
-                        #pragma omp for schedule(dynamic, 8)
-                        for (size_t idx = 0; idx < active.size(); ++idx) {
-                            const partition_t a = active[idx];
-                            const f64 cur_la = tracker.load(a, quotient.neighbors_const(a).size());
-                            if (cur_la < threshold) { continue; }
-                            cand.clear();
-                            for (const auto &he : quotient.neighbors_const(a)) { cand.emplace_back(he.weight, he.target); }
-                            std::sort(cand.begin(), cand.end());
-                            if (cand.size() > busy.max_tries) { cand.resize(busy.max_tries); }
-                            const size_t nc = cand.size();
-                            if (nc == 0) { continue; }
-                            if (cand_groups.size() < nc) { cand_groups.resize(nc); }
-                            for (size_t ci = 0; ci < nc; ++ci) { cand_groups[ci].clear(); }
-
-                            // Collect sender groups for all candidate neighbors of `a` in ONE O(n) pass over bv(a)
-                            for (const vertex_t u : bv.boundary(a)) {
-                                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                    const partition_t nb = pm[g.edges_v[j]];
-                                    if (nb == a) { continue; }
-                                    for (size_t ci = 0; ci < nc; ++ci) {
-                                        if (cand[ci].second == nb) {
-                                            auto &grp = cand_groups[ci];
-                                            if (grp.empty() || grp.back() != u) { grp.push_back(u); }
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-
-                            u64 local_tried = 0;
-                            for (size_t ci = 0; ci < nc; ++ci) {
-                                const partition_t e = cand[ci].second;
-                                auto &group = cand_groups[ci];
-                                if (group.empty()) { continue; }
-                                std::sort(group.begin(), group.end());
-
-                                weight_t g_weight = 0;
-                                for (const vertex_t u : group) { g_weight += g.v_weight(u); }
-                                if (pm.bweights[a] - g_weight < pm.get_lmin(a)) { continue; }
-
-                                weight_t weight_to_own = 0;
-                                int64_t e_in_G = 0;
-                                measure_spec_group(a, group, ext, weight_to_own, ext_nb_raw, ext_nb, e_in_G);
-
-                                // Build targets read-only
-                                targets.clear();
-                                targets.push_back(e);
-                                for (const auto &he : quotient.neighbors_const(e)) {
-                                    if (he.target != a && he.target != e) { targets.push_back(he.target); }
-                                }
-                                if (busy.wide) {
-                                    for (const auto &[d, dw] : ext) {
-                                        if (d != a && std::find(targets.begin(), targets.end(), d) == targets.end()) {
-                                            targets.push_back(d);
-                                        }
-                                    }
-                                }
-
-                                partition_t best_c = NO_ID;
-                                f64 best_gain = 0.0;
-                                std::vector<partition_t> best_affected;
-                                for (const partition_t c : targets) {
-                                    if (pm.bweights[c] + g_weight > pm.get_lmax(c)) { continue; }
-                                    f64 before = 0.0, after = 0.0;
-                                    eval_exact_readonly(a, c, group, ext, weight_to_own, ext_nb, e_in_G,
-                                                        deltas, new_blks, before, after);
-                                    ++local_tried;
-                                    const f64 gain = before - after;
-                                    if (gain > best_gain && gain > busy.min_gain * before) {
-                                        best_gain = gain;
-                                        best_c = c;
-                                        best_affected.clear();
-                                        best_affected.reserve(deltas.size() + 2);
-                                        best_affected.push_back(a);
-                                        best_affected.push_back(c);
-                                        for (const auto &[blk, dl] : deltas) { best_affected.push_back(blk); }
-                                    }
-                                }
-                                if (best_c != NO_ID) {
-                                    spec[idx].a = a;
-                                    spec[idx].best_c = best_c;
-                                    spec[idx].weight = g_weight;
-                                    spec[idx].group = group;
-                                    spec[idx].affected = std::move(best_affected);
-                                    break;
-                                }
-                            }
-                            spec[idx].tried = local_tried;
-                        }
-                    }
-
-
+                    speculate_wave(active, threshold, spec);
                     const u64 wave_kept = commit_wave(active, spec, threshold, next_active, tried, kept);
                     active.swap(next_active);
                     if (wave_kept == 0) { break; }
@@ -466,6 +376,135 @@ namespace HeiProMap {
                         kept += res.second;
                     }
                 }
+            }
+
+            // Phase 1 of a wave: every thread speculates the moves of its busy blocks read-only (spec[idx] for
+            // active[idx]).
+            void speculate_wave(const std::vector<partition_t> &active, const f64 threshold,
+                                std::vector<WaverBusySpecMove> &spec) {
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    WaverBusyScratch scratch;
+                    #pragma omp for schedule(dynamic, 8)
+                    for (size_t idx = 0; idx < active.size(); ++idx) {
+                        speculate_block(active[idx], threshold, scratch, spec[idx]);
+                    }
+                }
+            }
+
+            // Speculates the move of busy block a: its cheapest messages are tried in turn, the first sender group
+            // with a target that lowers the loads goes into out.
+            void speculate_block(const partition_t a, const f64 threshold, WaverBusyScratch &scratch,
+                                 WaverBusySpecMove &out) const {
+                const f64 cur_la = tracker.load(a, quotient.neighbors_const(a).size());
+                if (cur_la < threshold) { return; }
+                busy_candidates(a, scratch.cand);
+                const size_t nc = scratch.cand.size();
+                if (nc == 0) { return; }
+                collect_candidate_groups(a, scratch);
+
+                u64 local_tried = 0;
+                for (size_t ci = 0; ci < nc; ++ci) {
+                    const partition_t e = scratch.cand[ci].second;
+                    auto &group = scratch.cand_groups[ci];
+                    if (group.empty()) { continue; }
+                    std::sort(group.begin(), group.end());
+
+                    weight_t g_weight = 0;
+                    for (const vertex_t u : group) { g_weight += g.v_weight(u); }
+                    if (pm.bweights[a] - g_weight < pm.get_lmin(a)) { continue; }
+
+                    weight_t weight_to_own = 0;
+                    int64_t e_in_G = 0;
+                    measure_spec_group(a, group, scratch.ext, weight_to_own, scratch.ext_nb_raw, scratch.ext_nb, e_in_G);
+                    spec_targets(a, e, scratch);
+
+                    std::vector<partition_t> best_affected;
+                    const partition_t best_c = best_spec_target(a, group, g_weight, weight_to_own, e_in_G, scratch,
+                                                                best_affected, local_tried);
+                    if (best_c != NO_ID) {
+                        out.a = a;
+                        out.best_c = best_c;
+                        out.weight = g_weight;
+                        out.group = group;
+                        out.affected = std::move(best_affected);
+                        break;
+                    }
+                }
+                out.tried = local_tried;
+            }
+
+            // The cheapest messages of a (lowest weight first), at most max_tries: (weight, receiver).
+            void busy_candidates(const partition_t a, std::vector<std::pair<weight_t, partition_t> > &cand) const {
+                cand.clear();
+                for (const auto &he : quotient.neighbors_const(a)) { cand.emplace_back(he.weight, he.target); }
+                std::sort(cand.begin(), cand.end());
+                if (cand.size() > busy.max_tries) { cand.resize(busy.max_tries); }
+            }
+
+            // Collects the sender groups of a towards all candidate receivers in one pass over the boundary of a.
+            void collect_candidate_groups(const partition_t a, WaverBusyScratch &scratch) const {
+                const size_t nc = scratch.cand.size();
+                if (scratch.cand_groups.size() < nc) { scratch.cand_groups.resize(nc); }
+                for (size_t ci = 0; ci < nc; ++ci) { scratch.cand_groups[ci].clear(); }
+                for (const vertex_t u : bv.boundary(a)) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t nb = pm[g.edges_v[j]];
+                        if (nb == a) { continue; }
+                        for (size_t ci = 0; ci < nc; ++ci) {
+                            if (scratch.cand[ci].second == nb) {
+                                auto &grp = scratch.cand_groups[ci];
+                                if (grp.empty() || grp.back() != u) { grp.push_back(u); }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The targets of the sender group of a towards e: e and its neighbors except a; with wide also the blocks
+            // the group has edges to (scratch.ext).
+            void spec_targets(const partition_t a, const partition_t e, WaverBusyScratch &scratch) const {
+                auto &targets = scratch.targets;
+                targets.clear();
+                targets.push_back(e);
+                for (const auto &he : quotient.neighbors_const(e)) {
+                    if (he.target != a && he.target != e) { targets.push_back(he.target); }
+                }
+                if (busy.wide) {
+                    for (const auto &[d, dw] : scratch.ext) {
+                        if (d != a && std::find(targets.begin(), targets.end(), d) == targets.end()) {
+                            targets.push_back(d);
+                        }
+                    }
+                }
+            }
+
+            // The target with room whose move lowers the loads the most (by more than min_gain of before), or NO_ID;
+            // best_affected gets a, the target and the blocks whose load the move changes.
+            partition_t best_spec_target(const partition_t a, const std::vector<vertex_t> &group, const weight_t g_weight,
+                                         const weight_t weight_to_own, const int64_t e_in_G, WaverBusyScratch &scratch,
+                                         std::vector<partition_t> &best_affected, u64 &tried) const {
+                partition_t best_c = NO_ID;
+                f64 best_gain = 0.0;
+                for (const partition_t c : scratch.targets) {
+                    if (pm.bweights[c] + g_weight > pm.get_lmax(c)) { continue; }
+                    f64 before = 0.0, after = 0.0;
+                    eval_exact_readonly(a, c, group, scratch.ext, weight_to_own, scratch.ext_nb, e_in_G,
+                                        scratch.deltas, scratch.new_blks, before, after);
+                    ++tried;
+                    const f64 gain = before - after;
+                    if (gain > best_gain && gain > busy.min_gain * before) {
+                        best_gain = gain;
+                        best_c = c;
+                        best_affected.clear();
+                        best_affected.reserve(scratch.deltas.size() + 2);
+                        best_affected.push_back(a);
+                        best_affected.push_back(c);
+                        for (const auto &[blk, dl] : scratch.deltas) { best_affected.push_back(blk); }
+                    }
+                }
+                return best_c;
             }
 
             // Commits the speculated moves of a wave serially, in the order of active, if none of their blocks is
