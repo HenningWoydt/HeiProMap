@@ -210,10 +210,19 @@ namespace HeiProMap {
                                      f64 &before_out,
                                      f64 &after_out) const {
                 deltas.clear();
+                message_deltas(a, c, ext, weight_to_own, deltas);
+                internal_edge_deltas(a, c, e_in_G, deltas);
+                group_vertex_deltas(a, c, group, new_blks, deltas);
+                ext_neighbor_deltas(a, c, ext_nb, deltas);
+                pnorm_change(deltas, before_out, after_out);
+                return true;
+            }
 
+            // 1. The messages that vanish or appear between a, c and the blocks of the group's ext.
+            void message_deltas(const partition_t a, const partition_t c,
+                                const std::vector<std::pair<partition_t, weight_t> > &ext, const weight_t weight_to_own,
+                                std::vector<std::pair<partition_t, f64> > &deltas) const {
                 const auto &W = tracker.weights();
-
-                // 1. Message degree deltas
                 const weight_t w_ac = quotient.weight_const(a, c);
                 weight_t dw_to_c = 0;
                 for (const auto &[d, dw] : ext) {
@@ -238,14 +247,23 @@ namespace HeiProMap {
                     add_load_delta(deltas, a, W.message);
                     add_load_delta(deltas, c, W.message);
                 }
+            }
 
-                // 2. Internal edges inside G
+            // 2. The e_in_G edges inside the group move from a to c.
+            void internal_edge_deltas(const partition_t a, const partition_t c, const int64_t e_in_G,
+                                      std::vector<std::pair<partition_t, f64> > &deltas) const {
+                const auto &W = tracker.weights();
                 if (e_in_G > 0) {
                     add_load_delta(deltas, a, -W.local_nnz * static_cast<f64>(e_in_G));
                     add_load_delta(deltas, c, W.local_nnz * static_cast<f64>(e_in_G));
                 }
+            }
 
-                // 3. Vertices in G: old vs new foreign blocks
+            // 3. The vertices of the group: their old foreign blocks (from a) against their new ones (from c).
+            void group_vertex_deltas(const partition_t a, const partition_t c, const std::vector<vertex_t> &group,
+                                     std::vector<partition_t> &new_blks,
+                                     std::vector<std::pair<partition_t, f64> > &deltas) const {
+                const auto &W = tracker.weights();
                 for (const vertex_t u : group) {
                     for (const auto &[blk, cnt] : tracker.connections(u)) {
                         if (blk != a) {
@@ -266,8 +284,13 @@ namespace HeiProMap {
                         add_load_delta(deltas, blk, W.receive_value);
                     }
                 }
+            }
 
-                // 4. External neighbors of G
+            // 4. The outside neighbors of the group: their local edges and the values they send and receive.
+            void ext_neighbor_deltas(const partition_t a, const partition_t c,
+                                     const std::vector<std::pair<vertex_t, uint32_t> > &ext_nb,
+                                     std::vector<std::pair<partition_t, f64> > &deltas) const {
+                const auto &W = tracker.weights();
                 for (const auto &[v, cnt] : ext_nb) {
                     const partition_t b = pm[v];
                     if (b == a) {
@@ -286,7 +309,11 @@ namespace HeiProMap {
                         add_load_delta(deltas, c, W.receive_value);
                     }
                 }
+            }
 
+            // sum load^power over the blocks of deltas before and after their load changes.
+            void pnorm_change(const std::vector<std::pair<partition_t, f64> > &deltas, f64 &before_out,
+                              f64 &after_out) const {
                 f64 before = 0.0, after = 0.0;
                 const f64 p = busy.power;
                 for (const auto &[blk, d_load] : deltas) {
@@ -297,7 +324,6 @@ namespace HeiProMap {
                 }
                 before_out = before;
                 after_out = after;
-                return true;
             }
 
             void run() {
