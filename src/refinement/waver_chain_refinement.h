@@ -116,6 +116,24 @@ namespace HeiProMap {
         std::vector<weight_t> slot_w;                    // zeroed per-slot scratch for summing the ext of a group
     };
 
+    // The overloaded block of one eject step of chain refinement.
+    struct WaverChainEjectBlock {
+        partition_t from = NO_ID;
+        bool last = false;          // the last depth of the chain: the move must fit
+        weight_t bw_from = 0;       // its speculative block weight
+        weight_t over = 0;          // its weight above lmax
+        weight_t lmin_from = 0;
+        weight_t max_delta_room = 0; // see max_delta_room()
+    };
+
+    // The best move of one eject step so far.
+    struct WaverChainEjectBest {
+        partition_t to = NO_ID;
+        bool fits = false;
+        f64 delta = -1e300;
+        size_t idx = 0; // its slot
+    };
+
     // Counters of the serial replay of chain refinement, for the verbose output.
     struct WaverChainSerialStats {
         u64 touched = 0; // skipped because a block was touched by an earlier chain
@@ -1124,202 +1142,212 @@ namespace HeiProMap {
                 }
             }
 
-            bool eject(const partition_t from, const bool last, std::vector<WaverChainSpecMove> &chain,
-                       f64 &total, partition_t &cur, const bool partial, const f64 min_chain_gain) {
-                const weight_t bw_from = bweight(from);
-                const weight_t over = bw_from - base_pm.get_lmax(from);
-                if (over <= 0) { return true; }
-                const weight_t lmin_from = base_pm.get_lmin(from);
-                if (bw_from - over < lmin_from) { return false; }
-                // Precompute max room among the ~2 blocks in delta_bw that lost weight (gained extra room)
-                weight_t max_delta_room = 0;
+            // Largest room among the blocks other than from that lost weight in the speculation (usually ~2).
+            weight_t max_delta_room(const partition_t from) const {
+                weight_t max_room = 0;
                 for (const auto &[blk, dbw] : delta_bw) {
                     if (blk != from && dbw < 0) {
                         const weight_t r = base_pm.get_lmax(blk) - (base_pm.bweights[blk] + dbw);
-                        if (r > max_delta_room) { max_delta_room = r; }
+                        if (r > max_room) { max_room = r; }
                     }
                 }
+                return max_room;
+            }
 
-                // Build full row_from slot table + per-slot `ej_keep` filter (on final depth, keep only neighbors with >= `over` 1-/2-hop room)
-                const RowSpan row_from = q_neighbors(from);
+            // True if block e, or a neighbor of e other than from, has room for need. Uses the block rooms of the
+            // round when no speculative change can have added room (max_delta_room < need, row of e unchanged).
+            inline __attribute__((always_inline)) bool has_room_near(const partition_t from, const partition_t e,
+                                                                     const weight_t need, const weight_t delta_room) const {
+                if (base_room && delta_room < need && !has_mod_row(e)) {
+                    const WaverBlockRoom &br = (*base_room)[e];
+                    return br.self >= need || br.max_neighbor_room_without(from) >= need;
+                }
+                if (bweight(e) + need <= base_pm.get_lmax(e)) { return true; }
+                for (const auto &hn : q_neighbors(e)) {
+                    if (hn.target != from && bweight(hn.target) + need <= base_pm.get_lmax(hn.target)) { return true; }
+                }
+                return false;
+            }
+
+            // Fills ej_nbrs with the neighbor blocks of ej.from (the slots) and ej_keep with the slots to consider:
+            // all, or on the last depth only those with room for ej.over nearby. Returns whether any slot is kept.
+            bool keep_slots(const WaverChainEjectBlock &ej) {
+                const RowSpan row_from = q_neighbors(ej.from);
                 const size_t nn = row_from.size();
                 if (nn == 0) { return false; }
                 ej_nbrs.resize(nn);
-                ej_keep.assign(nn, last ? 0 : 1);
-                bool any_kept = !last;
-                const bool check_delta = (max_delta_room >= over);
+                ej_keep.assign(nn, ej.last ? 0 : 1);
+                bool any_kept = !ej.last;
                 for (size_t s = 0; s < nn; ++s) {
                     const partition_t e = row_from[s].target;
                     ej_nbrs[s] = e;
-                    if (last) {
-                        bool ok = false;
-                        if (base_room && !check_delta && !has_mod_row(e)) {
-                            const WaverBlockRoom &br = (*base_room)[e];
-                            const weight_t r_nbr = br.max_neighbor_room_without(from);
-                            ok = (br.self >= over || r_nbr >= over);
-                        } else {
-                            if (base_pm.get_lmax(e) - bweight(e) >= over) {
-                                ok = true;
-                            } else {
-                                for (const auto &hn : q_neighbors(e)) {
-                                    if (hn.target != from && base_pm.get_lmax(hn.target) - bweight(hn.target) >= over) {
-                                        ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (ok) { ej_keep[s] = 1; any_kept = true; }
+                    if (ej.last && has_room_near(ej.from, e, ej.over, ej.max_delta_room)) {
+                        ej_keep[s] = 1;
+                        any_kept = true;
                     }
                 }
-                if (!any_kept) { return false; }
+                return any_kept;
+            }
 
-                // Single DRAM pass over flat_bv(from): build all kept sender groups AND L1-cached slot-indexed
-                // external summaries + own-block weight, eliminating 100% of measure() DRAM rescans & std::sort(ext)!
-
+            // The boundary vertices of from that may move: all, or without the locked ones once vertices of from
+            // have moved in this chain. Sets nb to their number.
+            const vertex_t *ejectable_boundary(const partition_t from, size_t &nb) {
                 const bool check_lock = has_moved_from(from);
-                const vertex_t *bptr = nullptr;
-                size_t nb = 0;
                 if (flat_bv && !check_lock) {
-                    bptr = flat_bv->begin(from);
                     nb = flat_bv->size(from);
-                } else {
-                    ej_bnd_verts.clear();
-                    if (flat_bv) {
-                        const vertex_t *fp = flat_bv->begin(from);
-                        const size_t fn = flat_bv->size(from);
-                        for (size_t i = 0; i < fn; ++i) {
-                            if (!is_locked(fp[i])) { ej_bnd_verts.push_back(fp[i]); }
-                        }
-                    } else {
-                        for (const vertex_t u : bv.boundary(from)) {
-                            if (check_lock && is_locked(u)) { continue; }
-                            ej_bnd_verts.push_back(u);
-                        }
-                    }
-                    bptr = ej_bnd_verts.data();
-                    nb = ej_bnd_verts.size();
+                    return flat_bv->begin(from);
                 }
-                if (nb == 0) { return false; }
-                scan_boundary<true>(from, bptr, nb, ej_nbrs, ej_keep.data(), ej_scan);
-
-                partition_t best_to = NO_ID;
-                bool best_fits = false;
-                f64 best_delta = -1e300;
-                size_t best_idx = nn;
-
-                for (size_t idx = 0; idx < nn; ++idx) {
-                    if (!ej_keep[idx]) { continue; }
-                    const partition_t e = ej_nbrs[idx];
-                    const weight_t group_weight = ej_scan.weights[idx];
-                    if (group_weight == 0) { continue; }
-                    const auto &idx_grp = ej_scan.idx_groups[idx];
-                    const size_t gsz = idx_grp.size();
-                    if (gsz == 0) { continue; }
-                    const bool need_fit = last || best_fits;
-                    if (!partial) {
-                        if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
-                        if (need_fit) {
-                            bool room = false;
-                            if (base_room && max_delta_room < group_weight && !has_mod_row(e)) {
-                                const WaverBlockRoom &br = (*base_room)[e];
-                                const weight_t r_nbr = br.max_neighbor_room_without(from);
-                                room = (br.self >= group_weight || r_nbr >= group_weight);
-                            } else {
-                                room = bweight(e) + group_weight <= base_pm.get_lmax(e);
-                                for (const auto &hn : q_neighbors(e)) {
-                                    if (room) { break; }
-                                    room = hn.target != from && bweight(hn.target) + group_weight <= base_pm.get_lmax(hn.target);
-                                }
-                            }
-                            if (!room) { continue; }
-                        }
-                    } else {
-                        if (group_weight < over || bw_from - group_weight < lmin_from) { continue; }
+                ej_bnd_verts.clear();
+                if (flat_bv) {
+                    const vertex_t *fp = flat_bv->begin(from);
+                    const size_t fn = flat_bv->size(from);
+                    for (size_t i = 0; i < fn; ++i) {
+                        if (!is_locked(fp[i])) { ej_bnd_verts.push_back(fp[i]); }
                     }
-                    if (need_fit && base_room && max_delta_room < group_weight && !has_mod_row(e) && (*base_room)[e].max1 < group_weight) {
-                        ej_targets.clear();
-                        if (bweight(e) + group_weight <= base_pm.get_lmax(e)) { ej_targets.push_back(e); }
-                        if (ej_targets.empty()) { continue; }
-                    } else {
-                        targets_of(from, e, ej_targets);
-                        if (need_fit) {
-                            size_t kept = 0;
-                            for (const partition_t to : ej_targets) {
-                                if (bweight(to) + group_weight <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
-                            }
-                            ej_targets.resize(kept);
-                            if (ej_targets.empty()) { continue; }
-                        }
+                } else {
+                    for (const vertex_t u : bv.boundary(from)) {
+                        if (check_lock && is_locked(u)) { continue; }
+                        ej_bnd_verts.push_back(u);
                     }
+                }
+                nb = ej_bnd_verts.size();
+                return ej_bnd_verts.data();
+            }
 
-                    // Measure group from L1-cached summary (zero std::sort!) + gsz==1/2/>=3 intra-group fast-path
-                    ej_cand.weight = group_weight;
-                    ej_cand.weight_to_own = 0;
-                    for (const u32 vi : idx_grp) {
-                        ej_cand.weight_to_own += ej_scan.own_total[vi];
-                        for (u32 ei = ej_scan.ext_off[vi], ee = ej_scan.ext_off[vi + 1]; ei < ee; ++ei) {
-                            ej_scan.slot_w[ej_scan.ext_data[ei].first] += ej_scan.ext_data[ei].second;
-                        }
-                    }
-                    ej_cand.ext.clear();
-                    for (size_t s = 0; s < nn; ++s) {
-                        const weight_t w = ej_scan.slot_w[s];
-                        if (w != 0) {
-                            ej_scan.slot_w[s] = 0;
-                            ej_cand.ext.emplace_back(ej_nbrs[s], w);
-                        }
-                    }
-                    subtract_intra_group_edges(bptr, idx_grp, ej_cand.weight_to_own);
-
-                    const f64 min_thr = last
-                                            ? std::max(best_delta, min_chain_gain - total)
-                                            : (best_fits ? best_delta : -1e300);
-                    if (touched_filter) {
+            // Fills ej_targets with the targets of the group of slot e (weight gw) that are not touched and, if
+            // need_fit, have room for it. Returns whether any target is left.
+            bool fitting_targets(const WaverChainEjectBlock &ej, const partition_t e, const weight_t gw, const bool need_fit) {
+                if (need_fit && base_room && ej.max_delta_room < gw && !has_mod_row(e) && (*base_room)[e].max1 < gw) {
+                    ej_targets.clear();
+                    if (bweight(e) + gw <= base_pm.get_lmax(e)) { ej_targets.push_back(e); }
+                } else {
+                    targets_of(ej.from, e, ej_targets);
+                    if (need_fit) {
                         size_t kept = 0;
                         for (const partition_t to : ej_targets) {
-                            if (!touched_filter[to]) { ej_targets[kept++] = to; }
+                            if (bweight(to) + gw <= base_pm.get_lmax(to)) { ej_targets[kept++] = to; }
                         }
                         ej_targets.resize(kept);
-                        if (ej_targets.empty()) { continue; }
-                    }
-                    deltas(from, ej_targets, ej_cand, ej_deltas, min_thr);
-                    for (size_t t = 0; t < ej_targets.size(); ++t) {
-                        const partition_t to = ej_targets[t];
-                        const bool fits = need_fit ? true : (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to));
-                        const f64 d = ej_deltas[t];
-                        if (last && total + d <= min_chain_gain) { continue; }
-                        const bool better = best_to == NO_ID || (fits && !best_fits) || (fits == best_fits && d > best_delta);
-                        if (better) {
-                            ej_best.weight = ej_cand.weight;
-                            ej_best.weight_to_own = ej_cand.weight_to_own;
-                            ej_best.ext = ej_cand.ext;
-                            best_idx = idx;
-                            best_to = to;
-                            best_fits = fits;
-                            best_delta = d;
-                        }
                     }
                 }
-                if (best_to == NO_ID) { return false; }
+                if (touched_filter) {
+                    size_t kept = 0;
+                    for (const partition_t to : ej_targets) {
+                        if (!touched_filter[to]) { ej_targets[kept++] = to; }
+                    }
+                    ej_targets.resize(kept);
+                }
+                return !ej_targets.empty();
+            }
+
+            // Measures the group idx_grp (weight gw) of eject into ej_cand from the boundary scan ej_scan.
+            void measure_slot_group(const vertex_t *bptr, const std::vector<u32> &idx_grp, const weight_t gw) {
+                ej_cand.weight = gw;
+                ej_cand.weight_to_own = 0;
+                for (const u32 vi : idx_grp) {
+                    ej_cand.weight_to_own += ej_scan.own_total[vi];
+                    for (u32 ei = ej_scan.ext_off[vi], ee = ej_scan.ext_off[vi + 1]; ei < ee; ++ei) {
+                        ej_scan.slot_w[ej_scan.ext_data[ei].first] += ej_scan.ext_data[ei].second;
+                    }
+                }
+                ej_cand.ext.clear();
+                for (size_t s = 0; s < ej_nbrs.size(); ++s) {
+                    const weight_t w = ej_scan.slot_w[s];
+                    if (w != 0) {
+                        ej_scan.slot_w[s] = 0;
+                        ej_cand.ext.emplace_back(ej_nbrs[s], w);
+                    }
+                }
+                subtract_intra_group_edges(bptr, idx_grp, ej_cand.weight_to_own);
+            }
+
+            // Compares the moves of ej_cand to every target in ej_targets with best; a fitting move beats a
+            // non-fitting one, then the larger delta wins. The winner is copied into ej_best.
+            void pick_best_target(const WaverChainEjectBlock &ej, const size_t idx, const bool need_fit,
+                                  const f64 total, const f64 min_chain_gain, WaverChainEjectBest &best) {
+                const f64 min_thr = ej.last
+                                        ? std::max(best.delta, min_chain_gain - total)
+                                        : (best.fits ? best.delta : -1e300);
+                deltas(ej.from, ej_targets, ej_cand, ej_deltas, min_thr);
+                for (size_t t = 0; t < ej_targets.size(); ++t) {
+                    const partition_t to = ej_targets[t];
+                    const bool fits = need_fit ? true : (bweight(to) + ej_cand.weight <= base_pm.get_lmax(to));
+                    const f64 d = ej_deltas[t];
+                    if (ej.last && total + d <= min_chain_gain) { continue; }
+                    const bool better = best.to == NO_ID || (fits && !best.fits) || (fits == best.fits && d > best.delta);
+                    if (better) {
+                        ej_best.weight = ej_cand.weight;
+                        ej_best.weight_to_own = ej_cand.weight_to_own;
+                        ej_best.ext = ej_cand.ext;
+                        best.idx = idx;
+                        best.to = to;
+                        best.fits = fits;
+                        best.delta = d;
+                    }
+                }
+            }
+
+            // Applies the best move ej_best (from ej.from to best.to) speculatively and appends it to chain.
+            void commit_eject(const WaverChainEjectBlock &ej, const WaverChainEjectBest &best, const vertex_t *bptr,
+                              std::vector<WaverChainSpecMove> &chain, f64 &total, partition_t &cur) {
                 ej_best.group.clear();
-                const auto &win_grp = ej_scan.idx_groups[best_idx];
+                const auto &win_grp = ej_scan.idx_groups[best.idx];
                 ej_best.group.reserve(win_grp.size());
                 for (const u32 vi : win_grp) { ej_best.group.push_back(bptr[vi]); }
-                // On the final depth (`last == true`), `best_to` is guaranteed to fit and the loop terminates
+                // On the final depth (`last == true`), `best.to` is guaranteed to fit and the loop terminates
                 // immediately, so skip mutating mod_rows in spec_apply.
-                if (!last) {
-                    spec_apply(ej_best, from, best_to);
+                if (!ej.last) {
+                    spec_apply(ej_best, ej.from, best.to);
                 } else {
-                    add_bweight(from, -ej_best.weight);
-                    add_bweight(best_to, +ej_best.weight);
+                    add_bweight(ej.from, -ej_best.weight);
+                    add_bweight(best.to, +ej_best.weight);
                 }
-                total += best_delta;
+                total += best.delta;
                 const u32 e_off = static_cast<u32>(tmp_chain_exts.size());
                 const u32 e_len = static_cast<u32>(ej_best.ext.size());
                 tmp_chain_exts.insert(tmp_chain_exts.end(), ej_best.ext.begin(), ej_best.ext.end());
-                chain.push_back(WaverChainSpecMove{ej_best.group, from, best_to, ej_best.weight_to_own, e_off, e_len});
-                cur = best_to;
+                chain.push_back(WaverChainSpecMove{ej_best.group, ej.from, best.to, ej_best.weight_to_own, e_off, e_len});
+                cur = best.to;
+            }
+
+            // One chain step: moves the best group out of the overloaded block from (into cur). Returns true if
+            // from is not overloaded or a move was made.
+            bool eject(const partition_t from, const bool last, std::vector<WaverChainSpecMove> &chain,
+                       f64 &total, partition_t &cur, const bool partial, const f64 min_chain_gain) {
+                WaverChainEjectBlock ej;
+                ej.from = from;
+                ej.last = last;
+                ej.bw_from = bweight(from);
+                ej.over = ej.bw_from - base_pm.get_lmax(from);
+                if (ej.over <= 0) { return true; }
+                ej.lmin_from = base_pm.get_lmin(from);
+                if (ej.bw_from - ej.over < ej.lmin_from) { return false; }
+                ej.max_delta_room = max_delta_room(from);
+                if (!keep_slots(ej)) { return false; }
+
+                // Single DRAM pass over flat_bv(from): build all kept sender groups AND L1-cached slot-indexed
+                // external summaries + own-block weight, eliminating 100% of measure() DRAM rescans & std::sort(ext)!
+                size_t nb = 0;
+                const vertex_t *bptr = ejectable_boundary(from, nb);
+                if (nb == 0) { return false; }
+                scan_boundary<true>(from, bptr, nb, ej_nbrs, ej_keep.data(), ej_scan);
+
+                WaverChainEjectBest best;
+                for (size_t idx = 0; idx < ej_nbrs.size(); ++idx) {
+                    if (!ej_keep[idx]) { continue; }
+                    const partition_t e = ej_nbrs[idx];
+                    const weight_t gw = ej_scan.weights[idx];
+                    const auto &idx_grp = ej_scan.idx_groups[idx];
+                    if (gw == 0 || idx_grp.empty()) { continue; }
+                    if (gw < ej.over || ej.bw_from - gw < ej.lmin_from) { continue; }
+                    const bool need_fit = last || best.fits;
+                    if (!partial && need_fit && !has_room_near(from, e, gw, ej.max_delta_room)) { continue; }
+                    if (!fitting_targets(ej, e, gw, need_fit)) { continue; }
+                    measure_slot_group(bptr, idx_grp, gw);
+                    pick_best_target(ej, idx, need_fit, total, min_chain_gain, best);
+                }
+                if (best.to == NO_ID) { return false; }
+                commit_eject(ej, best, bptr, chain, total, cur);
                 return true;
             }
 
