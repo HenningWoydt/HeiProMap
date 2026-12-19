@@ -7,6 +7,7 @@
 #define HEIPROMAP_WAVER_SMOOTH_REFINEMENT_H
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -18,6 +19,7 @@
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
 #include "waver_region_load.h"
@@ -118,8 +120,7 @@ namespace HeiProMap {
         };
 
     public:
-        template<typename DistanceOracleT>
-        static void refine(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
+        static void refine(graph_t &g, p_manager_t &p_manager, const GridDistanceOracle &d_oracle,
                            const WaverSmoothRefinementConfiguration &config, MemoryPool *pool = nullptr,
                            const size_t capacity = 0, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSmoothRefinement", "refine");
@@ -207,8 +208,7 @@ namespace HeiProMap {
             }
         }
 
-        template<typename DistanceOracleT>
-        static void refine_parallel(graph_t &g, p_manager_t &p_manager, const DistanceOracleT &d_oracle,
+        static void refine_parallel(graph_t &g, p_manager_t &p_manager, const GridDistanceOracle &d_oracle,
                                     const WaverSmoothRefinementConfiguration &config, const int n_threads,
                                     MemoryPool *pool = nullptr, const size_t capacity = 0,
                                     WaverRegionLoad *ext_tracker = nullptr) {
