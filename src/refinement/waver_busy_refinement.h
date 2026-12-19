@@ -106,6 +106,73 @@ namespace HeiProMap {
                 deltas.emplace_back(blk, val);
             }
 
+            // Turns the sorted list raw of the outside neighbors of a group (one entry per edge) into ext_nb:
+            // (vertex, number of edges from the group).
+            static void count_ext_neighbors(const std::vector<vertex_t> &raw,
+                                            std::vector<std::pair<vertex_t, uint32_t> > &ext_nb) {
+                ext_nb.clear();
+                for (const vertex_t v : raw) {
+                    if (!ext_nb.empty() && ext_nb.back().first == v) {
+                        ++ext_nb.back().second;
+                    } else {
+                        ext_nb.emplace_back(v, 1u);
+                    }
+                }
+            }
+
+            // For the sorted group: e_in_G, the number of edges inside it (each counted from both ends), and ext_nb,
+            // its outside neighbors with their edge counts (raw: scratch).
+            void group_neighbors(const std::vector<vertex_t> &sorted_group, std::vector<vertex_t> &raw,
+                                 std::vector<std::pair<vertex_t, uint32_t> > &ext_nb, int64_t &e_in_G) const {
+                raw.clear();
+                for (const vertex_t u : sorted_group) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        if (std::binary_search(sorted_group.begin(), sorted_group.end(), v)) {
+                            ++e_in_G;
+                        } else {
+                            raw.push_back(v);
+                        }
+                    }
+                }
+                std::sort(raw.begin(), raw.end());
+                count_ext_neighbors(raw, ext_nb);
+            }
+
+            // One read-only pass over the edges of the sorted group of block a for the parallel path: ext (sorted by
+            // block), weight_to_own, ext_nb and e_in_G as in group_neighbors (raw: scratch).
+            void measure_spec_group(const partition_t a, const std::vector<vertex_t> &group,
+                                    std::vector<std::pair<partition_t, weight_t> > &ext, weight_t &weight_to_own,
+                                    std::vector<vertex_t> &raw, std::vector<std::pair<vertex_t, uint32_t> > &ext_nb,
+                                    int64_t &e_in_G) const {
+                ext.clear();
+                raw.clear();
+                for (const vertex_t u : group) {
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const vertex_t v = g.edges_v[j];
+                        if (std::binary_search(group.begin(), group.end(), v)) {
+                            ++e_in_G;
+                            continue;
+                        }
+                        raw.push_back(v);
+                        const partition_t d = pm[v];
+                        const weight_t ew = g.edge_w(j);
+                        if (d == a) {
+                            weight_to_own += ew;
+                        } else {
+                            bool found = false;
+                            for (auto &p : ext) {
+                                if (p.first == d) { p.second += ew; found = true; break; }
+                            }
+                            if (!found) { ext.emplace_back(d, ew); }
+                        }
+                    }
+                }
+                std::sort(ext.begin(), ext.end());
+                std::sort(raw.begin(), raw.end());
+                count_ext_neighbors(raw, ext_nb);
+            }
+
             // Read-only exact evaluation of moving sorted `group` from `a` to `c` (requires !tracker.has_region_tracking()).
             bool eval_exact_readonly(const partition_t a,
                                      const partition_t c,
@@ -287,42 +354,9 @@ namespace HeiProMap {
                                         for (const vertex_t u : group) { g_weight += g.v_weight(u); }
                                         if (pm.bweights[a] - g_weight < pm.get_lmin(a)) { continue; }
 
-                                        // Compute group ext, weight_to_own, ext_nb, e_in_G read-only
-                                        ext.clear();
-                                        ext_nb_raw.clear();
                                         weight_t weight_to_own = 0;
                                         int64_t e_in_G = 0;
-                                        for (const vertex_t u : group) {
-                                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                                const vertex_t v = g.edges_v[j];
-                                                if (std::binary_search(group.begin(), group.end(), v)) {
-                                                    ++e_in_G;
-                                                    continue;
-                                                }
-                                                ext_nb_raw.push_back(v);
-                                                const partition_t d = pm[v];
-                                                const weight_t ew = g.edge_w(j);
-                                                if (d == a) {
-                                                    weight_to_own += ew;
-                                                } else {
-                                                    bool found = false;
-                                                    for (auto &p : ext) {
-                                                        if (p.first == d) { p.second += ew; found = true; break; }
-                                                    }
-                                                    if (!found) { ext.emplace_back(d, ew); }
-                                                }
-                                            }
-                                        }
-                                        std::sort(ext.begin(), ext.end());
-                                        std::sort(ext_nb_raw.begin(), ext_nb_raw.end());
-                                        ext_nb.clear();
-                                        for (const vertex_t v : ext_nb_raw) {
-                                            if (!ext_nb.empty() && ext_nb.back().first == v) {
-                                                ++ext_nb.back().second;
-                                            } else {
-                                                ext_nb.emplace_back(v, 1u);
-                                            }
-                                        }
+                                        measure_spec_group(a, group, ext, weight_to_own, ext_nb_raw, ext_nb, e_in_G);
 
                                         // Build targets read-only
                                         targets.clear();
@@ -580,24 +614,7 @@ namespace HeiProMap {
                         sorted_group = group.group;
                         std::sort(sorted_group.begin(), sorted_group.end());
                         std::vector<vertex_t> ext_nb_raw;
-                        for (const vertex_t u : sorted_group) {
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const vertex_t v = g.edges_v[j];
-                                if (std::binary_search(sorted_group.begin(), sorted_group.end(), v)) {
-                                    ++e_in_G;
-                                } else {
-                                    ext_nb_raw.push_back(v);
-                                }
-                            }
-                        }
-                        std::sort(ext_nb_raw.begin(), ext_nb_raw.end());
-                        for (const vertex_t v : ext_nb_raw) {
-                            if (!ext_nb.empty() && ext_nb.back().first == v) {
-                                ++ext_nb.back().second;
-                            } else {
-                                ext_nb.emplace_back(v, 1u);
-                            }
-                        }
+                        group_neighbors(sorted_group, ext_nb_raw, ext_nb, e_in_G);
                     }
 
                     for (const partition_t c: targets) {
