@@ -1,0 +1,54 @@
+{
+ "NACA0015_8T": {
+  "status": "ok",
+  "metrics": {
+   "message_count": 51090,
+   "hop_volume": 2799986,
+   "total_message_cost": 23283205,
+   "max_link_load": 387,
+   "max_pe_endpoint_load": 3910
+  },
+  "trace_lines": 264,
+  "trace_sha": "579da413aab3fcae",
+  "solver_time_s": 6.238
+ },
+ "NACA0015_1T": {
+  "status": "ok",
+  "metrics": {
+   "message_count": 51038,
+   "hop_volume": 2961234,
+   "total_message_cost": 23545037,
+   "max_link_load": 414,
+   "max_pe_endpoint_load": 3840
+  },
+  "trace_lines": 264,
+  "trace_sha": "c73495b7aa50f501",
+  "solver_time_s": 11.417
+ },
+ "scale_free_ba_16k_8T": {
+  "status": "ok",
+  "metrics": {
+   "message_count": 62902,
+   "hop_volume": 1646784,
+   "total_message_cost": 19390663,
+   "max_link_load": 1786,
+   "max_pe_endpoint_load": 70220
+  },
+  "trace_lines": 209,
+  "trace_sha": "3af82fcf5a6bf6ad",
+  "solver_time_s": 14.834
+ },
+ "mesh2d_16k_8T": {
+  "status": "ok",
+  "metrics": {
+   "message_count": 7112,
+   "hop_volume": 52470,
+   "total_message_cost": 1945825,
+   "max_link_load": 49,
+   "max_pe_endpoint_load": 1928
+  },
+  "trace_lines": 193,
+  "trace_sha": "7e8b1bac90d1d548",
+  "solver_time_s": 0.231
+ }
+}
