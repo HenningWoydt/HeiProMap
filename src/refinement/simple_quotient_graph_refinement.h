@@ -97,6 +97,8 @@ namespace HeiProMap {
         static constexpr u32 GT_SLACK = 2; // free entries behind a table (a move can bring a new block)
         bool m_gt_enabled = false; // single thread only: the tables are updated in place when a vertex moves
         AlignedArray<u16> m_gt_len, m_gt_cap;
+        // threads > 1: set when a vertex of another block pair moved next to this vertex; the owner rebuilds its table
+        AlignedArray<u8> m_gt_dirty;
         AlignedArray<u32> m_gt_off;
         AlignedArray<u64> m_gt_arena; // entry: block (low 32 bits), number of arcs into it (high 32 bits)
         size_t m_gt_arena_n = 0;
@@ -200,7 +202,7 @@ namespace HeiProMap {
                 m_gt_len[u] = GT_UNCACHEABLE;
                 return false;
             }
-            if (m_gt_top + GT_MAX_BLOCKS > m_gt_arena_n && m_gt_cap[u] < GT_MAX_BLOCKS) { return false; } // arena full
+            if (__atomic_load_n(&m_gt_top, __ATOMIC_RELAXED) + GT_MAX_BLOCKS > m_gt_arena_n && m_gt_cap[u] < GT_MAX_BLOCKS) { return false; } // arena full
             u32 blk[GT_MAX_BLOCKS], cnt[GT_MAX_BLOCKS];
             u32 m = 0, last = 0;
             for (size_t i = g.neighborhoods[u]; i < g.neighborhoods[u + 1]; ++i) {
@@ -276,6 +278,12 @@ namespace HeiProMap {
                                            const p_manager_t &p_manager, DistanceOracleT &d_oracle) {
             if constexpr (t_uniform_e_weights) {
                 u16 len = m_gt_enabled ? m_gt_len[u] : GT_UNCACHEABLE;
+                if (m_threads > 1 && m_gt_enabled && __atomic_load_n(&m_gt_dirty[u], __ATOMIC_RELAXED)) {
+                    // clear before rebuilding: a move that lands after the clear sets the flag again
+                    __atomic_store_n(&m_gt_dirty[u], (u8) 0, __ATOMIC_RELAXED);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (len != GT_UNCACHEABLE) { m_gt_len[u] = len = GT_INVALID; }
+                }
                 if (len == GT_INVALID && gt_build(g, u, p_manager)) { len = m_gt_len[u]; }
                 if (len < GT_UNCACHEABLE) {
                     const u64 *e = &m_gt_arena[m_gt_off[u]];
@@ -413,11 +421,12 @@ namespace HeiProMap {
             build_conn_masks(g, bv_manager, p_manager);
             m_gt_enabled = false;
             if constexpr (t_uniform_e_weights) {
-                m_gt_enabled = m_threads == 1 && m_k < ((partition_t) 1 << 32);
+                m_gt_enabled = m_k < ((partition_t) 1 << 32);
                 if (m_gt_enabled) {
                     m_gt_len.initialize(m_n);
                     m_gt_cap.initialize(m_n);
                     m_gt_off.initialize(m_n);
+                    m_gt_dirty.initialize(m_n, 0);
                     m_gt_arena_n = std::min<size_t>(GT_MAX_ENTRIES, (size_t) m_n * 12);
                     m_gt_arena.initialize(m_gt_arena_n);
                     std::fill_n(m_gt_len.get_ptr(), m_n, GT_INVALID);
@@ -789,7 +798,31 @@ namespace HeiProMap {
                     const vertex_t x = g.edges_v[e];
                     __atomic_fetch_or(&m_conn_mask[x * CONN_WORDS + nb_word], nb, __ATOMIC_RELAXED);
                     if constexpr (t_uniform_e_weights) {
-                        if (m_gt_enabled && m_gt_len[x] < GT_UNCACHEABLE) { gt_update(x, (u32) vertex_id, (u32) move_id); }
+                        // only the owner of x's block may touch its table; others flag it below
+                        if (m_gt_enabled && m_gt_len[x] < GT_UNCACHEABLE) {
+                            const partition_t xb = p_manager[x];
+                            if (m_threads == 1 || ((xb == u_id || xb == v_id) && !m_gt_dirty[x])) {
+                                gt_update(x, (u32) vertex_id, (u32) move_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if constexpr (t_uniform_e_weights) {
+                if (m_gt_enabled && m_threads > 1) {
+                    // tables that other threads built while our (tentative, partly reverted) moves were in flight
+                    // are stale once these vertices settle: flag every foreign neighbour of every vertex we touched
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    for (size_t i = 0; i < moves_size; ++i) {
+                        const vertex_t vertex = moves[i];
+                        for (size_t e = g.neighborhoods[vertex]; e < g.neighborhoods[vertex + 1]; ++e) {
+                            const vertex_t x = g.edges_v[e];
+                            const partition_t xb = p_manager[x];
+                            if (xb != u_id && xb != v_id && !__atomic_load_n(&m_gt_dirty[x], __ATOMIC_RELAXED)) {
+                                __atomic_store_n(&m_gt_dirty[x], (u8) 1, __ATOMIC_RELAXED);
+                            }
+                        }
                     }
                 }
             }
