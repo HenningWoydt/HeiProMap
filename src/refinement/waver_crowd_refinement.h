@@ -16,6 +16,7 @@
 
 #include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "waver_group_moves.h"
 #include "waver_region_load.h"
 
@@ -65,9 +66,8 @@ namespace HeiProMap {
         };
 
     private:
-        template<typename DistanceOracleT>
-        class CrowdEngine : public Base::Engine<DistanceOracleT> {
-            using E = Base::Engine<DistanceOracleT>;
+        class CrowdEngine : public Base::Engine<GridDistanceOracle> {
+            using E = Base::Engine<GridDistanceOracle>;
             using E::g; using E::pm; using E::quotient;
             using E::collect_group; using E::measure; using E::apply; using E::targets_of;
 
@@ -77,7 +77,7 @@ namespace HeiProMap {
             };
 
         public:
-            CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const DistanceOracleT &t_oracle,
+            CrowdEngine(graph_t &t_g, p_manager_t &t_pm, bv_manager_t &t_bv, const GridDistanceOracle &t_oracle,
                         const WaverCrowdRefinementConfiguration &t_crowd,
                         const f64 t_alpha_end, const f64 t_beta_end, const f64 t_alpha_link, const f64 t_beta_link,
                         MemoryPool *t_pool = nullptr)
@@ -286,7 +286,6 @@ namespace HeiProMap {
 
         // Lightweight thread-local worker (~4 KB) for O(1) prefix-sum crowd pricing.
         // Replaces n_threads full CrowdEngine copies (n_threads x QuotientRows, cover, in_group(n), locked(n)).
-        template<typename DistanceOracleT>
         class CrowdWorker {
             const graph_t &g;
             const p_manager_t &pm;
@@ -508,9 +507,8 @@ namespace HeiProMap {
         };
 
     public:
-        template<typename DistanceOracleT>
         static void refine(graph_t &g, p_manager_t &p_manager, bv_manager_t &bv_manager,
-                           const DistanceOracleT &d_oracle, const WaverCrowdRefinementConfiguration &config,
+                           const GridDistanceOracle &d_oracle, const WaverCrowdRefinementConfiguration &config,
                            const f64 alpha_end, const f64 beta_end, const f64 alpha_link, const f64 beta_link,
                            MemoryPool *pool = nullptr, WaverRegionLoad *ext_tracker = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverCrowdRefinement", "refine");
@@ -518,8 +516,8 @@ namespace HeiProMap {
 
             const u32 K = p_manager.get_k();
             {
-            CrowdEngine<DistanceOracleT> engine(g, p_manager, bv_manager, d_oracle, config,
-                                                alpha_end, beta_end, alpha_link, beta_link, pool);
+            CrowdEngine engine(g, p_manager, bv_manager, d_oracle, config,
+                               alpha_end, beta_end, alpha_link, beta_link, pool);
             engine.set_ext_tracker(ext_tracker);
             engine.init_cover();
 
@@ -596,7 +594,7 @@ namespace HeiProMap {
                 #pragma omp parallel num_threads(n_threads)
                 {
                     const int tid = omp_get_thread_num();
-                    CrowdWorker<DistanceOracleT> worker(g, p_manager, bv_manager, shared_q, cover_ps, config, W, max_degree);
+                    CrowdWorker worker(g, p_manager, bv_manager, shared_q, cover_ps, config, W, max_degree);
                     auto &local_cands = thread_candidates[tid];
                     #pragma omp for schedule(dynamic, 32)
                     for (size_t i = 0; i < num_msgs; ++i) {
