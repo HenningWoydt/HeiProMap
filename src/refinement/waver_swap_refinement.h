@@ -274,86 +274,98 @@ namespace HeiProMap {
             }
         }
 
-        void run() {
+        // The quotient rows quot of all blocks (and blk_nonempty), from a temporary flat CSR of the vertices per block
+        // that is freed right after.
+        void build_quotient() {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "csr_quot");
+            std::vector<size_t> csr_off(k + 1, 0);
+            std::vector<vertex_t> csr_verts(g.n);
+            block_vertices(csr_off, csr_verts);
+            quotient_rows(csr_off, csr_verts);
+        }
+
+        // The vertices of every block p as csr_verts[csr_off[p] .. csr_off[p + 1]) (in parallel, by per-thread counts),
+        // and whether the block is non-empty.
+        void block_vertices(std::vector<size_t> &csr_off, std::vector<vertex_t> &csr_verts) {
+            std::vector<std::vector<size_t>> t_cnt(n_threads, std::vector<size_t>(k, 0));
+            #pragma omp parallel num_threads(n_threads)
             {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "csr_quot");
-                // Build temporary parallel flat CSR of vertices per block, construct quot, then free CSR immediately.
-                std::vector<size_t> csr_off(k + 1, 0);
-                std::vector<vertex_t> csr_verts(g.n);
-                std::vector<std::vector<size_t>> t_cnt(n_threads, std::vector<size_t>(k, 0));
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &lc = t_cnt[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        ++lc[p_manager.partition[u]];
-                    }
-                }
-                for (partition_t p = 0; p < k; ++p) {
-                    size_t sum = 0;
-                    for (int t = 0; t < n_threads; ++t) {
-                        const size_t c = t_cnt[t][p];
-                        t_cnt[t][p] = csr_off[p] + sum;
-                        sum += c;
-                    }
-                    csr_off[p + 1] = csr_off[p] + sum;
-                    blk_nonempty[p] = (sum > 0) ? 1 : 0;
-                }
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &lo = t_cnt[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        csr_verts[lo[p_manager.partition[u]]++] = u;
-                    }
-                }
-                t_cnt.clear();
-                t_cnt.shrink_to_fit();
-
-                std::vector<WaverSwapQuotScratch> q_sc;
-                q_sc.reserve(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    q_sc.emplace_back(pool);
-                    q_sc.back().weight.initialize(k, 0.0);
-                    q_sc.back().stamp.initialize(k, 0);
-                }
-
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
-                for (partition_t p = 0; p < k; ++p) {
-                    const size_t b_beg = csr_off[p], b_end = csr_off[p + 1];
-                    if (b_beg == b_end) continue;
-                    const int tid = omp_get_thread_num();
-                    auto &sc = q_sc[tid];
-                    const u32 cur_stamp = static_cast<u32>(p + 1);
-
-                    for (size_t idx = b_beg; idx < b_end; ++idx) {
-                        const vertex_t u = csr_verts[idx];
-                        for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                            const partition_t nb = p_manager.partition[g.edges_v[j]];
-                            if (nb == p) continue;
-                            if (sc.stamp[nb] != cur_stamp) {
-                                sc.stamp[nb] = cur_stamp;
-                                sc.weight[nb] = 0.0;
-                                sc.touched.push_back(nb);
-                            }
-                            sc.weight[nb] += static_cast<f64>(g.edge_w(j));
-                        }
-                    }
-                    quot[p].reserve(sc.touched.size());
-                    for (const partition_t nb : sc.touched) {
-                        quot[p].push_back({nb, static_cast<int32_t>(nb % W), static_cast<int32_t>(nb / W),
-                                           alpha_link + beta_link * sc.weight[nb]});
-                    }
-                    sc.touched.clear();
-                }
-                for (int t = 0; t < n_threads; ++t) {
-                    q_sc[t].weight.free_memory();
-                    q_sc[t].stamp.free_memory();
+                const int tid = omp_get_thread_num();
+                auto &lc = t_cnt[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    ++lc[p_manager.partition[u]];
                 }
             }
+            for (partition_t p = 0; p < k; ++p) {
+                size_t sum = 0;
+                for (int t = 0; t < n_threads; ++t) {
+                    const size_t c = t_cnt[t][p];
+                    t_cnt[t][p] = csr_off[p] + sum;
+                    sum += c;
+                }
+                csr_off[p + 1] = csr_off[p] + sum;
+                blk_nonempty[p] = (sum > 0) ? 1 : 0;
+            }
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &lo = t_cnt[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    csr_verts[lo[p_manager.partition[u]]++] = u;
+                }
+            }
+            t_cnt.clear();
+            t_cnt.shrink_to_fit();
+        }
 
+        // The quotient row of every non-empty block: the blocks its vertices have edges to, with the cost of one hop.
+        void quotient_rows(const std::vector<size_t> &csr_off, const std::vector<vertex_t> &csr_verts) {
+            std::vector<WaverSwapQuotScratch> q_sc;
+            q_sc.reserve(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                q_sc.emplace_back(pool);
+                q_sc.back().weight.initialize(k, 0.0);
+                q_sc.back().stamp.initialize(k, 0);
+            }
+
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+            for (partition_t p = 0; p < k; ++p) {
+                const size_t b_beg = csr_off[p], b_end = csr_off[p + 1];
+                if (b_beg == b_end) continue;
+                const int tid = omp_get_thread_num();
+                auto &sc = q_sc[tid];
+                const u32 cur_stamp = static_cast<u32>(p + 1);
+
+                for (size_t idx = b_beg; idx < b_end; ++idx) {
+                    const vertex_t u = csr_verts[idx];
+                    for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                        const partition_t nb = p_manager.partition[g.edges_v[j]];
+                        if (nb == p) continue;
+                        if (sc.stamp[nb] != cur_stamp) {
+                            sc.stamp[nb] = cur_stamp;
+                            sc.weight[nb] = 0.0;
+                            sc.touched.push_back(nb);
+                        }
+                        sc.weight[nb] += static_cast<f64>(g.edge_w(j));
+                    }
+                }
+                quot[p].reserve(sc.touched.size());
+                for (const partition_t nb : sc.touched) {
+                    quot[p].push_back({nb, static_cast<int32_t>(nb % W), static_cast<int32_t>(nb / W),
+                                       alpha_link + beta_link * sc.weight[nb]});
+                }
+                sc.touched.clear();
+            }
+            for (int t = 0; t < n_threads; ++t) {
+                q_sc[t].weight.free_memory();
+                q_sc[t].stamp.free_memory();
+            }
+        }
+
+        // The thread-local scratch, the swapped flags and the dirty tracking (all blocks changed) for the rounds.
+        void init_scratch() {
             t_sc.reserve(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 t_sc.emplace_back(pool);
@@ -365,6 +377,11 @@ namespace HeiProMap {
             quot_changed.assign(k, 1);
             near_changed.assign(k, 1);
             partner.assign(k, 0);
+        }
+
+        void run() {
+            build_quotient();
+            init_scratch();
 
             const size_t max_rounds = config.max_rounds;
             size_t total_swaps = 0;
