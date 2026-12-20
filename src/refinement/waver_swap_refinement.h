@@ -100,10 +100,11 @@ namespace HeiProMap {
         f64 gain;
     };
 
-    // The thread-local scratch of swap refinement: the candidate partners of a block, their seen flags, and the swaps
-    // found.
+    // The thread-local scratch of swap refinement: the candidate partners of a block, the blocks within the radius of
+    // one block (ball), the seen flags of the partners, and the swaps found.
     struct WaverSwapScratch {
         std::vector<partition_t> nbrs;
+        std::vector<partition_t> ball;
         AlignedArray<u8> seen;
         std::vector<WaverSwapCandidate> candidates;
         explicit WaverSwapScratch(MemoryPool *p) : seen(p) {}
@@ -188,46 +189,53 @@ namespace HeiProMap {
             for (partition_t p = 0; p < k; ++p) { orig_of[p] = p; }
         }
 
-        // Adds the blocks within config.radius (Manhattan) of center on the grid, except skip_p and those already seen,
-        // to nbrs and marks them as seen.
-        void add_grid_nbrs(const partition_t center, const partition_t skip_p, std::vector<partition_t> &nbrs,
-                           AlignedArray<u8> &seen) const {
+        // The blocks within config.radius (Manhattan) of center on the grid, without center, into ball: by distance in
+        // y, then in x, each as (+x, +y), (-x, +y), (+x, -y), (-x, -y). For radius 1 the callers have a direct path in
+        // the same order (+1, -1, +W, -W).
+        void grid_ball(const partition_t center, std::vector<partition_t> &ball) const {
+            ball.clear();
             size_t cx, cy;
             grid.xy(center, cx, cy);
-            if (config.radius == 1) {
-                if (cx + 1 < W) try_add(center + 1, skip_p, nbrs, seen);
-                if (cx > 0)     try_add(center - 1, skip_p, nbrs, seen);
-                if (cy + 1 < H) try_add(center + W, skip_p, nbrs, seen);
-                if (cy > 0)     try_add(center - W, skip_p, nbrs, seen);
-                return;
-            }
             for (size_t dy = 0; dy <= config.radius; ++dy) {
                 const size_t dx_max = config.radius - dy;
                 for (size_t dx = 0; dx <= dx_max; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    size_t coords[4][2];
-                    size_t n_coords = 0;
-                    if (cx + dx < W && cy + dy < H) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy + dy, n_coords++;
-                    if (dx > 0 && cx >= dx && cy + dy < H) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy + dy, n_coords++;
-                    if (dy > 0 && cx + dx < W && cy >= dy) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy - dy, n_coords++;
-                    if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy - dy, n_coords++;
-                    if (dx == 0 && cy + dy < H) { coords[0][0] = cx; coords[0][1] = cy + dy; n_coords = 1; }
-                    if (dx == 0 && dy > 0 && cy >= dy) { coords[n_coords][0] = cx; coords[n_coords][1] = cy - dy; n_coords++; }
-                    for (size_t c = 0; c < n_coords; ++c) {
-                        partition_t q = static_cast<partition_t>(coords[c][1] * W + coords[c][0]);
-                        if (q < k && q != skip_p && !seen[q]) {
-                            seen[q] = 1;
-                            nbrs.push_back(q);
-                        }
-                    }
+                    if (cx + dx < W && cy + dy < H) add_in_grid((cy + dy) * W + (cx + dx), ball);
+                    if (dx > 0 && cx >= dx && cy + dy < H) add_in_grid((cy + dy) * W + (cx - dx), ball);
+                    if (dy > 0 && cx + dx < W && cy >= dy) add_in_grid((cy - dy) * W + (cx + dx), ball);
+                    if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) add_in_grid((cy - dy) * W + (cx - dx), ball);
                 }
             }
         }
 
-        // Adds block q to nbrs (and marks it as seen) if it exists, is not skip_p and was not seen yet.
+        // Adds block z to ball if it exists (the last grid row can be partial).
+        void add_in_grid(const size_t z, std::vector<partition_t> &ball) const {
+            if (z < k) ball.push_back(static_cast<partition_t>(z));
+        }
+
+        // Adds the blocks within the radius of center, except skip_p and those already seen, to nbrs and marks them as
+        // seen.
+        void add_grid_nbrs(const partition_t center, const partition_t skip_p, std::vector<partition_t> &nbrs,
+                           std::vector<partition_t> &ball, AlignedArray<u8> &seen) const {
+            if (config.radius == 1) {
+                size_t cx, cy;
+                grid.xy(center, cx, cy);
+                if (cx + 1 < W && center + 1 < k) try_add(center + 1, skip_p, nbrs, seen);
+                if (cx > 0)                       try_add(center - 1, skip_p, nbrs, seen);
+                if (cy + 1 < H && center + W < k) try_add(center + W, skip_p, nbrs, seen);
+                if (cy > 0)                       try_add(center - W, skip_p, nbrs, seen);
+                return;
+            }
+            grid_ball(center, ball);
+            for (const partition_t q : ball) {
+                try_add(q, skip_p, nbrs, seen);
+            }
+        }
+
+        // Adds block q to nbrs (and marks it as seen) if it is not skip_p and was not seen yet.
         void try_add(const partition_t q, const partition_t skip_p, std::vector<partition_t> &nbrs,
                      AlignedArray<u8> &seen) const {
-            if (q < k && q != skip_p && !seen[q]) {
+            if (q != skip_p && !seen[q]) {
                 seen[q] = 1;
                 nbrs.push_back(q);
             }
@@ -235,12 +243,13 @@ namespace HeiProMap {
 
         // The swap partners of block p into nbrs: the blocks within the radius of p and, if extended, of each block p
         // has edges to. seen is all zero before and after.
-        void get_candidates(const partition_t p, std::vector<partition_t> &nbrs, AlignedArray<u8> &seen) const {
+        void get_candidates(const partition_t p, std::vector<partition_t> &nbrs, std::vector<partition_t> &ball,
+                            AlignedArray<u8> &seen) const {
             nbrs.clear();
-            add_grid_nbrs(p, p, nbrs, seen);
+            add_grid_nbrs(p, p, nbrs, ball, seen);
             if (config.extended) {
                 for (const WaverSwapQEntry &e : quot[p]) {
-                    add_grid_nbrs(e.block, p, nbrs, seen);
+                    add_grid_nbrs(e.block, p, nbrs, ball, seen);
                 }
             }
             for (const partition_t q : nbrs) seen[q] = 0;
@@ -386,25 +395,18 @@ namespace HeiProMap {
             #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 1024)
             for (size_t ci = 0; ci < changed_list.size(); ++ci) {
                 const partition_t y = changed_list[ci];
-                size_t cx, cy;
-                grid.xy(y, cx, cy);
                 if (config.radius == 1) {
+                    size_t cx, cy;
+                    grid.xy(y, cx, cy);
                     if (cx + 1 < W && y + 1 < k) near_changed[y + 1] = 1;
                     if (cx > 0)                  near_changed[y - 1] = 1;
                     if (cy + 1 < H && y + W < k) near_changed[y + W] = 1;
                     if (cy > 0)                  near_changed[y - W] = 1;
-                } else {
-                    for (size_t dy = 0; dy <= config.radius; ++dy) {
-                        const size_t dx_max = config.radius - dy;
-                        for (size_t dx = 0; dx <= dx_max; ++dx) {
-                            if (dx == 0 && dy == 0) continue;
-                            if (cx + dx < W && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
-                            if (dx > 0 && cx >= dx && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
-                            if (dy > 0 && cx + dx < W && cy >= dy) { const partition_t z = (cy - dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
-                            if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) { const partition_t z = (cy - dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
-                        }
-                    }
+                    continue;
                 }
+                std::vector<partition_t> &ball = t_sc[omp_get_thread_num()].ball;
+                grid_ball(y, ball);
+                for (const partition_t z : ball) near_changed[z] = 1;
             }
         }
 
@@ -437,7 +439,7 @@ namespace HeiProMap {
         // The swap of block p with the highest gain (above min_gain) among its candidate partners; appended to
         // sc.candidates if there is one.
         void best_swap(const partition_t p, WaverSwapScratch &sc) const {
-            get_candidates(p, sc.nbrs, sc.seen);
+            get_candidates(p, sc.nbrs, sc.ball, sc.seen);
 
             int32_t px, py;
             grid.xy(p, px, py);
