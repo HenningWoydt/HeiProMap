@@ -41,6 +41,45 @@ namespace HeiProMap {
         bool verbose = false;
     };
 
+    // A move of corner refinement: vertex u from PE from_pe to PE to_pe (or, if is_swap, exchanged with vertex v of
+    // to_pe), and its objective delta (< 0 is an improvement).
+    struct WaverCornerCandidate {
+        bool is_swap = false;
+        vertex_t u = 0;
+        partition_t from_pe = 0;
+        partition_t to_pe = 0;
+        vertex_t v = 0; // swap vertex if is_swap == true
+        f64 delta = 0.0; // objective delta (< 0 is improvement)
+    };
+
+    // The thread-local scratch of corner refinement: per-block counters and lists for evaluating and applying a move,
+    // the target PEs of a vertex, and the moves found.
+    struct WaverCornerScratch {
+        std::vector<partition_t> blocks;
+        std::vector<s64> counts;
+        std::vector<s64> wa, wc;
+        std::vector<f64> dmsg;
+        std::vector<u32> touched;
+        std::vector<partition_t> targets;
+        std::vector<WaverCornerCandidate> candidates;
+    };
+
+    // Orders the moves by smaller delta (larger gain) first; ties broken by the vertex (one candidate per vertex), since
+    // the order of the candidates depends on the thread schedule of phase 1.
+    struct WaverCornerCandidateOrder {
+        bool operator()(const WaverCornerCandidate &x, const WaverCornerCandidate &y) const {
+            if (x.delta != y.delta) { return x.delta < y.delta; }
+            if (x.u != y.u) { return x.u < y.u; }
+            return x.to_pe < y.to_pe;
+        }
+    };
+
+    // Orders PEs by higher load first.
+    struct WaverCornerLoadOrder {
+        const std::vector<f64> &load;
+        bool operator()(const u32 a, const u32 b) const { return load[a] > load[b]; }
+    };
+
     // Corner refinement: single vertices move between neighboring PEs so that the busiest engines get less work. The
     // work of a PE is the engine cost model: a cost per message (neighbor PE), per cut edge and per internal edge. The
     // number of neighbors enters smoothly, as sum over neighbors of 1 - exp(-w / tau) with w the cut weight to that
@@ -91,16 +130,6 @@ namespace HeiProMap {
                 return cfg.weights ? (*cfg.weights)[p] : 1.0;
             };
 
-            // Phase 1 candidate structures
-            struct CandidateMove {
-                bool is_swap = false;
-                vertex_t u = 0;
-                partition_t from_pe = 0;
-                partition_t to_pe = 0;
-                vertex_t v = 0; // swap vertex if is_swap == true
-                f64 delta = 0.0; // objective delta (< 0 is improvement)
-            };
-
             AlignedArray<size_t> member_offsets;
             member_offsets.initialize(K + 1);
             AlignedArray<vertex_t> member_verts;
@@ -146,16 +175,7 @@ namespace HeiProMap {
             // (eliminates 9 std::unordered_map<u64, s64>s and serial merging).
             build_member_csr();
 
-            struct ThreadScratch {
-                std::vector<partition_t> blocks;
-                std::vector<s64> counts;
-                std::vector<s64> wa, wc;
-                std::vector<f64> dmsg;
-                std::vector<u32> touched;
-                std::vector<partition_t> targets;
-                std::vector<CandidateMove> candidates;
-            };
-            std::vector<ThreadScratch> t_scratch(n_threads);
+            std::vector<WaverCornerScratch> t_scratch(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 t_scratch[t].counts.assign(K, 0);
                 t_scratch[t].wa.assign(K, 0);
@@ -244,7 +264,7 @@ namespace HeiProMap {
                 touched.push_back(b);
             };
 
-            const auto eval_move_fn = [&](const vertex_t u, const partition_t a, const partition_t c, ThreadScratch &sc) -> f64 {
+            const auto eval_move_fn = [&](const vertex_t u, const partition_t a, const partition_t c, WaverCornerScratch &sc) -> f64 {
                 sc.blocks.clear();
                 f64 deg = 0.0;
                 for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -289,7 +309,7 @@ namespace HeiProMap {
                 return delta;
             };
 
-            const auto do_move = [&](const vertex_t u, const partition_t a, const partition_t c, ThreadScratch &sc) -> f64 {
+            const auto do_move = [&](const vertex_t u, const partition_t a, const partition_t c, WaverCornerScratch &sc) -> f64 {
                 sc.blocks.clear();
                 f64 deg = 0.0;
                 for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
@@ -336,7 +356,7 @@ namespace HeiProMap {
                     std::vector<u32> order(K);
                     for (u32 p = 0; p < K; ++p) order[p] = p;
                     std::nth_element(order.begin(), order.begin() + limit, order.end(),
-                                     [&](u32 a, u32 b) { return load[a] > load[b]; });
+                                     WaverCornerLoadOrder{load});
                     std::fill(pe_active.begin(), pe_active.end(), false);
                     for (u32 i = 0; i < limit; ++i) pe_active[order[i]] = true;
                 }
@@ -346,7 +366,7 @@ namespace HeiProMap {
                 for (u32 a = 0; a < K; ++a) {
                     if (!pe_active[a]) continue;
                     const int tid = omp_get_thread_num();
-                    ThreadScratch &sc = t_scratch[tid];
+                    WaverCornerScratch &sc = t_scratch[tid];
                     const size_t start_idx = member_offsets[a];
                     const size_t end_idx = member_offsets[a + 1];
                     for (size_t mi = start_idx; mi < end_idx; ++mi) {
@@ -364,7 +384,7 @@ namespace HeiProMap {
                             if (bw[c] + uw <= lmax && bw[a] - uw > 0) {
                                 const f64 delta = eval_move_fn(u, a, c, sc);
                                 if (delta < -cfg.min_gain * before_round) {
-                                    sc.candidates.push_back(CandidateMove{false, u, a, c, 0, delta});
+                                    sc.candidates.push_back(WaverCornerCandidate{false, u, a, c, 0, delta});
                                     break;
                                 }
                                 continue;
@@ -374,7 +394,7 @@ namespace HeiProMap {
                 }
 
                 // Phase 2: Serial merge, sort descending by gain (most negative delta first), and commit
-                std::vector<CandidateMove> all_candidates;
+                std::vector<WaverCornerCandidate> all_candidates;
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_scratch[t].candidates.size();
                 all_candidates.reserve(total_cands);
@@ -389,14 +409,7 @@ namespace HeiProMap {
                 f64 round_delta = 0.0;
 
                 if (!all_candidates.empty()) {
-                    std::sort(all_candidates.begin(), all_candidates.end(),
-                              [](const CandidateMove &x, const CandidateMove &y) {
-                                  // smaller delta = larger gain; ties broken by the vertex (one candidate per vertex),
-                                  // since the order of all_candidates depends on the thread schedule of phase 1
-                                  if (x.delta != y.delta) { return x.delta < y.delta; }
-                                  if (x.u != y.u) { return x.u < y.u; }
-                                  return x.to_pe < y.to_pe;
-                              });
+                    std::sort(all_candidates.begin(), all_candidates.end(), WaverCornerCandidateOrder());
 
                     f64 total_theoretical_gain = 0.0;
                     for (const auto &cand : all_candidates) {
@@ -405,7 +418,7 @@ namespace HeiProMap {
                     const f64 cutoff_gain = cfg.gain_cutoff_fraction * total_theoretical_gain;
                     f64 remaining_theoretical_gain = total_theoretical_gain;
 
-                    ThreadScratch &sc_commit = t_scratch[0];
+                    WaverCornerScratch &sc_commit = t_scratch[0];
                     for (const auto &cand : all_candidates) {
                         if (cfg.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain < cutoff_gain) {
                             break;
