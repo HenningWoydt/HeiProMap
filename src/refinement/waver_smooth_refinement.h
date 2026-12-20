@@ -22,6 +22,7 @@
 #include "../distance_oracles/grid_distance_oracle.h"
 #include "../utility/grid_utils.h"
 #include "../utility/profiler.h"
+#include "waver_candidate_sort.h"
 #include "waver_region_load.h"
 
 namespace HeiProMap {
@@ -223,43 +224,6 @@ namespace HeiProMap {
         /// Returns elapsed milliseconds since `t`.
         static inline f64 elapsed_ms(const std::chrono::steady_clock::time_point t) {
             return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count();
-        }
-
-        /// Sorts and merges thread-local candidate lists into `all_candidates` by descending gain.
-        static void sort_candidates_parallel(std::vector<WaverSmoothScratch> &t_sc, const int n_threads,
-                                             const size_t total_cands, std::vector<WaverSmoothCandidate> &all_candidates) {
-            if (n_threads > 1 && total_cands >= 16384) {
-                #pragma omp parallel for schedule(static) num_threads(n_threads)
-                for (int t = 0; t < n_threads; ++t) {
-                    std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), WaverSmoothCandidateOrder());
-                }
-                std::vector<std::vector<WaverSmoothCandidate>> cur(n_threads);
-                for (int t = 0; t < n_threads; ++t) cur[t] = std::move(t_sc[t].candidates);
-                while (cur.size() > 1) {
-                    const size_t pairs = cur.size() / 2;
-                    const size_t next_sz = (cur.size() + 1) / 2;
-                    std::vector<std::vector<WaverSmoothCandidate>> nxt(next_sz);
-                    #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(pairs)))
-                    for (size_t i = 0; i < pairs; ++i) {
-                        nxt[i].resize(cur[2 * i].size() + cur[2 * i + 1].size());
-                        std::merge(cur[2 * i].begin(), cur[2 * i].end(),
-                                   cur[2 * i + 1].begin(), cur[2 * i + 1].end(),
-                                   nxt[i].begin(), WaverSmoothCandidateOrder());
-                    }
-                    if (cur.size() % 2 == 1) { nxt[next_sz - 1] = std::move(cur.back()); }
-                    cur = std::move(nxt);
-                }
-                all_candidates = std::move(cur[0]);
-            } else {
-                all_candidates.reserve(total_cands);
-                for (int t = 0; t < n_threads; ++t) {
-                    all_candidates.insert(all_candidates.end(),
-                                          std::make_move_iterator(t_sc[t].candidates.begin()),
-                                          std::make_move_iterator(t_sc[t].candidates.end()));
-                    t_sc[t].candidates.clear();
-                }
-                std::sort(all_candidates.begin(), all_candidates.end(), WaverSmoothCandidateOrder());
-            }
         }
 
         // Builds the flat CSR of the boundary vertices of every block (bb_offset, bb_verts) in parallel.
@@ -690,7 +654,7 @@ namespace HeiProMap {
 
                 std::vector<WaverSmoothCandidate> all_candidates;
                 if (total_cands > 0) {
-                    sort_candidates_parallel(t_sc, n_threads, total_cands, all_candidates);
+                    waver_sort_candidates(t_sc, n_threads, total_cands, all_candidates, WaverSmoothCandidateOrder());
                     total_sort_ms += elapsed_ms(t_sort_start);
 
                     const auto t_p2_start = clock::now();
