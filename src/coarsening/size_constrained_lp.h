@@ -517,6 +517,7 @@ namespace HeiProMap {
             singletons.initialize(singletons_size);
             vertex_t offset = 0;
             for (u64 t = 0; t < threads; ++t) {
+                if (thread_singletons[t].empty()) { continue; }
                 std::memcpy(singletons.get_ptr() + offset, thread_singletons[t].data(), thread_singletons[t].size() * sizeof(vertex_t));
                 offset += thread_singletons[t].size();
             }
