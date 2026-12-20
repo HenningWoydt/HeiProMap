@@ -379,6 +379,177 @@ namespace HeiProMap {
             partner.assign(k, 0);
         }
 
+        // Marks the blocks within the radius of every block in changed_list (changed in the previous round) in
+        // near_changed.
+        void mark_near_changed() {
+            std::fill(near_changed.begin(), near_changed.end(), 0);
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 1024)
+            for (size_t ci = 0; ci < changed_list.size(); ++ci) {
+                const partition_t y = changed_list[ci];
+                size_t cx, cy;
+                grid.xy(y, cx, cy);
+                if (config.radius == 1) {
+                    if (cx + 1 < W && y + 1 < k) near_changed[y + 1] = 1;
+                    if (cx > 0)                  near_changed[y - 1] = 1;
+                    if (cy + 1 < H && y + W < k) near_changed[y + W] = 1;
+                    if (cy > 0)                  near_changed[y - W] = 1;
+                } else {
+                    for (size_t dy = 0; dy <= config.radius; ++dy) {
+                        const size_t dx_max = config.radius - dy;
+                        for (size_t dx = 0; dx <= dx_max; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            if (cx + dx < W && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
+                            if (dx > 0 && cx >= dx && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
+                            if (dy > 0 && cx + dx < W && cy >= dy) { const partition_t z = (cy - dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
+                            if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) { const partition_t z = (cy - dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 1: the best swap of every active block, into the thread-local candidate lists (in parallel).
+        void speculate(const size_t round) {
+            HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "phase1");
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
+            for (partition_t p = 0; p < k; ++p) {
+                if (!block_active(p, round)) continue;
+                best_swap(p, t_sc[omp_get_thread_num()]);
+            }
+        }
+
+        // Whether block p is non-empty and, after the first round, its own quotient row changed or a block near it (or,
+        // if extended, near one of its partners) changed.
+        bool block_active(const partition_t p, const size_t round) const {
+            if (!blk_nonempty[p]) return false;
+            if (round > 0 && !quot_changed[p] && !near_changed[p]) {
+                bool ext_hit = false;
+                if (config.extended) {
+                    for (const WaverSwapQEntry &e : quot[p]) {
+                        if (near_changed[e.block]) { ext_hit = true; break; }
+                    }
+                }
+                if (!ext_hit) return false;
+            }
+            return true;
+        }
+
+        // The swap of block p with the highest gain (above min_gain) among its candidate partners; appended to
+        // sc.candidates if there is one.
+        void best_swap(const partition_t p, WaverSwapScratch &sc) const {
+            get_candidates(p, sc.nbrs, sc.seen);
+
+            int32_t px, py;
+            grid.xy(p, px, py);
+            partition_t best_q = NO_ID;
+            f64 best_gain = config.min_gain;
+
+            for (const partition_t q : sc.nbrs) {
+                if (!blk_nonempty[q]) continue;
+                if (!swap_fits(p, q)) continue;
+
+                const f64 gain = swap_gain(p, px, py, q);
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    best_q = q;
+                }
+            }
+
+            if (best_q != NO_ID) {
+                sc.candidates.push_back({p, best_q, best_gain});
+            }
+        }
+
+        // Whether blocks p and q can exchange their contents: each block takes the weight of the other: within its
+        // upper limit, and not below its lower limit unless it is not lower than before.
+        bool swap_fits(const partition_t p, const partition_t q) const {
+            const weight_t wp = p_manager.bweights[p];
+            const weight_t wq = p_manager.bweights[q];
+            if (wq > p_manager.get_lmax(p) || wp > p_manager.get_lmax(q)) return false;
+            if ((wq < p_manager.get_lmin(p) && wq < wp) || (wp < p_manager.get_lmin(q) && wp < wq)) return false;
+            return true;
+        }
+
+        // Greedily commits the candidates (best first) whose blocks were not swapped yet in this round and still fit,
+        // up to max_pe_swaps in total (total_swaps so far); each in O(1) via the permutation table. Returns the number
+        // of swaps.
+        size_t commit_swaps(const std::vector<WaverSwapCandidate> &all_candidates, const size_t total_swaps,
+                            const size_t round) {
+            std::fill_n(swapped.data(), k, 0);
+            if (round == 0) {
+                std::fill(quot_changed.begin(), quot_changed.end(), 0);
+            } else {
+                for (const partition_t y : changed_list) quot_changed[y] = 0;
+            }
+            changed_list.clear();
+            committed_swaps.clear();
+
+            size_t swaps = 0;
+            for (const auto &cand : all_candidates) {
+                if (total_swaps + swaps >= config.max_pe_swaps) break;
+
+                const partition_t p = cand.p;
+                const partition_t q = cand.q;
+
+                // If either p or q was already involved in a swap this round, skip to prevent conflict
+                if (swapped[p] || swapped[q]) continue;
+
+                // Verify capacity bounds remain satisfied
+                if (!swap_fits(p, q)) continue;
+
+                // Commit swap between p and q in O(1) via permutation table
+                std::swap(p_manager.bweights[p], p_manager.bweights[q]);
+                std::swap(blk_nonempty[p], blk_nonempty[q]);
+                std::swap(orig_of[p], orig_of[q]);
+                std::swap(quot[p], quot[q]);
+
+                swapped[p] = 1;
+                swapped[q] = 1;
+                partner[p] = q;
+                partner[q] = p;
+                committed_swaps.emplace_back(p, q);
+                swaps++;
+            }
+            return swaps;
+        }
+
+        // Marks every block whose quotient row contains a swapped block (in changed_list, exact, zero duplicates) and
+        // applies the disjoint swap involution to those rows in parallel.
+        void update_quotient_rows() {
+            for (const auto &[p, q] : committed_swaps) {
+                mark_changed(p);
+                mark_changed(q);
+                for (const WaverSwapQEntry &e : quot[p]) {
+                    if (!swapped[e.block]) { mark_changed(e.block); }
+                }
+                for (const WaverSwapQEntry &e : quot[q]) {
+                    if (!swapped[e.block]) { mark_changed(e.block); }
+                }
+            }
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 2048)
+            for (size_t ci = 0; ci < changed_list.size(); ++ci) {
+                const partition_t b = changed_list[ci];
+                for (WaverSwapQEntry &e : quot[b]) {
+                    if (swapped[e.block]) {
+                        const partition_t nb = partner[e.block];
+                        e.block = nb;
+                        grid.xy(nb, e.x, e.y);
+                    }
+                }
+            }
+        }
+
+        // Relabels the vertices from their original block to the block it was swapped to (orig_of inverted).
+        void relabel_partition() {
+            std::vector<partition_t> inv_perm(k);
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
+            for (partition_t p = 0; p < k; ++p) { inv_perm[orig_of[p]] = p; }
+            #pragma omp parallel for schedule(static) num_threads(n_threads) if(g.n >= 16384)
+            for (vertex_t u = 0; u < g.n; ++u) {
+                p_manager.partition[u] = inv_perm[p_manager.partition[u]];
+            }
+        }
+
         void run() {
             build_quotient();
             init_scratch();
@@ -389,87 +560,15 @@ namespace HeiProMap {
             size_t round = 0;
 
             while (progress && round < max_rounds && total_swaps < config.max_pe_swaps) {
-                progress = false;
-
                 if (round > 0) {
-                    std::fill(near_changed.begin(), near_changed.end(), 0);
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 1024)
-                    for (size_t ci = 0; ci < changed_list.size(); ++ci) {
-                        const partition_t y = changed_list[ci];
-                        size_t cx, cy;
-                        grid.xy(y, cx, cy);
-                        if (config.radius == 1) {
-                            if (cx + 1 < W && y + 1 < k) near_changed[y + 1] = 1;
-                            if (cx > 0)                  near_changed[y - 1] = 1;
-                            if (cy + 1 < H && y + W < k) near_changed[y + W] = 1;
-                            if (cy > 0)                  near_changed[y - W] = 1;
-                        } else {
-                            for (size_t dy = 0; dy <= config.radius; ++dy) {
-                                const size_t dx_max = config.radius - dy;
-                                for (size_t dx = 0; dx <= dx_max; ++dx) {
-                                    if (dx == 0 && dy == 0) continue;
-                                    if (cx + dx < W && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
-                                    if (dx > 0 && cx >= dx && cy + dy < H) { const partition_t z = (cy + dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
-                                    if (dy > 0 && cx + dx < W && cy >= dy) { const partition_t z = (cy - dy) * W + (cx + dx); if (z < k) near_changed[z] = 1; }
-                                    if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) { const partition_t z = (cy - dy) * W + (cx - dx); if (z < k) near_changed[z] = 1; }
-                                }
-                            }
-                        }
-                    }
+                    mark_near_changed();
                 }
 
                 for (int t = 0; t < n_threads; ++t) {
                     t_sc[t].candidates.clear();
                 }
 
-                // Phase 1: Parallel speculative exploration across active blocks
-                {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "phase1");
-                #pragma omp parallel for schedule(dynamic, 64) num_threads(n_threads)
-                for (partition_t p = 0; p < k; ++p) {
-                    if (!blk_nonempty[p]) continue;
-                    if (round > 0 && !quot_changed[p] && !near_changed[p]) {
-                        bool ext_hit = false;
-                        if (config.extended) {
-                            for (const WaverSwapQEntry &e : quot[p]) {
-                                if (near_changed[e.block]) { ext_hit = true; break; }
-                            }
-                        }
-                        if (!ext_hit) continue;
-                    }
-
-                    const int tid = omp_get_thread_num();
-                    auto &sc = t_sc[tid];
-
-                    get_candidates(p, sc.nbrs, sc.seen);
-
-                    int32_t px, py;
-                    grid.xy(p, px, py);
-                    partition_t best_q = NO_ID;
-                    f64 best_gain = config.min_gain;
-
-                    for (const partition_t q : sc.nbrs) {
-                        if (!blk_nonempty[q]) continue;
-
-                        const weight_t wp = p_manager.bweights[p];
-                        const weight_t wq = p_manager.bweights[q];
-                        // each block takes the weight of the other: within its upper limit, and not below its lower limit
-                        // unless it is not lower than before
-                        if (wq > p_manager.get_lmax(p) || wp > p_manager.get_lmax(q)) continue;
-                        if ((wq < p_manager.get_lmin(p) && wq < wp) || (wp < p_manager.get_lmin(q) && wp < wq)) continue;
-
-                        const f64 gain = swap_gain(p, px, py, q);
-                        if (gain > best_gain) {
-                            best_gain = gain;
-                            best_q = q;
-                        }
-                    }
-
-                    if (best_q != NO_ID) {
-                        sc.candidates.push_back({p, best_q, best_gain});
-                    }
-                }
-                }
+                speculate(round);
 
                 // Phase 2: Parallel per-thread sort + merge, conflict check, and batched quotient update
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "phase2");
@@ -480,71 +579,10 @@ namespace HeiProMap {
                 std::vector<WaverSwapCandidate> all_candidates;
                 waver_sort_candidates(t_sc, n_threads, total_cands, all_candidates, WaverSwapCandidateOrder());
 
-                std::fill_n(swapped.data(), k, 0);
-                if (round == 0) {
-                    std::fill(quot_changed.begin(), quot_changed.end(), 0);
-                } else {
-                    for (const partition_t y : changed_list) quot_changed[y] = 0;
-                }
-                changed_list.clear();
-                committed_swaps.clear();
-
-                size_t swaps = 0;
-                for (const auto &cand : all_candidates) {
-                    if (total_swaps + swaps >= config.max_pe_swaps) break;
-
-                    const partition_t p = cand.p;
-                    const partition_t q = cand.q;
-
-                    // If either p or q was already involved in a swap this round, skip to prevent conflict
-                    if (swapped[p] || swapped[q]) continue;
-
-                    // Verify capacity bounds remain satisfied
-                    const weight_t wp = p_manager.bweights[p];
-                    const weight_t wq = p_manager.bweights[q];
-                    if (wq > p_manager.get_lmax(p) || wp > p_manager.get_lmax(q)) continue;
-                    if ((wq < p_manager.get_lmin(p) && wq < wp) || (wp < p_manager.get_lmin(q) && wp < wq)) continue;
-
-                    // Commit swap between p and q in O(1) via permutation table
-                    p_manager.bweights[p] = wq;
-                    p_manager.bweights[q] = wp;
-                    std::swap(blk_nonempty[p], blk_nonempty[q]);
-                    std::swap(orig_of[p], orig_of[q]);
-                    std::swap(quot[p], quot[q]);
-
-                    swapped[p] = 1;
-                    swapped[q] = 1;
-                    partner[p] = q;
-                    partner[q] = p;
-                    committed_swaps.emplace_back(p, q);
-                    swaps++;
-                    progress = true;
-                }
-
+                const size_t swaps = commit_swaps(all_candidates, total_swaps, round);
+                progress = swaps > 0;
                 if (swaps > 0) {
-                    // Collect all blocks whose quotient row contains any swapped block (exact, zero duplicates)
-                    for (const auto &[p, q] : committed_swaps) {
-                        mark_changed(p);
-                        mark_changed(q);
-                        for (const WaverSwapQEntry &e : quot[p]) {
-                            if (!swapped[e.block]) { mark_changed(e.block); }
-                        }
-                        for (const WaverSwapQEntry &e : quot[q]) {
-                            if (!swapped[e.block]) { mark_changed(e.block); }
-                        }
-                    }
-                    // Apply the disjoint swap involution to every affected quotient row in parallel
-                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 2048)
-                    for (size_t ci = 0; ci < changed_list.size(); ++ci) {
-                        const partition_t b = changed_list[ci];
-                        for (WaverSwapQEntry &e : quot[b]) {
-                            if (swapped[e.block]) {
-                                const partition_t nb = partner[e.block];
-                                e.block = nb;
-                                grid.xy(nb, e.x, e.y);
-                            }
-                        }
-                    }
+                    update_quotient_rows();
                 }
 
                 total_swaps += swaps;
@@ -552,13 +590,7 @@ namespace HeiProMap {
             }
 
             if (total_swaps > 0) {
-                std::vector<partition_t> inv_perm(k);
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
-                for (partition_t p = 0; p < k; ++p) { inv_perm[orig_of[p]] = p; }
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(g.n >= 16384)
-                for (vertex_t u = 0; u < g.n; ++u) {
-                    p_manager.partition[u] = inv_perm[p_manager.partition[u]];
-                }
+                relabel_partition();
             }
 
             for (int t = 0; t < n_threads; ++t) {
