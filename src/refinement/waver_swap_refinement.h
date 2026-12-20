@@ -74,6 +74,50 @@ namespace HeiProMap {
         u64 threads = 1;         // number of worker threads for parallel two-phase refinement
     };
 
+    // An entry of the quotient row of a block: a block it has edges to, that block's grid position (x, y), and the cost
+    // of one hop of their message.
+    struct WaverSwapQEntry {
+        partition_t block;
+        int32_t x;
+        int32_t y;
+        f64 cost;
+    };
+
+    // The thread-local scratch for building the quotient rows: summed edge weight per block, its stamp, and the blocks
+    // touched for the current row.
+    struct WaverSwapQuotScratch {
+        AlignedArray<f64> weight;
+        AlignedArray<u32> stamp;
+        std::vector<partition_t> touched;
+        explicit WaverSwapQuotScratch(MemoryPool *p) : weight(p), stamp(p) {}
+    };
+
+    // A swap of the contents of blocks p and q, and its gain (cost before minus cost after).
+    struct WaverSwapCandidate {
+        partition_t p;
+        partition_t q;
+        f64 gain;
+    };
+
+    // The thread-local scratch of swap refinement: the candidate partners of a block, their seen flags, and the swaps
+    // found.
+    struct WaverSwapScratch {
+        std::vector<partition_t> nbrs;
+        AlignedArray<u8> seen;
+        std::vector<WaverSwapCandidate> candidates;
+        explicit WaverSwapScratch(MemoryPool *p) : seen(p) {}
+    };
+
+    // Orders the swaps by highest gain first; ties broken by (p, q), p unique per candidate: (p, q) and (q, p) have
+    // equal gain, and the thread schedule of phase 1 decides their order otherwise.
+    struct WaverSwapCandidateOrder {
+        bool operator()(const WaverSwapCandidate &a, const WaverSwapCandidate &b) const {
+            if (a.gain != b.gain) { return a.gain > b.gain; }
+            if (a.p != b.p) { return a.p < b.p; }
+            return a.q < b.q;
+        }
+    };
+
     class WaverSwapRefinement {
         using graph_t     = CSRGraph;
         using p_manager_t = PartitionManager;
@@ -107,8 +151,7 @@ namespace HeiProMap {
             // message (alpha_link + beta_link * the weight of the edges between the two blocks; the cost of a message is
             // linear in its distance). Swapping the contents of p and q only changes the distance of their messages to
             // third blocks, so the gain of a swap is computed from the two lists instead of from the vertices.
-            struct QEntry { partition_t block; int32_t x; int32_t y; f64 cost; };
-            std::vector<std::vector<QEntry>> quot(k);
+            std::vector<std::vector<WaverSwapQEntry>> quot(k);
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "csr_quot");
                 // Build temporary parallel flat CSR of vertices per block, construct quot, then free CSR immediately.
@@ -146,13 +189,7 @@ namespace HeiProMap {
                 t_cnt.clear();
                 t_cnt.shrink_to_fit();
 
-                struct QuotThreadScratch {
-                    AlignedArray<f64> weight;
-                    AlignedArray<u32> stamp;
-                    std::vector<partition_t> touched;
-                    explicit QuotThreadScratch(MemoryPool *p) : weight(p), stamp(p) {}
-                };
-                std::vector<QuotThreadScratch> q_sc;
+                std::vector<WaverSwapQuotScratch> q_sc;
                 q_sc.reserve(n_threads);
                 for (int t = 0; t < n_threads; ++t) {
                     q_sc.emplace_back(pool);
@@ -239,7 +276,7 @@ namespace HeiProMap {
                 nbrs.clear();
                 add_grid_nbrs(p, p, nbrs, seen);
                 if (config.extended) {
-                    for (const QEntry &e : quot[p]) {
+                    for (const WaverSwapQEntry &e : quot[p]) {
                         add_grid_nbrs(e.block, p, nbrs, seen);
                     }
                 }
@@ -251,13 +288,13 @@ namespace HeiProMap {
                 int32_t qx, qy;
                 grid.xy(q, qx, qy);
                 f64 gain = 0.0;
-                for (const QEntry &e : quot[p]) {
+                for (const WaverSwapQEntry &e : quot[p]) {
                     if (e.block == q) continue;
                     const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
                     const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
                     gain += static_cast<f64>(dp - dq) * e.cost;
                 }
-                for (const QEntry &e : quot[q]) {
+                for (const WaverSwapQEntry &e : quot[q]) {
                     if (e.block == p) continue;
                     const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
                     const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
@@ -266,19 +303,7 @@ namespace HeiProMap {
                 return gain;
             };
 
-            struct CandidateSwap {
-                partition_t p;
-                partition_t q;
-                f64 gain;
-            };
-
-            struct ThreadScratch {
-                std::vector<partition_t> nbrs;
-                AlignedArray<u8> seen;
-                std::vector<CandidateSwap> candidates;
-                explicit ThreadScratch(MemoryPool *p) : seen(p) {}
-            };
-            std::vector<ThreadScratch> t_sc;
+            std::vector<WaverSwapScratch> t_sc;
             t_sc.reserve(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 t_sc.emplace_back(pool);
@@ -344,7 +369,7 @@ namespace HeiProMap {
                     if (round > 0 && !quot_changed[p] && !near_changed[p]) {
                         bool ext_hit = false;
                         if (config.extended) {
-                            for (const QEntry &e : quot[p]) {
+                            for (const WaverSwapQEntry &e : quot[p]) {
                                 if (near_changed[e.block]) { ext_hit = true; break; }
                             }
                         }
@@ -386,36 +411,29 @@ namespace HeiProMap {
 
                 // Phase 2: Parallel per-thread sort + merge, conflict check, and batched quotient update
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "phase2");
-                auto cmp_cand = [](const CandidateSwap &a, const CandidateSwap &b) {
-                    // highest gain first; ties broken by (p, q), p unique per candidate: (p, q) and (q, p) have equal
-                    // gain, and the thread schedule of phase 1 decides their order otherwise
-                    if (a.gain != b.gain) { return a.gain > b.gain; }
-                    if (a.p != b.p) { return a.p < b.p; }
-                    return a.q < b.q;
-                };
                 size_t total_cands = 0;
                 for (int t = 0; t < n_threads; ++t) total_cands += t_sc[t].candidates.size();
                 if (total_cands == 0) break;
 
-                std::vector<CandidateSwap> all_candidates;
+                std::vector<WaverSwapCandidate> all_candidates;
                 if (n_threads > 1 && total_cands >= 16384) {
                     #pragma omp parallel for schedule(static) num_threads(n_threads)
                     for (int t = 0; t < n_threads; ++t) {
-                        std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), cmp_cand);
+                        std::sort(t_sc[t].candidates.begin(), t_sc[t].candidates.end(), WaverSwapCandidateOrder());
                     }
                     // Parallel binary-tree merge of sorted thread lists
-                    std::vector<std::vector<CandidateSwap>> cur(n_threads);
+                    std::vector<std::vector<WaverSwapCandidate>> cur(n_threads);
                     for (int t = 0; t < n_threads; ++t) cur[t] = std::move(t_sc[t].candidates);
                     while (cur.size() > 1) {
                         const size_t pairs = cur.size() / 2;
                         const size_t next_sz = (cur.size() + 1) / 2;
-                        std::vector<std::vector<CandidateSwap>> nxt(next_sz);
+                        std::vector<std::vector<WaverSwapCandidate>> nxt(next_sz);
                         #pragma omp parallel for schedule(static) num_threads(std::min(n_threads, static_cast<int>(pairs)))
                         for (size_t i = 0; i < pairs; ++i) {
                             nxt[i].resize(cur[2 * i].size() + cur[2 * i + 1].size());
                             std::merge(cur[2 * i].begin(), cur[2 * i].end(),
                                        cur[2 * i + 1].begin(), cur[2 * i + 1].end(),
-                                       nxt[i].begin(), cmp_cand);
+                                       nxt[i].begin(), WaverSwapCandidateOrder());
                         }
                         if (cur.size() % 2 == 1) { nxt[next_sz - 1] = std::move(cur.back()); }
                         cur = std::move(nxt);
@@ -429,7 +447,7 @@ namespace HeiProMap {
                                               t_sc[t].candidates.end());
                         t_sc[t].candidates.clear();
                     }
-                    std::sort(all_candidates.begin(), all_candidates.end(), cmp_cand);
+                    std::sort(all_candidates.begin(), all_candidates.end(), WaverSwapCandidateOrder());
                 }
 
                 std::fill_n(swapped.data(), k, 0);
@@ -484,10 +502,10 @@ namespace HeiProMap {
                     for (const auto &[p, q] : committed_swaps) {
                         mark_changed(p);
                         mark_changed(q);
-                        for (const QEntry &e : quot[p]) {
+                        for (const WaverSwapQEntry &e : quot[p]) {
                             if (!swapped[e.block]) { mark_changed(e.block); }
                         }
-                        for (const QEntry &e : quot[q]) {
+                        for (const WaverSwapQEntry &e : quot[q]) {
                             if (!swapped[e.block]) { mark_changed(e.block); }
                         }
                     }
@@ -495,7 +513,7 @@ namespace HeiProMap {
                     #pragma omp parallel for schedule(static) num_threads(n_threads) if(changed_list.size() >= 2048)
                     for (size_t ci = 0; ci < changed_list.size(); ++ci) {
                         const partition_t b = changed_list[ci];
-                        for (QEntry &e : quot[b]) {
+                        for (WaverSwapQEntry &e : quot[b]) {
                             if (swapped[e.block]) {
                                 const partition_t nb = partner[e.block];
                                 e.block = nb;
