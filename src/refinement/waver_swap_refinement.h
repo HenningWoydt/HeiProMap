@@ -45,6 +45,7 @@
 #include "../definitions.h"
 #include "../datastructures/csr_graph.h"
 #include "../datastructures/partition_manager.h"
+#include "../distance_oracles/grid_distance_oracle.h"
 #include "../utility/aligned_array.h"
 #include "../utility/grid_utils.h"
 #include "../utility/memory_pool.h"
@@ -78,10 +79,9 @@ namespace HeiProMap {
         using p_manager_t = PartitionManager;
 
     public:
-        template<typename DistanceOracleT>
         static void swap_refine(graph_t              &g,
                                 p_manager_t          &p_manager,
-                                const DistanceOracleT &d_oracle,
+                                const GridDistanceOracle &d_oracle,
                                 const WaverSwapRefinementConfiguration &config,
                                 f64                   alpha_end,
                                 f64                   beta_end,
