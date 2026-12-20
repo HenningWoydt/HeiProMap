@@ -31,7 +31,6 @@
 
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../datastructures/partition_manager.h"
-#include "../datastructures/quotient_graph.h"
 #include "../definitions.h"
 #include "../utility/macros.h"
 #include "../utility/random_engine.h"

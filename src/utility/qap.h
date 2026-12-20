@@ -177,31 +177,6 @@ namespace HeiProMap {
         return qap;
     }
 
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline weight_t get_qap(GraphT &g,
-                            PartitionManagerT &p_manager,
-                            DistanceOracleT &d_oracle,
-                            BlockConnT &block_conn) {
-        HEIPROMAP_PROFILE_SCOPE("misc", "misc", "get_qap");
-
-        weight_t qap = 0;
-        weight_t local_qap = 0;
-
-        for (vertex_t u = 0; u < g.n; ++u) {
-            partition_t u_id = p_manager[u];
-
-            for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-                const partition_t id = block_conn.get_id(i);
-                const weight_t id_w = block_conn.get_w(i);
-                weight_t d = d_oracle.get(u_id, id);
-                local_qap += (d * id_w);
-            }
-        }
-        qap += local_qap;
-
-        return qap;
-    }
-
     template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT>
     inline std::vector<weight_t> get_qap_per_layer(const GraphT &g,
                                                    const PartitionManagerT &p_manager,
@@ -249,57 +224,6 @@ namespace HeiProMap {
         return qap_delta;
     }
 
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline weight_t get_u_qap_delta(const GraphT &g,
-                                    const vertex_t u,
-                                    const partition_t old_id,
-                                    const partition_t new_id,
-                                    const PartitionManagerT &p_manager,
-                                    DistanceOracleT &d_oracle,
-                                    BlockConnT &block_conn) {
-        weight_t qap_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            weight_t old_d = d_oracle.get(id, old_id);
-            weight_t new_d = d_oracle.get(id, new_id);
-
-            qap_delta += (old_d - new_d) * idw;
-        }
-
-        return qap_delta;
-    }
-
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline std::pair<partition_t, weight_t> get_u_qap_delta(const GraphT &g,
-                                                            const vertex_t u,
-                                                            const partition_t old_id,
-                                                            const std::vector<partition_t> &new_ids,
-                                                            const PartitionManagerT &p_manager,
-                                                            DistanceOracleT &d_oracle,
-                                                            BlockConnT &block_conn,
-                                                            std::vector<weight_t> &qap_deltas) {
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            weight_t old_d = d_oracle.get(id, old_id);
-
-            for (size_t j = 0; j < new_ids.size(); j++) {
-                qap_deltas[j] += (old_d - d_oracle.get(id, new_ids[j])) * idw;
-            }
-        }
-
-        std::pair<partition_t, weight_t> best = {new_ids[0], qap_deltas[0]};
-        for (size_t j = 1; j < new_ids.size(); j++) {
-            if (qap_deltas[j] > best.second) {
-                best.first = new_ids[j];
-                best.second = qap_deltas[j];
-            }
-        }
-        return best;
-    }
-
     template<typename GraphT, typename PartitionManagerT>
     inline weight_t get_u_edge_cut_delta(const GraphT &g,
                                          const vertex_t u,
@@ -319,26 +243,6 @@ namespace HeiProMap {
 
         return edge_cut_delta;
     }
-
-    template<typename GraphT, typename PartitionManagerT, typename BlockConnT>
-    inline weight_t get_u_edge_cut_delta(const GraphT &g,
-                                         const vertex_t u,
-                                         const partition_t old_id,
-                                         const partition_t new_id,
-                                         const PartitionManagerT &p_manager,
-                                         const BlockConnT &block_conn) {
-        weight_t edge_cut_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            edge_cut_delta -= (id != new_id) * idw;
-            edge_cut_delta += (id != old_id) * idw;
-        }
-
-        return edge_cut_delta;
-    }
-
 
     template<typename GraphT, typename DistanceOracleT>
     inline weight_t get_u_qap_delta_and_is_boundary(const GraphT &g,
@@ -371,36 +275,6 @@ namespace HeiProMap {
         return qap_delta;
     }
 
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline weight_t get_u_qap_delta_and_is_boundary(const GraphT &g,
-                                                    const vertex_t u,
-                                                    const partition_t old_id,
-                                                    const partition_t new_id,
-                                                    bool &is_boundary_old_id,
-                                                    bool &is_boundary_new_id,
-                                                    const PartitionManagerT &p_manager,
-                                                    DistanceOracleT &d_oracle,
-                                                    BlockConnT &block_conn) {
-        is_boundary_old_id = false;
-        is_boundary_new_id = false;
-
-        weight_t qap_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            is_boundary_old_id |= (id != old_id);
-            is_boundary_new_id |= (id != new_id);
-
-            weight_t old_d = d_oracle.get(id, old_id);
-            weight_t new_d = d_oracle.get(id, new_id);
-            qap_delta += (old_d - new_d) * idw;
-        }
-
-
-        return qap_delta;
-    }
-
     template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT>
     inline weight_t get_u_qap_delta_and_is_connected_to(const GraphT &g,
                                                         const vertex_t u,
@@ -429,33 +303,6 @@ namespace HeiProMap {
         return qap_delta;
     }
 
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline weight_t get_u_qap_delta_and_is_connected_to(const GraphT &g,
-                                                        const vertex_t u,
-                                                        const partition_t old_id,
-                                                        const partition_t new_id,
-                                                        bool &is_connected_to_new_id,
-                                                        const PartitionManagerT &p_manager,
-                                                        DistanceOracleT &d_oracle,
-                                                        BlockConnT &block_conn) {
-        is_connected_to_new_id = false;
-
-        weight_t qap_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            is_connected_to_new_id |= (id == new_id);
-
-            weight_t old_d = d_oracle.get(id, old_id);
-            weight_t new_d = d_oracle.get(id, new_id);
-
-            qap_delta += (old_d - new_d) * idw;
-        }
-
-        return qap_delta;
-    }
-
     template<typename GraphT, typename PartitionManagerT>
     inline weight_t get_u_edge_cut_delta_and_is_connected_to(const GraphT &g,
                                                              const vertex_t u,
@@ -479,50 +326,6 @@ namespace HeiProMap {
         }
 
         return edge_cut_delta;
-    }
-
-    template<typename GraphT, typename PartitionManagerT, typename BlockConnT>
-    inline weight_t get_u_edge_cut_delta_and_is_connected_to(const GraphT &g,
-                                                             const vertex_t u,
-                                                             const partition_t old_id,
-                                                             const partition_t new_id,
-                                                             bool &is_connected_to_new_id,
-                                                             const PartitionManagerT &p_manager,
-                                                             BlockConnT &block_conn) {
-        is_connected_to_new_id = false;
-
-        weight_t edge_cut_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-            is_connected_to_new_id |= (id == new_id);
-
-            edge_cut_delta -= (id != new_id) * idw;
-            edge_cut_delta += (id != old_id) * idw;
-        }
-
-        return edge_cut_delta;
-    }
-
-    template<typename GraphT, typename PartitionManagerT, typename DistanceOracleT, typename BlockConnT>
-    inline weight_t get_u_qap_delta_t(const GraphT &g,
-                                      const vertex_t u,
-                                      const partition_t old_id,
-                                      const partition_t new_id,
-                                      const PartitionManagerT &p_manager,
-                                      DistanceOracleT &d_oracle,
-                                      BlockConnT &block_conn) {
-        weight_t qap_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-
-            qap_delta += (d_oracle.get(id, old_id) - d_oracle.get(id, new_id)) * idw;
-        }
-
-        return qap_delta;
     }
 
     template<bool t_uniform_e_weights, typename GraphT, typename PartitionManagerT, typename DistanceOracleT>
@@ -554,26 +357,6 @@ namespace HeiProMap {
         }
 
         return qap_delta;
-    }
-
-    template<typename GraphT, typename PartitionManagerT, typename BlockConnT>
-    inline weight_t get_u_edge_cut_delta_t(const GraphT &g,
-                                           const vertex_t u,
-                                           const partition_t old_id,
-                                           const partition_t new_id,
-                                           const PartitionManagerT &p_manager,
-                                           const BlockConnT &block_conn) {
-        weight_t edge_cut_delta = 0;
-
-        for (size_t i = block_conn.start(u); i < block_conn.end(u); ++i) {
-            const partition_t id = block_conn.get_id(i);
-            const weight_t idw = block_conn.get_w(i);
-
-            edge_cut_delta -= (id != new_id) * idw;
-            edge_cut_delta += (id != old_id) * idw;
-        }
-
-        return edge_cut_delta;
     }
 
     template<bool t_uniform_e_weights, typename GraphT, typename PartitionManagerT>

@@ -43,8 +43,6 @@ namespace HeiProMap {
     typedef PartitionManager p_manager_t;
     class BoundaryVertexManager;
     typedef BoundaryVertexManager bv_manager_t;
-    class BlockConn;
-    typedef BlockConn block_conn_t;
 
     typedef int8_t s8;
     typedef int16_t s16;

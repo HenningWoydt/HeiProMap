@@ -40,7 +40,6 @@
 #include "../utility/utils.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
-#include "../datastructures/quotient_graph.h"
 #include "../distance_oracles/matrix_distance_oracle.h"
 #include "kaffpa_partitioner.h"
 #include "greedy_partitioner.h"

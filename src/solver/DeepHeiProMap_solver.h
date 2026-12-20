@@ -42,8 +42,6 @@
 #include "../distance_oracles/stored_division_distance_oracle.h"
 #include "../distance_oracles/verify_distance_oracles.h"
 #include "../datastructures/partition_manager.h"
-#include "../datastructures/quotient_graph.h"
-#include "../datastructures/large_quotient_graph.h"
 #include "../datastructures/subgraph_extractor.h"
 
 #include "../definitions.h"

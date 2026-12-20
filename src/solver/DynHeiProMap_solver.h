@@ -37,7 +37,6 @@
 
 #include "../datastructures/dyn_graph.h"
 #include "../datastructures/csr_graph.h"
-#include "../datastructures/quotient_graph.h"
 #include "../datastructures/partition_manager.h"
 #include "../datastructures/boundary_vertex_manger.h"
 #include "../init_partitioning/heipromap_partition.h"
@@ -72,8 +71,6 @@ namespace HeiProMap {
         std::vector<partition_t> previous_partition;
         std::vector<partition_t> initial_partition;
 
-        QuotientGraph q;
-        QuotientGraph initial_q;
 
         DynConfiguration config;
         DistanceOracle oracle;
@@ -186,8 +183,6 @@ namespace HeiProMap {
                 p_manager.initialize(g.n, (partition_t) num_blocks, g.g_weight);
                 p_manager.activate_all_blocks();
                 bv_manager.initialize(g.n, (partition_t) num_blocks);
-                q.initialize((partition_t) num_blocks);
-                initial_q.initialize((partition_t) num_blocks);
 
                 std::cout << "Hierarchy set to " << h_str << " with distances " << d_str << std::endl;
             } else if (cmd == "partition") {
@@ -308,8 +303,6 @@ namespace HeiProMap {
             p_manager.initialize(0, (partition_t) num_blocks, 0);
             p_manager.activate_all_blocks();
             bv_manager.initialize(0, (partition_t) num_blocks);
-            q.initialize((partition_t) num_blocks);
-            initial_q.initialize((partition_t) num_blocks);
 
             g.dirty_callback = [](vertex_t v) {
                 // Placeholder for incremental manager updates if needed
@@ -373,23 +366,6 @@ namespace HeiProMap {
         }
 
     private:
-
-        void rebuild_q(QuotientGraph &target_q) {
-            u64 num_blocks = p_manager.k;
-            target_q.initialize((partition_t) num_blocks);
-            for (vertex_t u = 0; u < g.n; ++u) {
-                if (!g.vertex_exists(u)) continue;
-                partition_t u_id = p_manager[u];
-                for (const auto &edge: g.neighbors[u]) {
-                    if (u < edge.u) {
-                        partition_t v_id = p_manager[edge.u];
-                        if (u_id != v_id) {
-                            target_q.add_edge(u_id, v_id, edge.w);
-                        }
-                    }
-                }
-            }
-        }
 
         void run_alignment_recursive(int level, partition_t p_old, partition_t p_new,
                                      std::vector<partition_t> &new_partition,
@@ -459,8 +435,6 @@ namespace HeiProMap {
                 initial_partition = new_partition;
                 previous_partition = new_partition;
 
-                rebuild_q(q);
-                rebuild_q(initial_q);
 
                 std::cout << "Comm Cost: " << get_qap(g, p_manager.partition.get_vector(), oracle) << "\n";
                 std::cout << "Migration Cost: Initialized baselines.\n";
@@ -483,7 +457,6 @@ namespace HeiProMap {
 
                 total_migration_cost_from_start += migration_after;
 
-                rebuild_q(q);
 
                 std::cout << "Comm Cost: " << get_qap(g, p_manager.partition.get_vector(), oracle) << "\n";
                 std::cout << "Migration Cost: Before=" << migration_before << " After=" << migration_after <<
