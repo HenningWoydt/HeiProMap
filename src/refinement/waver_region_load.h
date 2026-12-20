@@ -373,7 +373,7 @@ namespace HeiProMap {
         bool has_region_tracking() const { return track_regions; }
         const Weights &weights() const { return w; }
 
-        uint32_t edges_to(const vertex_t v, const partition_t block) const {
+        inline __attribute__((always_inline)) uint32_t edges_to(const vertex_t v, const partition_t block) const {
             const auto &inl = conn[v];
             if (__builtin_expect(inl.count != 255, 1)) {
                 for (uint8_t i = 0; i < inl.count; ++i) {

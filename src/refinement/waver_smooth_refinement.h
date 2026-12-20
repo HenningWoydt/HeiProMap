@@ -146,6 +146,14 @@ namespace HeiProMap {
         std::vector<WaverSmoothCandidate> candidates;
     };
 
+    // The cut between each pair of up to 8 blocks around a vertex (filled where at least one of the two has room for
+    // it) and which of them have room; use is false (nothing filled) for fewer than 2 or more than 8 blocks around.
+    struct WaverSmoothCutCache {
+        int64_t cut_bc[8][8];
+        bool has_room[8];
+        bool use;
+    };
+
     // Orders the candidates by most negative delta (largest gain) first. Ties broken by the vertex (one candidate per
     // vertex and round): the thread-local lists depend on the dynamic schedule, and the greedy commit on the order.
     struct WaverSmoothCandidateOrder {
@@ -411,90 +419,28 @@ namespace HeiProMap {
         void best_move(const vertex_t u, const weight_t w, const partition_t a, const int64_t ax, const int64_t ay,
                        const bool a_touched, const u32 prev_block_stamp, WaverSmoothScratch &sc) {
             const WaverRegionLoad::Weights &weights = config.costs;
-            // Read exact (block, count) directly from tracker.connections(u) (1 cache line vs scanning g.edges_v)
-            sc.around.clear();
             int64_t to_a = 0;
             int64_t max_foreign_room = 0;
-            bool any_touched = a_touched;
-            for (const auto &[c, cnt] : tracker.connections(u)) {
-                const int64_t icnt = static_cast<int64_t>(cnt);
-                if (c == a) {
-                    to_a = icnt;
-                } else {
-                    if (!any_touched && block_touched_stamp[c] == prev_block_stamp) {
-                        any_touched = true;
-                    }
-                    if (p_manager.bweights[c] + w <= p_manager.lmax[c] && icnt > max_foreign_room) {
-                        max_foreign_room = icnt;
-                    }
-                    sc.around.push_back({c, icnt, 0, 0, 0, 0.0});
-                }
-            }
+            const bool any_touched = collect_around(u, w, a, a_touched, prev_block_stamp, sc, to_a, max_foreign_room);
             if (!any_touched || max_foreign_room == 0) return;
 
-            // Fast pruning: a vertex whose connection to its own block overwhelmingly exceeds
-            // any candidate block with room (by more than the total degree can overcome in cut savings) cannot profit
             const int64_t deg = static_cast<int64_t>(g.neighborhoods[u + 1] - g.neighborhoods[u]);
-            const f64 max_possible_gain = (weights.send_value + weights.receive_value) * deg + 2.0 * weights.message;
-            if (weights.local_nnz * 2.0 * static_cast<f64>(to_a - max_foreign_room) > max_possible_gain) {
-                return;
-            }
+            if (cannot_profit(to_a, max_foreign_room, deg)) return;
+
+            fill_around(a, ax, ay, sc);
+            WaverSmoothCutCache cache;
+            fill_cut_cache(w, sc, cache);
 
             const size_t n_ar = sc.around.size();
-            for (auto &e: sc.around) {
-                e.cut_a = cut.get(WaverCutTable::pair_key(k, a, e.block));
-                grid.xy(e.block, e.bx, e.by);
-                e.dist_a = grid_distance(ax, ay, e.bx, e.by);
-            }
-
-            // Precompute symmetric cut(b, c) once per unordered pair (i < j) when at least one has room
-            int64_t cut_bc_small[8][8];
-            bool has_room_small[8];
-            const bool use_small_cache = (n_ar >= 2 && n_ar <= 8);
-            if (use_small_cache) {
-                for (size_t i = 0; i < n_ar; ++i) {
-                    has_room_small[i] = (p_manager.bweights[sc.around[i].block] + w <= p_manager.lmax[sc.around[i].block]);
-                }
-                for (size_t i = 0; i < n_ar; ++i) {
-                    for (size_t j = i + 1; j < n_ar; ++j) {
-                        if (has_room_small[i] || has_room_small[j]) {
-                            const int64_t c_ij = cut.get(WaverCutTable::pair_key(k, sc.around[i].block, sc.around[j].block));
-                            cut_bc_small[i][j] = c_ij;
-                            cut_bc_small[j][i] = c_ij;
-                        }
-                    }
-                }
-            }
-
             const f64 max_val = static_cast<f64>(deg) * (weights.send_value + weights.receive_value);
             f64 best_delta = -config.min_gain;
             partition_t best = NO_ID;
             for (size_t ci = 0; ci < n_ar; ++ci) {
-                const auto &cand = sc.around[ci];
-                const partition_t b = cand.block;
-                const int64_t to_b = cand.count;
-                if (use_small_cache ? !has_room_small[ci] : (p_manager.bweights[b] + w > p_manager.lmax[b])) continue;
+                const partition_t b = sc.around[ci].block;
+                const int64_t to_b = sc.around[ci].count;
+                if (cache.use ? !cache.has_room[ci] : (p_manager.bweights[b] + w > p_manager.lmax[b])) continue;
 
-                f64 delta = config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
-                int64_t pairs = 0;
-                {
-                    const int64_t before = cand.cut_a, after = before - to_b + to_a;
-                    pairs += (after > 0) - (before > 0);
-                }
-                if (n_ar > 1) {
-                    for (size_t oi = 0; oi < n_ar; ++oi) {
-                        if (oi == ci) continue;
-                        const auto &other = sc.around[oi];
-                        const int64_t n_c = other.count;
-                        const int64_t before_a = other.cut_a, after_a = before_a - n_c;
-                        const int64_t before_b = use_small_cache ? cut_bc_small[ci][oi] : cut.get(WaverCutTable::pair_key(k, b, other.block));
-                        const int64_t after_b = before_b + n_c;
-                        pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
-                        const f64 d_bc = grid_distance(cand.bx, cand.by, other.bx, other.by);
-                        delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
-                    }
-                }
-                delta += 2.0 * weights.message * static_cast<f64>(pairs);
+                f64 delta = move_delta(ci, to_a, sc, cache);
 
                 const f64 delta_internal = weights.local_nnz * static_cast<f64>(2 * (to_b - to_a));
                 if (delta + delta_internal - max_val >= best_delta) continue;
@@ -521,6 +467,102 @@ namespace HeiProMap {
             if (best != NO_ID) {
                 sc.candidates.push_back({u, a, best, w, best_delta});
             }
+        }
+
+        // The blocks around u other than its block a, with the edge count of u into each, into sc.around; to_a the edge
+        // count into a and max_foreign_room the largest count into a block with room for u (weight w). Returns whether
+        // a (a_touched) or one of the blocks around was touched in the previous round.
+        bool collect_around(const vertex_t u, const weight_t w, const partition_t a, const bool a_touched,
+                            const u32 prev_block_stamp, WaverSmoothScratch &sc, int64_t &to_a, int64_t &max_foreign_room) {
+            // Read exact (block, count) directly from tracker.connections(u) (1 cache line vs scanning g.edges_v)
+            sc.around.clear();
+            bool any_touched = a_touched;
+            for (const auto &[c, cnt] : tracker.connections(u)) {
+                const int64_t icnt = static_cast<int64_t>(cnt);
+                if (c == a) {
+                    to_a = icnt;
+                } else {
+                    if (!any_touched && block_touched_stamp[c] == prev_block_stamp) {
+                        any_touched = true;
+                    }
+                    if (p_manager.bweights[c] + w <= p_manager.lmax[c] && icnt > max_foreign_room) {
+                        max_foreign_room = icnt;
+                    }
+                    sc.around.push_back({c, icnt, 0, 0, 0, 0.0});
+                }
+            }
+            return any_touched;
+        }
+
+        // Fast pruning: a vertex (degree deg) whose connection to its own block (to_a) overwhelmingly exceeds
+        // any candidate block with room (max_foreign_room), by more than the total degree can overcome in cut savings,
+        // cannot profit.
+        bool cannot_profit(const int64_t to_a, const int64_t max_foreign_room, const int64_t deg) const {
+            const WaverRegionLoad::Weights &weights = config.costs;
+            const f64 max_possible_gain = (weights.send_value + weights.receive_value) * deg + 2.0 * weights.message;
+            return weights.local_nnz * 2.0 * static_cast<f64>(to_a - max_foreign_room) > max_possible_gain;
+        }
+
+        // The cut to a, the grid position and the grid distance to a (at (ax, ay)) of the blocks in sc.around.
+        void fill_around(const partition_t a, const int64_t ax, const int64_t ay, WaverSmoothScratch &sc) const {
+            for (auto &e: sc.around) {
+                e.cut_a = cut.get(WaverCutTable::pair_key(k, a, e.block));
+                grid.xy(e.block, e.bx, e.by);
+                e.dist_a = grid_distance(ax, ay, e.bx, e.by);
+            }
+        }
+
+        // For 2 to 8 blocks in sc.around: which have room for weight w, and the symmetric cut(b, c) once per unordered
+        // pair (i < j) where at least one has room.
+        void fill_cut_cache(const weight_t w, const WaverSmoothScratch &sc, WaverSmoothCutCache &cache) const {
+            const size_t n_ar = sc.around.size();
+            cache.use = (n_ar >= 2 && n_ar <= 8);
+            if (!cache.use) return;
+            for (size_t i = 0; i < n_ar; ++i) {
+                cache.has_room[i] = (p_manager.bweights[sc.around[i].block] + w <= p_manager.lmax[sc.around[i].block]);
+            }
+            for (size_t i = 0; i < n_ar; ++i) {
+                for (size_t j = i + 1; j < n_ar; ++j) {
+                    if (cache.has_room[i] || cache.has_room[j]) {
+                        const int64_t c_ij = cut.get(WaverCutTable::pair_key(k, sc.around[i].block, sc.around[j].block));
+                        cache.cut_bc[i][j] = c_ij;
+                        cache.cut_bc[j][i] = c_ij;
+                    }
+                }
+            }
+        }
+
+        // The change of hops and of messages (block pairs with a cut) if the vertex (to_a edges into its block a) moves
+        // to block sc.around[ci].
+        f64 move_delta(const size_t ci, const int64_t to_a, const WaverSmoothScratch &sc,
+                       const WaverSmoothCutCache &cache) const {
+            const WaverRegionLoad::Weights &weights = config.costs;
+            const size_t n_ar = sc.around.size();
+            const auto &cand = sc.around[ci];
+            const partition_t b = cand.block;
+            const int64_t to_b = cand.count;
+
+            f64 delta = config.hop_weight * cand.dist_a * static_cast<f64>(to_a - to_b);
+            int64_t pairs = 0;
+            {
+                const int64_t before = cand.cut_a, after = before - to_b + to_a;
+                pairs += (after > 0) - (before > 0);
+            }
+            if (n_ar > 1) {
+                for (size_t oi = 0; oi < n_ar; ++oi) {
+                    if (oi == ci) continue;
+                    const auto &other = sc.around[oi];
+                    const int64_t n_c = other.count;
+                    const int64_t before_a = other.cut_a, after_a = before_a - n_c;
+                    const int64_t before_b = cache.use ? cache.cut_bc[ci][oi] : cut.get(WaverCutTable::pair_key(k, b, other.block));
+                    const int64_t after_b = before_b + n_c;
+                    pairs += (after_a > 0) - (before_a > 0) + (after_b > 0) - (before_b > 0);
+                    const f64 d_bc = grid_distance(cand.bx, cand.by, other.bx, other.by);
+                    delta += config.hop_weight * static_cast<f64>(n_c) * (d_bc - other.dist_a);
+                }
+            }
+            delta += 2.0 * weights.message * static_cast<f64>(pairs);
+            return delta;
         }
 
         void run() {
