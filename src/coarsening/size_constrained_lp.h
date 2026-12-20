@@ -558,7 +558,7 @@ namespace HeiProMap {
                         const vertex_t id = mapping.get(v);
                         if (id == cur_id) {
                             current_id_w += edge_rating;
-                        } else if (u_w + cluster_weights[id] <= max_w) {
+                        } else if (u_w + __atomic_load_n(&cluster_weights[id], __ATOMIC_RELAXED) <= max_w) {
                             if (use_hash) { hash_map[id] += edge_rating; }
                             else { flat_map.add(id, edge_rating); }
                         }
@@ -568,14 +568,14 @@ namespace HeiProMap {
                     f32 best_weight = current_id_w;
                     if (use_hash) {
                         for (const auto &[id, w]: hash_map) {
-                            if (w > best_weight && u_w + cluster_weights[id] <= max_w) {
+                            if (w > best_weight && u_w + __atomic_load_n(&cluster_weights[id], __ATOMIC_RELAXED) <= max_w) {
                                 best_weight = w;
                                 best_id = id;
                             }
                         }
                     } else {
                         for (const auto &[id, w]: flat_map) {
-                            if (w > best_weight && u_w + cluster_weights[id] <= max_w) {
+                            if (w > best_weight && u_w + __atomic_load_n(&cluster_weights[id], __ATOMIC_RELAXED) <= max_w) {
                                 best_weight = w;
                                 best_id = id;
                             }
@@ -629,7 +629,7 @@ namespace HeiProMap {
                 const vertex_t id = mapping.get(v);
                 if (id == current_id) {
                     current_id_w += edge_rating;
-                } else if (u_w + cluster_weights[id] <= max_w) {
+                } else if (u_w + __atomic_load_n(&cluster_weights[id], __ATOMIC_RELAXED) <= max_w) {
                     if (use_hash) {
                         auto it = hash_map.find(id);
                         if (it != hash_map.end()) {
@@ -754,7 +754,7 @@ namespace HeiProMap {
 
             #pragma omp parallel for num_threads(threads)
             for (vertex_t u = 0; u < g.n; ++u) {
-                remap[mapping.get(u)] = 1;
+                __atomic_store_n(&remap[mapping.get(u)], (vertex_t) 1, __ATOMIC_RELAXED);
             }
 
             // parallel prefix sum

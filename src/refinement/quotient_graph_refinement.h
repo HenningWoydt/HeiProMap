@@ -199,7 +199,7 @@ namespace HeiProMap {
         bool gt_build(const graph_t &g, const vertex_t u, const p_manager_t &p_manager) {
             const size_t deg = g.neighborhoods[u + 1] - g.neighborhoods[u];
             if (deg < GT_MIN_DEG) {
-                m_gt_len[u] = GT_UNCACHEABLE;
+                __atomic_store_n(&m_gt_len[u], (u16) (GT_UNCACHEABLE), __ATOMIC_RELAXED);
                 return false;
             }
             if (__atomic_load_n(&m_gt_top, __ATOMIC_RELAXED) + GT_MAX_BLOCKS > m_gt_arena_n && m_gt_cap[u] < GT_MAX_BLOCKS) { return false; } // arena full
@@ -215,7 +215,7 @@ namespace HeiProMap {
                 while (j < m && blk[j] != b) { ++j; }
                 if (j == m) {
                     if (m == GT_MAX_BLOCKS) {
-                        m_gt_len[u] = GT_UNCACHEABLE;
+                        __atomic_store_n(&m_gt_len[u], (u16) (GT_UNCACHEABLE), __ATOMIC_RELAXED);
                         return false;
                     }
                     blk[m] = b;
@@ -234,7 +234,7 @@ namespace HeiProMap {
             }
             u64 *dst = &m_gt_arena[m_gt_off[u]];
             for (u32 j = 0; j < m; ++j) { dst[j] = (u64) blk[j] | ((u64) cnt[j] << 32); }
-            m_gt_len[u] = (u16) m;
+            __atomic_store_n(&m_gt_len[u], (u16) ((u16) m), __ATOMIC_RELAXED);
             return true;
         }
 
@@ -252,7 +252,7 @@ namespace HeiProMap {
                 if ((u32) e[j] == a) { ia = j; break; }
             }
             if (ia == len) { // cannot happen
-                m_gt_len[x] = GT_INVALID;
+                __atomic_store_n(&m_gt_len[x], (u16) (GT_INVALID), __ATOMIC_RELAXED);
                 return;
             }
             if ((e[ia] >> 32) == 1) {
@@ -264,15 +264,15 @@ namespace HeiProMap {
             for (u16 j = 0; j < len; ++j) {
                 if ((u32) e[j] == b) {
                     e[j] += (u64) 1 << 32;
-                    m_gt_len[x] = len;
+                    __atomic_store_n(&m_gt_len[x], (u16) (len), __ATOMIC_RELAXED);
                     return;
                 }
             }
             if (len < m_gt_cap[x]) {
                 e[len] = (u64) b | ((u64) 1 << 32);
-                m_gt_len[x] = len + 1;
+                __atomic_store_n(&m_gt_len[x], (u16) (len + 1), __ATOMIC_RELAXED);
             } else {
-                m_gt_len[x] = GT_INVALID; // no room: rebuilt (and moved to a larger slot) on the next use
+                __atomic_store_n(&m_gt_len[x], (u16) GT_INVALID, __ATOMIC_RELAXED); // no room: rebuilt (and moved to a larger slot) on the next use
             }
         }
 
@@ -287,7 +287,7 @@ namespace HeiProMap {
                     // clear before rebuilding: a move that lands after the clear sets the flag again
                     __atomic_store_n(&m_gt_dirty[u], (u8) 0, __ATOMIC_RELAXED);
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                    if (len != GT_UNCACHEABLE) { m_gt_len[u] = len = GT_INVALID; }
+                    if (len != GT_UNCACHEABLE) { len = GT_INVALID; __atomic_store_n(&m_gt_len[u], (u16) GT_INVALID, __ATOMIC_RELAXED); }
                 }
                 if (len == GT_INVALID && gt_build(g, u, p_manager)) { len = m_gt_len[u]; }
                 if (len < GT_UNCACHEABLE) {
@@ -804,7 +804,7 @@ namespace HeiProMap {
                     __atomic_fetch_or(&m_conn_mask[x * CONN_WORDS + nb_word], nb, __ATOMIC_RELAXED);
                     if constexpr (t_uniform_e_weights) {
                         // only the owner of x's block may touch its table; others flag it below
-                        if (m_gt_enabled && m_gt_len[x] < GT_UNCACHEABLE) {
+                        if (m_gt_enabled && __atomic_load_n(&m_gt_len[x], __ATOMIC_RELAXED) < GT_UNCACHEABLE) {
                             const partition_t xb = p_manager[x];
                             if (m_threads == 1 || ((xb == u_id || xb == v_id) && !m_gt_dirty[x])) {
                                 gt_update(x, (u32) vertex_id, (u32) move_id);

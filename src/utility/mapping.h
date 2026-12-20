@@ -48,8 +48,8 @@ namespace HeiProMap {
             map.initialize(n);
         }
 
-        void set(vertex_t u, vertex_t v) { map[u] = v; }
-        vertex_t get(vertex_t u) const { return map[u]; }
+        void set(vertex_t u, vertex_t v) { __atomic_store_n(&map[u], v, __ATOMIC_RELAXED); }
+        vertex_t get(vertex_t u) const { return __atomic_load_n(&map[u], __ATOMIC_RELAXED); }
         void set_coarse_n(vertex_t n) { coarse_n = n; }
         vertex_t get_coarse_n() const { return coarse_n; }
         vertex_t get_old_n() const { return old_n; }
