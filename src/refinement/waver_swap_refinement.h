@@ -123,6 +123,40 @@ namespace HeiProMap {
         using graph_t     = CSRGraph;
         using p_manager_t = PartitionManager;
 
+        graph_t &g;
+        p_manager_t &p_manager;
+        const WaverSwapRefinementConfiguration &config;
+        const f64 alpha_link;
+        const f64 beta_link;
+        MemoryPool *pool;
+        const size_t W;
+        const GridIndex grid;
+        const size_t H;
+        const partition_t k;
+        const int n_threads;
+
+        // Track non-empty blocks and block permutation (orig_of[cur_blk] = orig_blk) instead of
+        // keeping 862k blk_verts vectors alive and relabeling vertices on every swap.
+        std::vector<u8> blk_nonempty;
+        std::vector<partition_t> orig_of;
+
+        // The quotient graph: for every block the other blocks it has edges to, with the cost of one hop of that
+        // message (alpha_link + beta_link * the weight of the edges between the two blocks; the cost of a message is
+        // linear in its distance). Swapping the contents of p and q only changes the distance of their messages to
+        // third blocks, so the gain of a swap is computed from the two lists instead of from the vertices.
+        std::vector<std::vector<WaverSwapQEntry>> quot;
+
+        std::vector<WaverSwapScratch> t_sc;
+        AlignedArray<char> swapped;
+
+        // Exact dirty tracking: only re-evaluate blocks whose own quotient row or a candidate's
+        // quotient row changed in the previous round.
+        std::vector<u8> quot_changed;
+        std::vector<u8> near_changed;
+        std::vector<partition_t> changed_list;
+        std::vector<partition_t> partner;
+        std::vector<std::pair<partition_t, partition_t>> committed_swaps;
+
     public:
         static void swap_refine(graph_t              &g,
                                 p_manager_t          &p_manager,
@@ -134,25 +168,113 @@ namespace HeiProMap {
                                 f64                   beta_link,
                                 MemoryPool           *pool = nullptr) {
             HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "swap_refine");
-            const size_t W = static_cast<size_t>(d_oracle.current_W());
-            const GridIndex grid(W);
-            const size_t H = (p_manager.get_k() + W - 1) / W;
-            const partition_t k = p_manager.get_k();
-            const int n_threads = std::max(1, static_cast<int>(config.threads));
-
             {
-            // Track non-empty blocks and block permutation (orig_of[cur_blk] = orig_blk) instead of
-            // keeping 862k blk_verts vectors alive and relabeling vertices on every swap.
-            std::vector<u8> blk_nonempty(k, 0);
-            std::vector<partition_t> orig_of(k);
+                WaverSwapRefinement refinement(g, p_manager, d_oracle, config, alpha_link, beta_link, pool);
+                refinement.run();
+            }
+            malloc_trim(0);
+        }
+
+    private:
+        WaverSwapRefinement(graph_t &t_g, p_manager_t &t_p_manager, const GridDistanceOracle &d_oracle,
+                            const WaverSwapRefinementConfiguration &t_config, const f64 t_alpha_link,
+                            const f64 t_beta_link, MemoryPool *t_pool)
+            : g(t_g), p_manager(t_p_manager), config(t_config), alpha_link(t_alpha_link), beta_link(t_beta_link),
+              pool(t_pool), W(static_cast<size_t>(d_oracle.current_W())), grid(W),
+              H((t_p_manager.get_k() + W - 1) / W), k(t_p_manager.get_k()),
+              n_threads(std::max(1, static_cast<int>(t_config.threads))), blk_nonempty(k, 0), orig_of(k), quot(k),
+              swapped(t_pool) {
             #pragma omp parallel for schedule(static) num_threads(n_threads) if(k >= 4096)
             for (partition_t p = 0; p < k; ++p) { orig_of[p] = p; }
+        }
 
-            // The quotient graph: for every block the other blocks it has edges to, with the cost of one hop of that
-            // message (alpha_link + beta_link * the weight of the edges between the two blocks; the cost of a message is
-            // linear in its distance). Swapping the contents of p and q only changes the distance of their messages to
-            // third blocks, so the gain of a swap is computed from the two lists instead of from the vertices.
-            std::vector<std::vector<WaverSwapQEntry>> quot(k);
+        // Adds the blocks within config.radius (Manhattan) of center on the grid, except skip_p and those already seen,
+        // to nbrs and marks them as seen.
+        void add_grid_nbrs(const partition_t center, const partition_t skip_p, std::vector<partition_t> &nbrs,
+                           AlignedArray<u8> &seen) const {
+            size_t cx, cy;
+            grid.xy(center, cx, cy);
+            if (config.radius == 1) {
+                if (cx + 1 < W) try_add(center + 1, skip_p, nbrs, seen);
+                if (cx > 0)     try_add(center - 1, skip_p, nbrs, seen);
+                if (cy + 1 < H) try_add(center + W, skip_p, nbrs, seen);
+                if (cy > 0)     try_add(center - W, skip_p, nbrs, seen);
+                return;
+            }
+            for (size_t dy = 0; dy <= config.radius; ++dy) {
+                const size_t dx_max = config.radius - dy;
+                for (size_t dx = 0; dx <= dx_max; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    size_t coords[4][2];
+                    size_t n_coords = 0;
+                    if (cx + dx < W && cy + dy < H) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy + dy, n_coords++;
+                    if (dx > 0 && cx >= dx && cy + dy < H) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy + dy, n_coords++;
+                    if (dy > 0 && cx + dx < W && cy >= dy) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy - dy, n_coords++;
+                    if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy - dy, n_coords++;
+                    if (dx == 0 && cy + dy < H) { coords[0][0] = cx; coords[0][1] = cy + dy; n_coords = 1; }
+                    if (dx == 0 && dy > 0 && cy >= dy) { coords[n_coords][0] = cx; coords[n_coords][1] = cy - dy; n_coords++; }
+                    for (size_t c = 0; c < n_coords; ++c) {
+                        partition_t q = static_cast<partition_t>(coords[c][1] * W + coords[c][0]);
+                        if (q < k && q != skip_p && !seen[q]) {
+                            seen[q] = 1;
+                            nbrs.push_back(q);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adds block q to nbrs (and marks it as seen) if it exists, is not skip_p and was not seen yet.
+        void try_add(const partition_t q, const partition_t skip_p, std::vector<partition_t> &nbrs,
+                     AlignedArray<u8> &seen) const {
+            if (q < k && q != skip_p && !seen[q]) {
+                seen[q] = 1;
+                nbrs.push_back(q);
+            }
+        }
+
+        // The swap partners of block p into nbrs: the blocks within the radius of p and, if extended, of each block p
+        // has edges to. seen is all zero before and after.
+        void get_candidates(const partition_t p, std::vector<partition_t> &nbrs, AlignedArray<u8> &seen) const {
+            nbrs.clear();
+            add_grid_nbrs(p, p, nbrs, seen);
+            if (config.extended) {
+                for (const WaverSwapQEntry &e : quot[p]) {
+                    add_grid_nbrs(e.block, p, nbrs, seen);
+                }
+            }
+            for (const partition_t q : nbrs) seen[q] = 0;
+        }
+
+        // cost before minus cost after of exchanging the contents of the blocks p and q
+        f64 swap_gain(const partition_t p, const int32_t px, const int32_t py, const partition_t q) const {
+            int32_t qx, qy;
+            grid.xy(q, qx, qy);
+            f64 gain = 0.0;
+            for (const WaverSwapQEntry &e : quot[p]) {
+                if (e.block == q) continue;
+                const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
+                const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
+                gain += static_cast<f64>(dp - dq) * e.cost;
+            }
+            for (const WaverSwapQEntry &e : quot[q]) {
+                if (e.block == p) continue;
+                const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
+                const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
+                gain += static_cast<f64>(dq - dp) * e.cost;
+            }
+            return gain;
+        }
+
+        // Adds block b to changed_list once (marked in quot_changed).
+        void mark_changed(const partition_t b) {
+            if (!quot_changed[b]) {
+                quot_changed[b] = 1;
+                changed_list.push_back(b);
+            }
+        }
+
+        void run() {
             {
                 HEIPROMAP_PROFILE_SCOPE("refinement", "WaverSwapRefinement", "csr_quot");
                 // Build temporary parallel flat CSR of vertices per block, construct quot, then free CSR immediately.
@@ -232,95 +354,17 @@ namespace HeiProMap {
                 }
             }
 
-            auto add_grid_nbrs = [&](partition_t center, partition_t skip_p,
-                                     std::vector<partition_t> &nbrs, AlignedArray<u8> &seen) {
-                size_t cx, cy;
-                grid.xy(center, cx, cy);
-                if (config.radius == 1) {
-                    auto try_q = [&](partition_t q) {
-                        if (q < k && q != skip_p && !seen[q]) {
-                            seen[q] = 1;
-                            nbrs.push_back(q);
-                        }
-                    };
-                    if (cx + 1 < W) try_q(center + 1);
-                    if (cx > 0)     try_q(center - 1);
-                    if (cy + 1 < H) try_q(center + W);
-                    if (cy > 0)     try_q(center - W);
-                    return;
-                }
-                for (size_t dy = 0; dy <= config.radius; ++dy) {
-                    const size_t dx_max = config.radius - dy;
-                    for (size_t dx = 0; dx <= dx_max; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        size_t coords[4][2];
-                        size_t n_coords = 0;
-                        if (cx + dx < W && cy + dy < H) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy + dy, n_coords++;
-                        if (dx > 0 && cx >= dx && cy + dy < H) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy + dy, n_coords++;
-                        if (dy > 0 && cx + dx < W && cy >= dy) coords[n_coords][0] = cx + dx, coords[n_coords][1] = cy - dy, n_coords++;
-                        if (dx > 0 && dy > 0 && cx >= dx && cy >= dy) coords[n_coords][0] = cx - dx, coords[n_coords][1] = cy - dy, n_coords++;
-                        if (dx == 0 && cy + dy < H) { coords[0][0] = cx; coords[0][1] = cy + dy; n_coords = 1; }
-                        if (dx == 0 && dy > 0 && cy >= dy) { coords[n_coords][0] = cx; coords[n_coords][1] = cy - dy; n_coords++; }
-                        for (size_t c = 0; c < n_coords; ++c) {
-                            partition_t q = static_cast<partition_t>(coords[c][1] * W + coords[c][0]);
-                            if (q < k && q != skip_p && !seen[q]) {
-                                seen[q] = 1;
-                                nbrs.push_back(q);
-                            }
-                        }
-                    }
-                }
-            };
-
-            auto get_candidates = [&](partition_t p, std::vector<partition_t> &nbrs,
-                                      AlignedArray<u8> &seen) {
-                nbrs.clear();
-                add_grid_nbrs(p, p, nbrs, seen);
-                if (config.extended) {
-                    for (const WaverSwapQEntry &e : quot[p]) {
-                        add_grid_nbrs(e.block, p, nbrs, seen);
-                    }
-                }
-                for (const partition_t q : nbrs) seen[q] = 0;
-            };
-
-            // cost before minus cost after of exchanging the contents of the blocks p and q
-            auto swap_gain = [&](partition_t p, int32_t px, int32_t py, partition_t q) -> f64 {
-                int32_t qx, qy;
-                grid.xy(q, qx, qy);
-                f64 gain = 0.0;
-                for (const WaverSwapQEntry &e : quot[p]) {
-                    if (e.block == q) continue;
-                    const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
-                    const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
-                    gain += static_cast<f64>(dp - dq) * e.cost;
-                }
-                for (const WaverSwapQEntry &e : quot[q]) {
-                    if (e.block == p) continue;
-                    const int32_t dq = std::abs(qx - e.x) + std::abs(qy - e.y);
-                    const int32_t dp = std::abs(px - e.x) + std::abs(py - e.y);
-                    gain += static_cast<f64>(dq - dp) * e.cost;
-                }
-                return gain;
-            };
-
-            std::vector<WaverSwapScratch> t_sc;
             t_sc.reserve(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 t_sc.emplace_back(pool);
                 t_sc.back().seen.initialize(k, 0);
             }
 
-            AlignedArray<char> swapped(pool);
             swapped.initialize(k, 0);
 
-            // Exact dirty tracking: only re-evaluate blocks whose own quotient row or a candidate's
-            // quotient row changed in the previous round.
-            std::vector<u8> quot_changed(k, 1);
-            std::vector<u8> near_changed(k, 1);
-            std::vector<partition_t> changed_list;
-            std::vector<partition_t> partner(k, 0);
-            std::vector<std::pair<partition_t, partition_t>> committed_swaps;
+            quot_changed.assign(k, 1);
+            near_changed.assign(k, 1);
+            partner.assign(k, 0);
 
             const size_t max_rounds = config.max_rounds;
             size_t total_swaps = 0;
@@ -427,12 +471,6 @@ namespace HeiProMap {
                 }
                 changed_list.clear();
                 committed_swaps.clear();
-                auto mark_changed = [&](const partition_t b) {
-                    if (!quot_changed[b]) {
-                        quot_changed[b] = 1;
-                        changed_list.push_back(b);
-                    }
-                };
 
                 size_t swaps = 0;
                 for (const auto &cand : all_candidates) {
@@ -510,10 +548,7 @@ namespace HeiProMap {
                 t_sc[t].seen.free_memory();
             }
             swapped.free_memory();
-            }
-            malloc_trim(0);
         }
-
     };
 
 } // namespace HeiProMap
