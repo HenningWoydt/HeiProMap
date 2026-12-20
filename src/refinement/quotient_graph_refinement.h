@@ -72,7 +72,7 @@ namespace HeiProMap {
         u64 m_threads = 1;
 
         std::vector<RandomEngine> rnd_engines;
-        QuotientGraphRefinerConfiguration config = QuotientGraphRefinerConfiguration("simple_qg");
+        QuotientGraphRefinerConfiguration config = QuotientGraphRefinerConfiguration("quotient_graph");
 
         ActiveBlockScheduling active_block_scheduling;
         Distance1Matching<LARGE_K> d1_matcher;

@@ -24,8 +24,8 @@
  * SOFTWARE.
  ******************************************************************************/
 
-#ifndef HEIPROMAP_SIMPLE_FLOW_BASED_REFINEMENT_H
-#define HEIPROMAP_SIMPLE_FLOW_BASED_REFINEMENT_H
+#ifndef HEIPROMAP_FLOW_BASED_REFINEMENT_H
+#define HEIPROMAP_FLOW_BASED_REFINEMENT_H
 
 #include <algorithm>
 #include <deque>
@@ -81,7 +81,7 @@ namespace HeiProMap {
         partition_t m_k = 0;
         u64 m_threads = 1;
 
-        FlowBasedRefinerConfiguration config = FlowBasedRefinerConfiguration("simple_flow_based");
+        FlowBasedRefinerConfiguration config = FlowBasedRefinerConfiguration("flow_based");
         std::vector<RandomEngine> rnd_engines;
 
         // Block adjacency and independent pair matching (no dense quotient graph)
@@ -195,13 +195,13 @@ namespace HeiProMap {
 
             for (u64 iteration = 0; iteration < config.max_global_iteration; ++iteration) {
                 {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "recompute_adjacency");
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "FlowBasedRefinement", "recompute_adjacency");
                     block_adjacency.compute(g, p_manager, bv_manager, m_threads);
                 }
                 d1_matcher.reset_used_edges();
                 bool any_positive_move = false;
                 {
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleFlowRefinement", "matchings");
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "FlowBasedRefinement", "matchings");
                     d1_matcher.compute_static_matchings(
                         block_adjacency, p_manager, active_block_scheduling.active_this_round,
                         static_matchings, 512 * 512, 8);
@@ -232,7 +232,7 @@ namespace HeiProMap {
                     }
                 }
 
-                Profiler::instance().add("refinement", "SimpleFlowRefinement", "wall_parallel_rounds",
+                Profiler::instance().add("refinement", "FlowBasedRefinement", "wall_parallel_rounds",
                                          get_milli_seconds(t_rounds_start, get_time_point()));
 
                 if (!any_positive_move) break;
@@ -964,4 +964,4 @@ namespace HeiProMap {
     };
 }
 
-#endif // HEIPROMAP_SIMPLE_FLOW_BASED_REFINEMENT_H
+#endif // HEIPROMAP_FLOW_BASED_REFINEMENT_H

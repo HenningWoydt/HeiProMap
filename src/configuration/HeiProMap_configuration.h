@@ -261,8 +261,8 @@ namespace HeiProMap {
             {"--flow-bisection-repair", "", "Flow bisection: move vertices out of overloaded blocks after every k'-partition (0/1).", "1", "", false},
             {"--flow-bisection-ibfs", "", "Flow bisection: use IBFS instead of BK for the first max flow of every seed pair (0/1).", "0", "", false},
             {"--flow-bisection-refine-rounds", "", "Flow bisection: max number of improving flow refinements (corridor around the cut) of every bisection, 0 = off.", "100", "", false},
-            {"--qg-refinement-coarse-iterations", "", "Simple quotient graph refinement: maximum iterations on levels with fewer than --qg-refinement-coarse-n-per-block * k vertices, 0 = off.", "0", "", false},
-            {"--qg-refinement-coarse-n-per-block", "", "Simple quotient graph refinement: vertices per block below which a level counts as coarse.", "0", "", false},
+            {"--qg-refinement-coarse-iterations", "", "Quotient graph refinement: maximum iterations on levels with fewer than --qg-refinement-coarse-n-per-block * k vertices, 0 = off.", "0", "", false},
+            {"--qg-refinement-coarse-n-per-block", "", "Quotient graph refinement: vertices per block below which a level counts as coarse.", "0", "", false},
             {"--flow-bisection-pierce-min-vertices", "", "Flow bisection: a piercing step adds at least this many vertices (it stops earlier once the side reaches its weight window).", "1", "", false},
             {"--flow-bisection-contract-min-n", "", "Flow bisection: the corridor refinement of bisections with at least this many vertices solves on the network with all terminals of a side contracted into one node, 0 = off.", "0", "", false},
             {"--flow-bisection-refine-band", "", "Flow bisection: weight fraction of the corridor (the refinement tries 0.2, 0.5, 1, 2, 4 times this).", "0.1", "", false},
@@ -287,13 +287,13 @@ namespace HeiProMap {
             {"--bnb-keep", "", "Branch-and-bound bisection: fraction of the seed ball pairs (best first solve flow) that are searched.", "1.0", "", false},
             {"--flow-bisection-seeds-bottom", "", "Flow bisection: seeds on the bottom hierarchy level (cheapest distance).", "2", "", false},
             {"--use-parallel-contraction", "", "Use parallel contraction (true/false).", "", "", false},
-            {"--flow-pierce-steps", "", "Simple flow refinement: imbalanced min cuts with positive gain are repaired by locking boundary vertices of the overweight side to the other terminal and re-solving, at most this many times (0 = off).", "0", "", false},
-            {"--flow-pierce-beam", "", "Simple flow refinement piercing: alternatives expanded per search node.", "2", "", false},
-            {"--simple-skip-clean-pairs", "", "Simple flow refinement: skip block pairs whose boundary region did not change since their last failed attempt (true/false).", "false", "", false},
-            {"--simple-accept-zero-gain", "", "With the simple refiners: the simple flow refinement applies zero-gain cuts like the regular one (true/false).", "true", "", false},
-            {"--jet-refinement", "", "Jet label propagation (port of GPU-HeiPa) instead of the simple label propagation (true/false).", "false", "", false},
+            {"--flow-pierce-steps", "", "Flow refinement: imbalanced min cuts with positive gain are repaired by locking boundary vertices of the overweight side to the other terminal and re-solving, at most this many times (0 = off).", "0", "", false},
+            {"--flow-pierce-beam", "", "Flow refinement piercing: alternatives expanded per search node.", "2", "", false},
+            {"--simple-skip-clean-pairs", "", "Flow refinement: skip block pairs whose boundary region did not change since their last failed attempt (true/false).", "false", "", false},
+            {"--simple-accept-zero-gain", "", "Flow refinement applies zero-gain cuts (true/false).", "true", "", false},
+            {"--jet-refinement", "", "Jet label propagation (port of GPU-HeiPa) instead of the label propagation (true/false).", "false", "", false},
             {"--jet-replace-qg", "", "With --jet-refinement: also skip the quotient graph refinement (true/false).", "false", "", false},
-            {"--force-parallel-suite", "", "Always use the parallel suite (simple refiners without quotient graph / block connectivity, parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
+            {"--force-parallel-suite", "", "Always use the parallel suite (parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
             {"--simple-refinement", "", "Ignored: the simple refiners are the only refiners (the option is kept so that old command lines still work).", "", "", false},
 
             // Coarsening options
@@ -403,7 +403,7 @@ namespace HeiProMap {
         bool jet_replace_qg = false;
         bool simple_accept_zero_gain = true;
         bool simple_skip_clean_pairs = false;
-        u64 qg_coarse_iterations = 0; // simple quotient graph refinement: iterations on levels with few vertices per block (0 = off)
+        u64 qg_coarse_iterations = 0; // quotient graph refinement: iterations on levels with few vertices per block (0 = off)
         f64 qg_coarse_n_per_block = 0.0;
         u64 flow_pierce_steps = 0;
         u64 flow_pierce_beam = 2;
@@ -962,7 +962,7 @@ namespace HeiProMap {
             global_multisection_config.v_cycles = 0;
             global_multisection_config.v_cycle_depth = 100;
 
-            // Jet replaces label propagation in the simple refinement, quotient graph refinement runs after it
+            // Jet replaces label propagation, quotient graph refinement runs after it
             // (8 threads: -2% QAP for 1.3x the time)
             jet_refinement = true;
             jet_replace_qg = false;
@@ -1110,7 +1110,7 @@ namespace HeiProMap {
             global_multisection_config.v_cycles = 0;
             global_multisection_config.v_cycle_depth = 100;
 
-            // Jet replaces label propagation in the simple refinement, quotient graph refinement runs after it
+            // Jet replaces label propagation, quotient graph refinement runs after it
             jet_refinement = true;
             jet_replace_qg = false;
 

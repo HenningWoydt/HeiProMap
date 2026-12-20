@@ -53,7 +53,6 @@ namespace HeiProMap {
         bool force_parallel_alg = false;
         bool use_edge_cut = true;
         bool use_active_scheduling = true;
-        bool use_static_matchings = true;
 
         u64 max_matching_rounds = 512;
         u64 min_matching_threshold = 8;
@@ -101,7 +100,7 @@ namespace HeiProMap {
      * The refiners read their own configuration classes; these are the parameters the presets and command lines set.
      */
     inline LabelPropagationRefinerConfiguration to_refiner_config(const LabelPropagationConfiguration &c) {
-        LabelPropagationRefinerConfiguration s("Simple Label Propagation");
+        LabelPropagationRefinerConfiguration s("Label Propagation");
         s.enabled = c.enabled;
         s.max_iteration = c.max_iteration;
         s.force_parallel_alg = c.force_parallel_alg;
@@ -111,7 +110,7 @@ namespace HeiProMap {
     }
 
     inline QuotientGraphRefinerConfiguration to_refiner_config(const QuotientGraphRefinementConfiguration &c) {
-        QuotientGraphRefinerConfiguration s("Simple Quotient Graph");
+        QuotientGraphRefinerConfiguration s("Quotient Graph");
         s.enabled = c.enabled;
         s.max_iteration = c.max_iteration;
         s.min_n_steps = c.min_n_steps;
@@ -122,7 +121,7 @@ namespace HeiProMap {
     }
 
     inline FlowBasedRefinerConfiguration to_refiner_config(const FlowBasedRefinementConfiguration &c) {
-        FlowBasedRefinerConfiguration s("Simple Flow Based");
+        FlowBasedRefinerConfiguration s("Flow Based");
         s.enabled = c.enabled;
         s.max_global_iteration = c.max_global_iteration;
         s.max_local_iteration = c.max_local_iteration;

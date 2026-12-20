@@ -448,8 +448,6 @@ namespace HeiProMap {
             bv_manager.initialize(g.n, k);
             bv_manager.build_from_graph(g, pm, 1);
 
-            // the simple refiners work without the quotient graph and the block connectivity; they only fill the interface
-
             // the rebalancer reads the per-block limits from the partition manager
             const weight_t lmax = std::ceil((1.0 + imbalance) * ((f64) g.g_weight / (f64) k));
             for (partition_t i = 0; i < k; ++i) {

@@ -518,9 +518,8 @@ namespace HeiProMap {
                 p_manager.set_lmax(i, lmax);
             }
 
-            // Initialize and run refinement. The simple refiner needs neither the quotient graph nor the block
-            // connectivity (both switched off), the arguments only fill its interface.
-            ::HeiProMap::LabelPropagationRefinerConfiguration lp_config("Simple Label Propagation");
+            // Initialize and run refinement.
+            ::HeiProMap::LabelPropagationRefinerConfiguration lp_config("Label Propagation");
             lp_config.enabled = true;
             lp_config.max_iteration = num_iterations;
 

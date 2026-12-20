@@ -72,7 +72,7 @@ namespace HeiProMap {
         u64 m_threads = 1;
 
         std::vector<RandomEngine> rnd_engines;
-        LabelPropagationRefinerConfiguration config = LabelPropagationRefinerConfiguration("simple_label_propagation");
+        LabelPropagationRefinerConfiguration config = LabelPropagationRefinerConfiguration("label_propagation");
 
         ActiveBlockScheduling active_block_scheduling;
         Distance1Matching<LARGE_K> d1_matcher;
@@ -255,13 +255,13 @@ namespace HeiProMap {
             build_conn_masks(g, bv_manager, p_manager); // once: moves only add bits, so it stays a superset
 
             for (u64 iteration = 0; iteration < config.max_iteration; ++iteration) {
-                HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "recompute_adjacency");
+                HEIPROMAP_PROFILE_SCOPE("refinement", "LabelPropagationRefinement", "recompute_adjacency");
                 block_adjacency.compute(g, p_manager, bv_manager, m_threads);
 
                 d1_matcher.reset_used_edges();
                 bool positive_move_occurred = false;
 
-                HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "matching");
+                HEIPROMAP_PROFILE_SCOPE("refinement", "LabelPropagationRefinement", "matching");
                 d1_matcher.compute_static_matchings(block_adjacency, p_manager, active_block_scheduling.active_this_round, static_matchings, config.max_matching_rounds, config.min_matching_threshold);
 
                 if (static_matchings.empty()) {
@@ -275,7 +275,7 @@ namespace HeiProMap {
                         continue;
                     }
 
-                    HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "process");
+                    HEIPROMAP_PROFILE_SCOPE("refinement", "LabelPropagationRefinement", "process");
 
                     #pragma omp parallel for num_threads(m_threads) schedule(dynamic)
                     for (size_t j = 0; j < matching.size(); ++j) {
@@ -352,7 +352,7 @@ namespace HeiProMap {
             for (u64 iteration = 0; iteration < config.max_iteration && positive_move_occurred; ++iteration) {
                 positive_move_occurred = false;
 
-                HEIPROMAP_PROFILE_SCOPE("refinement", "SimpleLPRefinement", "process_vertices");
+                HEIPROMAP_PROFILE_SCOPE("refinement", "LabelPropagationRefinement", "process_vertices");
                 for (vertex_t u = 0; u < g.n; ++u) {
                     if (!bv_manager.is_boundary(u)) { continue; }
 

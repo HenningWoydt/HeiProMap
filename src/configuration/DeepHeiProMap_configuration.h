@@ -227,8 +227,8 @@ namespace HeiProMap {
             {"--intermediate-kappa",      "",   "Intermediate partitioning: number of attempts, best is kept (defaults to initial-kappa).", "", "", false},
             {"--intermediate-partitioner","",   "Intermediate partitioner algorithm {greedy, kaffpa-fast, kaffpa-eco}.",             "kaffpa-fast",         "", false},
             {"--force-parallel-contraction", "", "Force parallel graph contraction even with 1 thread (true/false).",                "false",                    "", false},
-            {"--enable-q-graph",          "",   "Enable quotient graph datastructure (true/false).",                                  "false",                    "", false},
-            {"--enable-block-conn",       "",   "Enable block connectivity datastructure (true/false).",                              "false",                    "", false},
+            {"--enable-q-graph",          "",   "Ignored: the quotient graph datastructure was removed.",                                  "false",                    "", false},
+            {"--enable-block-conn",       "",   "Ignored: the block connectivity datastructure was removed.",                              "false",                    "", false},
             // SCLP overrides
             {"--sclp-max-rounds",         "",   "SCLP: maximum number of label propagation rounds.",                                 "5",                   "", false},
             {"--sclp-min-threshold",      "",   "SCLP: minimum fraction of moved vertices to continue.",                             "0.05",                "", false},
@@ -244,10 +244,10 @@ namespace HeiProMap {
             {"--gpa-two-hop-threshold",   "",   "GPA: matching fraction below which two-hop fallbacks activate.",                    "0.75",                "", false},
             // Refinement overrides
             {"--lp-max-iteration",        "",   "Label propagation: maximum number of iterations.",                                  "25",                  "", false},
-            {"--simple-qg",               "",   "Enable simple quotient graph refinement (true/false).",                             "true",                "", false},
-            {"--simple-qg-max-iteration", "",   "Simple quotient graph: maximum number of iterations.",                              "2",                   "", false},
-            {"--simple-flow",             "",   "Enable simple flow-based refinement (true/false).",                                 "false",               "", false},
-            {"--simple-flow-max-iteration","",   "Simple flow: maximum number of global iterations.",                                 "1",                   "", false},
+            {"--simple-qg",               "",   "Enable quotient graph refinement (true/false).",                             "true",                "", false},
+            {"--simple-qg-max-iteration", "",   "quotient graph: maximum number of iterations.",                              "2",                   "", false},
+            {"--simple-flow",             "",   "Enable flow-based refinement (true/false).",                                 "false",               "", false},
+            {"--simple-flow-max-iteration","",   "flow: maximum number of global iterations.",                                 "1",                   "", false},
         };
 
         // =====================================================================
@@ -301,7 +301,7 @@ namespace HeiProMap {
 
         // refinement
         LabelPropagationRefinerConfiguration deep_label_propagation_refinement_config = LabelPropagationRefinerConfiguration("Deep Label Propagation Refinement");
-        QuotientGraphRefinerConfiguration deep_qg_refinement_config = QuotientGraphRefinerConfiguration("Deep Simple QG Refinement");
+        QuotientGraphRefinerConfiguration deep_qg_refinement_config = QuotientGraphRefinerConfiguration("Deep QG Refinement");
         FlowBasedRefinerConfiguration deep_flow_refinement_config = FlowBasedRefinerConfiguration("Deep Simple Flow Based Refinement");
 
         // datastructure flags

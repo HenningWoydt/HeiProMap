@@ -101,7 +101,7 @@ namespace HeiProMap {
                 bool improved = false;
                 std::shuffle(vertices.begin(), vertices.end(), random_engine.generator);
 
-                // Phase 1: Simple Label Propagation (Single Moves)
+                // Phase 1: Label Propagation (Single Moves)
                 for (vertex_t u: vertices) {
                     partition_t u_id = p_manager[u];
                     const weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);
