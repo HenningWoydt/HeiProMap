@@ -289,12 +289,11 @@ namespace HeiProMap {
             {"--use-parallel-contraction", "", "Use parallel contraction (true/false).", "", "", false},
             {"--flow-pierce-steps", "", "Flow refinement: imbalanced min cuts with positive gain are repaired by locking boundary vertices of the overweight side to the other terminal and re-solving, at most this many times (0 = off).", "0", "", false},
             {"--flow-pierce-beam", "", "Flow refinement piercing: alternatives expanded per search node.", "2", "", false},
-            {"--simple-skip-clean-pairs", "", "Flow refinement: skip block pairs whose boundary region did not change since their last failed attempt (true/false).", "false", "", false},
-            {"--simple-accept-zero-gain", "", "Flow refinement applies zero-gain cuts (true/false).", "true", "", false},
+            {"--skip-clean-pairs", "", "Flow refinement: skip block pairs whose boundary region did not change since their last failed attempt (true/false).", "false", "", false},
+            {"--accept-zero-gain", "", "Flow refinement applies zero-gain cuts (true/false).", "true", "", false},
             {"--jet-refinement", "", "Jet label propagation (port of GPU-HeiPa) instead of the label propagation (true/false).", "false", "", false},
             {"--jet-replace-qg", "", "With --jet-refinement: also skip the quotient graph refinement (true/false).", "false", "", false},
             {"--force-parallel-suite", "", "Always use the parallel suite (parallel LP, parallel contraction), even with 1 thread (true/false). It is enabled automatically when threads > 1.", "false", "", false},
-            {"--simple-refinement", "", "Ignored: the simple refiners are the only refiners (the option is kept so that old command lines still work).", "", "", false},
 
             // Coarsening options
             {"--coarsening", "", "Coarsening algorithm (global-paths, size-constrained-lp, heavy-edge, suitor, local-max, gpu-heipa).", "", "", false},
@@ -401,8 +400,8 @@ namespace HeiProMap {
         bool parallel_suite = false;
         bool jet_refinement = false;
         bool jet_replace_qg = false;
-        bool simple_accept_zero_gain = true;
-        bool simple_skip_clean_pairs = false;
+        bool accept_zero_gain = true;
+        bool skip_clean_pairs = false;
         u64 qg_coarse_iterations = 0; // quotient graph refinement: iterations on levels with few vertices per block (0 = off)
         f64 qg_coarse_n_per_block = 0.0;
         u64 flow_pierce_steps = 0;
@@ -551,13 +550,13 @@ namespace HeiProMap {
             }
             if (is_set("--flow-pierce-beam")) { flow_pierce_beam = std::stoull(get("--flow-pierce-beam")); }
             if (is_set("--flow-pierce-steps")) { flow_pierce_steps = std::stoull(get("--flow-pierce-steps")); }
-            if (is_set("--simple-skip-clean-pairs")) {
-                const std::string val = get("--simple-skip-clean-pairs");
-                simple_skip_clean_pairs = (val == "true" || val == "1" || val == "yes");
+            if (is_set("--skip-clean-pairs")) {
+                const std::string val = get("--skip-clean-pairs");
+                skip_clean_pairs = (val == "true" || val == "1" || val == "yes");
             }
-            if (is_set("--simple-accept-zero-gain")) {
-                const std::string val = get("--simple-accept-zero-gain");
-                simple_accept_zero_gain = (val == "true" || val == "1" || val == "yes");
+            if (is_set("--accept-zero-gain")) {
+                const std::string val = get("--accept-zero-gain");
+                accept_zero_gain = (val == "true" || val == "1" || val == "yes");
             }
 
             if (!is_set("--config")) {
@@ -1171,8 +1170,8 @@ namespace HeiProMap {
 
         FlowBasedRefinerConfiguration get_flow_based_refiner_config() const {
             FlowBasedRefinerConfiguration c = to_refiner_config(flow_based_refinement_config);
-            c.accept_zero_gain = simple_accept_zero_gain;
-            c.skip_clean_pairs = simple_skip_clean_pairs;
+            c.accept_zero_gain = accept_zero_gain;
+            c.skip_clean_pairs = skip_clean_pairs;
             c.pierce_steps = flow_pierce_steps;
             c.pierce_beam = flow_pierce_beam;
             return c;

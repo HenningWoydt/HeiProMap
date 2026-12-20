@@ -244,10 +244,10 @@ namespace HeiProMap {
             {"--gpa-two-hop-threshold",   "",   "GPA: matching fraction below which two-hop fallbacks activate.",                    "0.75",                "", false},
             // Refinement overrides
             {"--lp-max-iteration",        "",   "Label propagation: maximum number of iterations.",                                  "25",                  "", false},
-            {"--simple-qg",               "",   "Enable quotient graph refinement (true/false).",                             "true",                "", false},
-            {"--simple-qg-max-iteration", "",   "quotient graph: maximum number of iterations.",                              "2",                   "", false},
-            {"--simple-flow",             "",   "Enable flow-based refinement (true/false).",                                 "false",               "", false},
-            {"--simple-flow-max-iteration","",   "flow: maximum number of global iterations.",                                 "1",                   "", false},
+            {"--qg",               "",   "Enable quotient graph refinement (true/false).",                             "true",                "", false},
+            {"--qg-max-iteration", "",   "quotient graph: maximum number of iterations.",                              "2",                   "", false},
+            {"--flow",             "",   "Enable flow-based refinement (true/false).",                                 "false",               "", false},
+            {"--flow-max-iteration","",   "flow: maximum number of global iterations.",                                 "1",                   "", false},
         };
 
         // =====================================================================
@@ -475,19 +475,19 @@ namespace HeiProMap {
             if (is_set("--lp-max-iteration")) {
                 deep_label_propagation_refinement_config.max_iteration = std::stoull(get("--lp-max-iteration"));
             }
-            if (is_set("--simple-qg")) {
-                std::string val = get("--simple-qg");
+            if (is_set("--qg")) {
+                std::string val = get("--qg");
                 deep_qg_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
             }
-            if (is_set("--simple-qg-max-iteration")) {
-                deep_qg_refinement_config.max_iteration = std::stoull(get("--simple-qg-max-iteration"));
+            if (is_set("--qg-max-iteration")) {
+                deep_qg_refinement_config.max_iteration = std::stoull(get("--qg-max-iteration"));
             }
-            if (is_set("--simple-flow")) {
-                std::string val = get("--simple-flow");
+            if (is_set("--flow")) {
+                std::string val = get("--flow");
                 deep_flow_refinement_config.enabled = (val == "true" || val == "1" || val == "yes");
             }
-            if (is_set("--simple-flow-max-iteration")) {
-                deep_flow_refinement_config.max_global_iteration = std::stoull(get("--simple-flow-max-iteration"));
+            if (is_set("--flow-max-iteration")) {
+                deep_flow_refinement_config.max_global_iteration = std::stoull(get("--flow-max-iteration"));
             }
         }
 
