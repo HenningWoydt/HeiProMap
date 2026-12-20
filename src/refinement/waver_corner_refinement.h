@@ -1,10 +1,10 @@
-// Corner refinement (Waver). Run once on the finished mapping of the input graph. Single vertices move, or swap with
-// an adjacent vertex of a full PE, between neighboring PEs when that lowers sum(engine load^power) over the PEs (the
-// busiest count most). The load of a PE is the engine cost model: a cost per message (neighbor PE), per cut edge and per
-// internal edge. The number of neighbors enters smoothly, as sum over neighbors of 1 - exp(-w / tau) for a cut weight w,
-// so every vertex moved out of a small contact lowers the objective a little and a corner contact of a few edges, which
-// costs a whole message on two engines, shrinks until it is gone. Unit of work: single vertices (all weights 1, PE limit
-// lmax). Options: --corner-rounds, --corner-power, --corner-tau, --corner-top, --corner-swaps.
+// Corner refinement (Waver). Run once on the finished mapping of the input graph. Single vertices move between
+// neighboring PEs when that lowers sum(engine load^power) over the PEs (the busiest count most). The load of a PE is
+// the engine cost model: a cost per message (neighbor PE), per cut edge and per internal edge. The number of neighbors
+// enters smoothly, as sum over neighbors of 1 - exp(-w / tau) for a cut weight w, so every vertex moved out of a small
+// contact lowers the objective a little and a corner contact of a few edges, which costs a whole message on two
+// engines, shrinks until it is gone. Unit of work: single vertices (all weights 1, PE limit lmax). Options:
+// --corner-rounds, --corner-power, --corner-tau, --corner-top.
 
 #ifndef HEIPROMAP_WAVER_CORNER_REFINEMENT_H
 #define HEIPROMAP_WAVER_CORNER_REFINEMENT_H
@@ -33,22 +33,17 @@ namespace HeiProMap {
         f64 top_fraction = 1.0; // the share of PEs, busiest first, whose vertices are tried in a round
         const std::vector<f64> *weights = nullptr; // per PE: weight of its load in the objective (null: 1 for all), e.g. how
                                                   // often the PE is on the critical chain of a schedule
-        u64 swap_tries = 4;     // neighbors in the target block a vertex may be swapped with if the block is full
-        f64 swap_top = 1.0;     // a swap into a full block is only tried for the share of (vertex, block) pairs whose single
-                                // move raises the objective least (1: all); the cutoff is sampled at the start of a round
         f64 gain_cutoff_fraction = 0.0;  // 0.0: replay 100% of speculative moves for best makespan/hop_vol
         u64 threads = 1;
         bool verbose = false;
     };
 
-    // A move of corner refinement: vertex u from PE from_pe to PE to_pe (or, if is_swap, exchanged with vertex v of
-    // to_pe), and its objective delta (< 0 is an improvement).
+    // A move of corner refinement: vertex u from PE from_pe to PE to_pe, and its objective delta (< 0 is an
+    // improvement).
     struct WaverCornerCandidate {
-        bool is_swap = false;
         vertex_t u = 0;
         partition_t from_pe = 0;
         partition_t to_pe = 0;
-        vertex_t v = 0; // swap vertex if is_swap == true
         f64 delta = 0.0; // objective delta (< 0 is improvement)
     };
 
@@ -85,8 +80,7 @@ namespace HeiProMap {
     // number of neighbors enters smoothly, as sum over neighbors of 1 - exp(-w / tau) with w the cut weight to that
     // neighbor, so that every vertex moved out of a small contact lowers the objective a little; a contact of a few
     // edges at a corner, which costs a whole message, shrinks until it is gone. The objective is the sum of the loads
-    // to a power. A move into a PE without room is a swap with a vertex of that PE that is adjacent to it. Works on the
-    // finest graph (one vertex per row), where all vertex weights are 1 and the PE limits are known.
+    // to a power. Works on the finest graph (one vertex per row), where all vertex weights are 1 and the PE limits are known.
     class WaverCornerRefinement {
     public:
         // part: the PE of every vertex (changed in place). lmax: weight limit of a PE.
@@ -384,7 +378,7 @@ namespace HeiProMap {
                             if (bw[c] + uw <= lmax && bw[a] - uw > 0) {
                                 const f64 delta = eval_move_fn(u, a, c, sc);
                                 if (delta < -cfg.min_gain * before_round) {
-                                    sc.candidates.push_back(WaverCornerCandidate{false, u, a, c, 0, delta});
+                                    sc.candidates.push_back(WaverCornerCandidate{u, a, c, delta});
                                     break;
                                 }
                                 continue;
@@ -425,33 +419,14 @@ namespace HeiProMap {
                         }
                         remaining_theoretical_gain -= -cand.delta;
 
-                        if (cand.is_swap) {
-                            // Check validity for swap: u in from_pe, v in to_pe
-                            if (part[cand.u] != cand.from_pe || part[cand.v] != cand.to_pe) {
-                                continue;
-                            }
-                            const weight_t uw = g.v_weight(cand.u);
-                            const weight_t vw = g.v_weight(cand.v);
-                            if (bw[cand.from_pe] - uw + vw > lmax || bw[cand.to_pe] - vw + uw > lmax ||
-                                bw[cand.from_pe] - uw + vw <= 0 || bw[cand.to_pe] - vw + uw <= 0) {
-                                continue;
-                            }
-                            // Execute swap
-                            const f64 d1 = do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
-                            const f64 d2 = do_move(cand.v, cand.to_pe, cand.from_pe, sc_commit);
-                            round_delta += d1 + d2;
+                        if (part[cand.u] != cand.from_pe) continue;
+                        const weight_t uw = g.v_weight(cand.u);
+                        if (bw[cand.to_pe] + uw > lmax || bw[cand.from_pe] - uw <= 0) continue;
+                        // Check that move is still beneficial
+                        const f64 actual_delta = eval_move_fn(cand.u, cand.from_pe, cand.to_pe, sc_commit);
+                        if (actual_delta < -cfg.min_gain * before_round) {
+                            round_delta += do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
                             ++round_moves;
-                        } else {
-                            // Single vertex move
-                            if (part[cand.u] != cand.from_pe) continue;
-                            const weight_t uw = g.v_weight(cand.u);
-                            if (bw[cand.to_pe] + uw > lmax || bw[cand.from_pe] - uw <= 0) continue;
-                            // Check that move is still beneficial
-                            const f64 actual_delta = eval_move_fn(cand.u, cand.from_pe, cand.to_pe, sc_commit);
-                            if (actual_delta < -cfg.min_gain * before_round) {
-                                round_delta += do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
-                                ++round_moves;
-                            }
                         }
                     }
                 }
