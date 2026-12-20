@@ -82,94 +82,242 @@ namespace HeiProMap {
     // edges at a corner, which costs a whole message, shrinks until it is gone. The objective is the sum of the loads
     // to a power. Works on the finest graph (one vertex per row), where all vertex weights are 1 and the PE limits are known.
     class WaverCornerRefinement {
+        const CSRGraph &g;
+        std::vector<partition_t> &part;
+        const u32 K;
+        const weight_t lmax;
+        const WaverCornerRefinementConfiguration &cfg;
+        const int n_threads;
+
+        // per PE: weight, internal edge weight, cut edge weight, smooth message sum, load, and the PEs it has cut edges to
+        // with the cut weight
+        std::vector<weight_t> bw;
+        std::vector<f64> internal, cutw, msgsum, load;
+        std::vector<std::vector<u32>> adj;
+        std::vector<std::vector<s64>> adjw;
+        std::vector<f64> smooth_table;
+
+        AlignedArray<size_t> member_offsets;
+        AlignedArray<vertex_t> member_verts;
+        std::vector<WaverCornerScratch> t_scratch;
+
     public:
         // part: the PE of every vertex (changed in place). lmax: weight limit of a PE.
         static u64 refine(const CSRGraph &g, std::vector<partition_t> &part, const u32 K, const weight_t lmax,
                           const WaverCornerRefinementConfiguration &cfg) {
-            const int n_threads = std::max(1, static_cast<int>(cfg.threads));
-            return refine_parallel(g, part, K, lmax, cfg, n_threads);
+            WaverCornerRefinement refinement(g, part, K, lmax, cfg);
+            return refinement.run();
         }
 
     private:
-        static u64 refine_parallel(const CSRGraph &g, std::vector<partition_t> &part, const u32 K, const weight_t lmax,
-                                   const WaverCornerRefinementConfiguration &cfg, const int n_threads) {
-            std::vector<weight_t> bw(K, 0);
-            std::vector<f64> internal(K, 0.0), cutw(K, 0.0), msgsum(K, 0.0), load(K, 0.0);
-            std::vector<std::vector<u32>> adj(K);
-            std::vector<std::vector<s64>> adjw(K);
-            std::vector<f64> smooth_table(4096);
+        WaverCornerRefinement(const CSRGraph &t_g, std::vector<partition_t> &t_part, const u32 t_K,
+                              const weight_t t_lmax, const WaverCornerRefinementConfiguration &t_cfg)
+            : g(t_g), part(t_part), K(t_K), lmax(t_lmax), cfg(t_cfg),
+              n_threads(std::max(1, static_cast<int>(t_cfg.threads))), bw(t_K, 0), internal(t_K, 0.0),
+              cutw(t_K, 0.0), msgsum(t_K, 0.0), load(t_K, 0.0), adj(t_K), adjw(t_K), smooth_table(4096),
+              t_scratch(n_threads) {
             for (size_t w = 1; w < smooth_table.size(); ++w) {
                 smooth_table[w] = 1.0 - std::exp(-static_cast<f64>(w) / cfg.tau);
             }
-            const auto smooth_fn = [&](const s64 w) -> f64 {
-                if (w <= 0) return 0.0;
-                if (w < static_cast<s64>(smooth_table.size())) return smooth_table[static_cast<size_t>(w)];
-                return 1.0 - std::exp(-static_cast<f64>(w) / cfg.tau);
-            };
-            const auto powl_fn = [&](const f64 x) -> f64 {
-                if (cfg.power == 6.0) {
-                    const f64 x2 = x * x;
-                    return x2 * x2 * x2;
-                }
-                if (cfg.power == 4.0) {
-                    const f64 x2 = x * x;
-                    return x2 * x2;
-                }
-                return std::pow(x, cfg.power);
-            };
-            const auto compute_load_fn = [&](const u32 p) -> f64 {
-                return cfg.message * msgsum[p] + cfg.cut_edge * cutw[p] + cfg.internal_edge * internal[p];
-            };
-            const auto omega_fn = [&](const u32 p) -> f64 {
-                return cfg.weights ? (*cfg.weights)[p] : 1.0;
-            };
-
-            AlignedArray<size_t> member_offsets;
             member_offsets.initialize(K + 1);
-            AlignedArray<vertex_t> member_verts;
             member_verts.initialize(g.n);
+        }
 
-            auto build_member_csr = [&]() {
-                std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &lc = thread_counts[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        lc[part[u]]++;
+        // 1 - exp(-w / tau): the smooth cost of a contact of w cut edges (0 for none), from a table for small w.
+        f64 smooth(const s64 w) const {
+            if (w <= 0) return 0.0;
+            if (w < static_cast<s64>(smooth_table.size())) return smooth_table[static_cast<size_t>(w)];
+            return 1.0 - std::exp(-static_cast<f64>(w) / cfg.tau);
+        }
+
+        // x to the configured power (exact products for 4 and 6).
+        f64 load_power(const f64 x) const {
+            if (cfg.power == 6.0) {
+                const f64 x2 = x * x;
+                return x2 * x2 * x2;
+            }
+            if (cfg.power == 4.0) {
+                const f64 x2 = x * x;
+                return x2 * x2;
+            }
+            return std::pow(x, cfg.power);
+        }
+
+        // The engine load of PE p: messages, cut edges and internal edges by their costs.
+        f64 compute_load(const u32 p) const {
+            return cfg.message * msgsum[p] + cfg.cut_edge * cutw[p] + cfg.internal_edge * internal[p];
+        }
+
+        // The weight of the load of PE p in the objective.
+        f64 omega(const u32 p) const {
+            return cfg.weights ? (*cfg.weights)[p] : 1.0;
+        }
+
+        // The vertices of every PE p as member_verts[member_offsets[p] .. member_offsets[p + 1]) (in parallel, by
+        // per-thread counts).
+        void build_member_csr() {
+            std::vector<std::vector<u32>> thread_counts(n_threads, std::vector<u32>(K, 0));
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &lc = thread_counts[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    lc[part[u]]++;
+                }
+            }
+            size_t prefix = 0;
+            for (u32 p = 0; p < K; ++p) {
+                member_offsets[p] = prefix;
+                u32 tot = 0;
+                for (int t = 0; t < n_threads; ++t) {
+                    const u32 c = thread_counts[t][p];
+                    thread_counts[t][p] = static_cast<u32>(prefix + tot);
+                    tot += c;
+                }
+                prefix += tot;
+            }
+            member_offsets[K] = prefix;
+
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const int tid = omp_get_thread_num();
+                auto &offsets = thread_counts[tid];
+                #pragma omp for schedule(static)
+                for (vertex_t u = 0; u < g.n; ++u) {
+                    const partition_t p = part[u];
+                    member_verts[offsets[p]++] = u;
+                }
+            }
+        }
+
+        // Changes the cut weight between PEs a and b by delta: their adjacency lists and the smooth message sums; a and b
+        // are appended to touched.
+        inline __attribute__((always_inline)) void change_pair(const u32 a, const u32 b, const s64 delta,
+                                                               std::vector<u32> &touched) {
+            const auto ia = std::find(adj[a].begin(), adj[a].end(), b) - adj[a].begin();
+            s64 old_w = 0;
+            if (ia < static_cast<std::ptrdiff_t>(adj[a].size())) {
+                old_w = adjw[a][ia];
+            }
+            const s64 new_w = old_w + delta;
+            const f64 diff = smooth(new_w) - smooth(old_w);
+            if (old_w <= 0 && new_w > 0) {
+                adj[a].push_back(b);
+                adjw[a].push_back(new_w);
+                adj[b].push_back(a);
+                adjw[b].push_back(new_w);
+            } else {
+                const auto ib = std::find(adj[b].begin(), adj[b].end(), a) - adj[b].begin();
+                if (new_w <= 0) {
+                    adj[a][ia] = adj[a].back(); adj[a].pop_back();
+                    adjw[a][ia] = adjw[a].back(); adjw[a].pop_back();
+                    if (ib < static_cast<std::ptrdiff_t>(adj[b].size())) {
+                        adj[b][ib] = adj[b].back(); adj[b].pop_back();
+                        adjw[b][ib] = adjw[b].back(); adjw[b].pop_back();
+                    }
+                } else {
+                    adjw[a][ia] = new_w;
+                    if (ib < static_cast<std::ptrdiff_t>(adj[b].size())) {
+                        adjw[b][ib] = new_w;
                     }
                 }
-                size_t prefix = 0;
-                for (u32 p = 0; p < K; ++p) {
-                    member_offsets[p] = prefix;
-                    u32 tot = 0;
-                    for (int t = 0; t < n_threads; ++t) {
-                        const u32 c = thread_counts[t][p];
-                        thread_counts[t][p] = static_cast<u32>(prefix + tot);
-                        tot += c;
-                    }
-                    prefix += tot;
-                }
-                member_offsets[K] = prefix;
+            }
+            msgsum[a] += diff;
+            msgsum[b] += diff;
+            touched.push_back(a);
+            touched.push_back(b);
+        }
 
-                #pragma omp parallel num_threads(n_threads)
-                {
-                    const int tid = omp_get_thread_num();
-                    auto &offsets = thread_counts[tid];
-                    #pragma omp for schedule(static)
-                    for (vertex_t u = 0; u < g.n; ++u) {
-                        const partition_t p = part[u];
-                        member_verts[offsets[p]++] = u;
-                    }
-                }
-            };
+        // The objective delta if vertex u moves from PE a to PE c (nothing is changed).
+        inline __attribute__((always_inline)) f64 eval_move(const vertex_t u, const partition_t a, const partition_t c,
+                                                            WaverCornerScratch &sc) const {
+            sc.blocks.clear();
+            f64 deg = 0.0;
+            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                const partition_t d = part[g.edges_v[j]];
+                if (sc.counts[d] == 0) { sc.blocks.push_back(d); }
+                sc.counts[d] += static_cast<s64>(g.edge_w(j));
+                deg += static_cast<f64>(g.edge_w(j));
+            }
+            const f64 to_a = static_cast<f64>(sc.counts[a]), to_c = static_cast<f64>(sc.counts[c]);
+            for (size_t i = 0; i < adj[a].size(); ++i) { sc.wa[adj[a][i]] = adjw[a][i]; }
+            for (size_t i = 0; i < adj[c].size(); ++i) { sc.wc[adj[c][i]] = adjw[c][i]; }
+            f64 dmsg_a = 0.0, dmsg_c = 0.0;
+            for (const partition_t d: sc.blocks) {
+                if (d == a || d == c) { continue; }
+                const f64 da = smooth(sc.wa[d] - sc.counts[d]) - smooth(sc.wa[d]);
+                const f64 dc = smooth(sc.wc[d] + sc.counts[d]) - smooth(sc.wc[d]);
+                dmsg_a += da;
+                dmsg_c += dc;
+                sc.dmsg[d] = da + dc;
+            }
+            const s64 net_ac = sc.counts[a] - sc.counts[c];
+            if (net_ac != 0) {
+                const f64 dac = smooth(sc.wa[c] + net_ac) - smooth(sc.wa[c]);
+                dmsg_a += dac;
+                dmsg_c += dac;
+            }
+            f64 delta = 0.0;
+            for (const partition_t d: sc.blocks) {
+                if (d == a || d == c) { continue; }
+                const f64 nl = cfg.message * (msgsum[d] + sc.dmsg[d]) + cfg.cut_edge * cutw[d] + cfg.internal_edge * internal[d];
+                delta += omega(d) * (load_power(nl) - load_power(load[d]));
+                sc.dmsg[d] = 0.0;
+            }
+            const f64 la = cfg.message * (msgsum[a] + dmsg_a) + cfg.cut_edge * (cutw[a] - (deg - to_a) + to_a)
+                           + cfg.internal_edge * (internal[a] - to_a);
+            const f64 lc = cfg.message * (msgsum[c] + dmsg_c) + cfg.cut_edge * (cutw[c] + (deg - to_c) - to_c)
+                           + cfg.internal_edge * (internal[c] + to_c);
+            delta += omega(a) * (load_power(la) - load_power(load[a])) + omega(c) * (load_power(lc) - load_power(load[c]));
+            for (size_t i = 0; i < adj[a].size(); ++i) { sc.wa[adj[a][i]] = 0; }
+            for (size_t i = 0; i < adj[c].size(); ++i) { sc.wc[adj[c][i]] = 0; }
+            for (const partition_t d: sc.blocks) { sc.counts[d] = 0; }
+            return delta;
+        }
 
+        // Moves vertex u from PE a to PE c and updates the PE statistics; returns the objective delta.
+        f64 do_move(const vertex_t u, const partition_t a, const partition_t c, WaverCornerScratch &sc) {
+            sc.blocks.clear();
+            f64 deg = 0.0;
+            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                const partition_t d = part[g.edges_v[j]];
+                if (sc.counts[d] == 0) { sc.blocks.push_back(d); }
+                sc.counts[d] += static_cast<s64>(g.edge_w(j));
+                deg += static_cast<f64>(g.edge_w(j));
+            }
+            const f64 to_a = static_cast<f64>(sc.counts[a]), to_c = static_cast<f64>(sc.counts[c]);
+            sc.touched.clear();
+            for (const partition_t d: sc.blocks) {
+                if (d != a) { change_pair(a, d, -sc.counts[d], sc.touched); }
+                if (d != c) { change_pair(c, d, sc.counts[d], sc.touched); }
+            }
+            cutw[a] += -(deg - to_a) + to_a;
+            cutw[c] += (deg - to_c) - to_c;
+            internal[a] -= to_a;
+            internal[c] += to_c;
+            sc.touched.push_back(a);
+            sc.touched.push_back(c);
+            for (const partition_t d: sc.blocks) { sc.counts[d] = 0; }
+            bw[a] -= g.v_weight(u);
+            bw[c] += g.v_weight(u);
+            part[u] = c;
+            std::sort(sc.touched.begin(), sc.touched.end());
+            sc.touched.erase(std::unique(sc.touched.begin(), sc.touched.end()), sc.touched.end());
+            f64 delta_obj = 0.0;
+            for (const u32 p: sc.touched) {
+                const f64 old_load = load[p];
+                load[p] = compute_load(p);
+                delta_obj += omega(p) * (load_power(load[p]) - load_power(old_load));
+            }
+            return delta_obj;
+        }
+
+        u64 run() {
             // Build CSR of vertices per block first, then compute all block stats + adj/adjw in parallel
             // (eliminates 9 std::unordered_map<u64, s64>s and serial merging).
             build_member_csr();
 
-            std::vector<WaverCornerScratch> t_scratch(n_threads);
             for (int t = 0; t < n_threads; ++t) {
                 t_scratch[t].counts.assign(K, 0);
                 t_scratch[t].wa.assign(K, 0);
@@ -214,130 +362,14 @@ namespace HeiProMap {
                     sc.counts[b] = 0;
                     adj[a].push_back(static_cast<u32>(b));
                     adjw[a].push_back(w);
-                    loc_msg += smooth_fn(w);
+                    loc_msg += smooth(w);
                 }
                 msgsum[a] = loc_msg;
-                load[a] = compute_load_fn(a);
-                block_objective[a] = omega_fn(a) * powl_fn(load[a]);
+                load[a] = compute_load(a);
+                block_objective[a] = omega(a) * load_power(load[a]);
             }
             f64 current_objective = 0.0;
             for (u32 a = 0; a < K; ++a) { current_objective += block_objective[a]; }
-
-            const auto change_pair = [&](const u32 a, const u32 b, const s64 delta, std::vector<u32> &touched) {
-                const auto ia = std::find(adj[a].begin(), adj[a].end(), b) - adj[a].begin();
-                s64 old_w = 0;
-                if (ia < static_cast<std::ptrdiff_t>(adj[a].size())) {
-                    old_w = adjw[a][ia];
-                }
-                const s64 new_w = old_w + delta;
-                const f64 diff = smooth_fn(new_w) - smooth_fn(old_w);
-                if (old_w <= 0 && new_w > 0) {
-                    adj[a].push_back(b);
-                    adjw[a].push_back(new_w);
-                    adj[b].push_back(a);
-                    adjw[b].push_back(new_w);
-                } else {
-                    const auto ib = std::find(adj[b].begin(), adj[b].end(), a) - adj[b].begin();
-                    if (new_w <= 0) {
-                        adj[a][ia] = adj[a].back(); adj[a].pop_back();
-                        adjw[a][ia] = adjw[a].back(); adjw[a].pop_back();
-                        if (ib < static_cast<std::ptrdiff_t>(adj[b].size())) {
-                            adj[b][ib] = adj[b].back(); adj[b].pop_back();
-                            adjw[b][ib] = adjw[b].back(); adjw[b].pop_back();
-                        }
-                    } else {
-                        adjw[a][ia] = new_w;
-                        if (ib < static_cast<std::ptrdiff_t>(adj[b].size())) {
-                            adjw[b][ib] = new_w;
-                        }
-                    }
-                }
-                msgsum[a] += diff;
-                msgsum[b] += diff;
-                touched.push_back(a);
-                touched.push_back(b);
-            };
-
-            const auto eval_move_fn = [&](const vertex_t u, const partition_t a, const partition_t c, WaverCornerScratch &sc) -> f64 {
-                sc.blocks.clear();
-                f64 deg = 0.0;
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const partition_t d = part[g.edges_v[j]];
-                    if (sc.counts[d] == 0) { sc.blocks.push_back(d); }
-                    sc.counts[d] += static_cast<s64>(g.edge_w(j));
-                    deg += static_cast<f64>(g.edge_w(j));
-                }
-                const f64 to_a = static_cast<f64>(sc.counts[a]), to_c = static_cast<f64>(sc.counts[c]);
-                for (size_t i = 0; i < adj[a].size(); ++i) { sc.wa[adj[a][i]] = adjw[a][i]; }
-                for (size_t i = 0; i < adj[c].size(); ++i) { sc.wc[adj[c][i]] = adjw[c][i]; }
-                f64 dmsg_a = 0.0, dmsg_c = 0.0;
-                for (const partition_t d: sc.blocks) {
-                    if (d == a || d == c) { continue; }
-                    const f64 da = smooth_fn(sc.wa[d] - sc.counts[d]) - smooth_fn(sc.wa[d]);
-                    const f64 dc = smooth_fn(sc.wc[d] + sc.counts[d]) - smooth_fn(sc.wc[d]);
-                    dmsg_a += da;
-                    dmsg_c += dc;
-                    sc.dmsg[d] = da + dc;
-                }
-                const s64 net_ac = sc.counts[a] - sc.counts[c];
-                if (net_ac != 0) {
-                    const f64 dac = smooth_fn(sc.wa[c] + net_ac) - smooth_fn(sc.wa[c]);
-                    dmsg_a += dac;
-                    dmsg_c += dac;
-                }
-                f64 delta = 0.0;
-                for (const partition_t d: sc.blocks) {
-                    if (d == a || d == c) { continue; }
-                    const f64 nl = cfg.message * (msgsum[d] + sc.dmsg[d]) + cfg.cut_edge * cutw[d] + cfg.internal_edge * internal[d];
-                    delta += omega_fn(d) * (powl_fn(nl) - powl_fn(load[d]));
-                    sc.dmsg[d] = 0.0;
-                }
-                const f64 la = cfg.message * (msgsum[a] + dmsg_a) + cfg.cut_edge * (cutw[a] - (deg - to_a) + to_a)
-                               + cfg.internal_edge * (internal[a] - to_a);
-                const f64 lc = cfg.message * (msgsum[c] + dmsg_c) + cfg.cut_edge * (cutw[c] + (deg - to_c) - to_c)
-                               + cfg.internal_edge * (internal[c] + to_c);
-                delta += omega_fn(a) * (powl_fn(la) - powl_fn(load[a])) + omega_fn(c) * (powl_fn(lc) - powl_fn(load[c]));
-                for (size_t i = 0; i < adj[a].size(); ++i) { sc.wa[adj[a][i]] = 0; }
-                for (size_t i = 0; i < adj[c].size(); ++i) { sc.wc[adj[c][i]] = 0; }
-                for (const partition_t d: sc.blocks) { sc.counts[d] = 0; }
-                return delta;
-            };
-
-            const auto do_move = [&](const vertex_t u, const partition_t a, const partition_t c, WaverCornerScratch &sc) -> f64 {
-                sc.blocks.clear();
-                f64 deg = 0.0;
-                for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                    const partition_t d = part[g.edges_v[j]];
-                    if (sc.counts[d] == 0) { sc.blocks.push_back(d); }
-                    sc.counts[d] += static_cast<s64>(g.edge_w(j));
-                    deg += static_cast<f64>(g.edge_w(j));
-                }
-                const f64 to_a = static_cast<f64>(sc.counts[a]), to_c = static_cast<f64>(sc.counts[c]);
-                sc.touched.clear();
-                for (const partition_t d: sc.blocks) {
-                    if (d != a) { change_pair(a, d, -sc.counts[d], sc.touched); }
-                    if (d != c) { change_pair(c, d, sc.counts[d], sc.touched); }
-                }
-                cutw[a] += -(deg - to_a) + to_a;
-                cutw[c] += (deg - to_c) - to_c;
-                internal[a] -= to_a;
-                internal[c] += to_c;
-                sc.touched.push_back(a);
-                sc.touched.push_back(c);
-                for (const partition_t d: sc.blocks) { sc.counts[d] = 0; }
-                bw[a] -= g.v_weight(u);
-                bw[c] += g.v_weight(u);
-                part[u] = c;
-                std::sort(sc.touched.begin(), sc.touched.end());
-                sc.touched.erase(std::unique(sc.touched.begin(), sc.touched.end()), sc.touched.end());
-                f64 delta_obj = 0.0;
-                for (const u32 p: sc.touched) {
-                    const f64 old_load = load[p];
-                    load[p] = compute_load_fn(p);
-                    delta_obj += omega_fn(p) * (powl_fn(load[p]) - powl_fn(old_load));
-                }
-                return delta_obj;
-            };
 
             u64 total_moves = 0;
             for (u64 round = 0; round < cfg.max_rounds; ++round) {
@@ -376,7 +408,7 @@ namespace HeiProMap {
                         for (const partition_t c: sc.targets) {
                             const weight_t uw = g.v_weight(u);
                             if (bw[c] + uw <= lmax && bw[a] - uw > 0) {
-                                const f64 delta = eval_move_fn(u, a, c, sc);
+                                const f64 delta = eval_move(u, a, c, sc);
                                 if (delta < -cfg.min_gain * before_round) {
                                     sc.candidates.push_back(WaverCornerCandidate{u, a, c, delta});
                                     break;
@@ -423,7 +455,7 @@ namespace HeiProMap {
                         const weight_t uw = g.v_weight(cand.u);
                         if (bw[cand.to_pe] + uw > lmax || bw[cand.from_pe] - uw <= 0) continue;
                         // Check that move is still beneficial
-                        const f64 actual_delta = eval_move_fn(cand.u, cand.from_pe, cand.to_pe, sc_commit);
+                        const f64 actual_delta = eval_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
                         if (actual_delta < -cfg.min_gain * before_round) {
                             round_delta += do_move(cand.u, cand.from_pe, cand.to_pe, sc_commit);
                             ++round_moves;
