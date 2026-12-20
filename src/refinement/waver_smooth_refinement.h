@@ -565,6 +565,102 @@ namespace HeiProMap {
             return delta;
         }
 
+        // Greedily applies the candidates (best first) that are still valid and touch no block moved in this round,
+        // until the remaining gain falls to the cutoff fraction; returns the number of moves.
+        u64 commit_candidates(const std::vector<WaverSmoothCandidate> &all_candidates, const u64 round) {
+            f64 total_theoretical_gain = 0.0;
+            for (const auto &cand : all_candidates) {
+                total_theoretical_gain += -cand.delta;
+            }
+            const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
+            f64 remaining_theoretical_gain = total_theoretical_gain;
+
+            const bool need_next_bnd = (round + 1 < config.max_rounds);
+            u64 round_moves = 0;
+
+            // If a or best has already been modified in this pass, skip to avoid stale load / cut clashes
+            for (const auto &cand : all_candidates) {
+                if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
+                    break;
+                }
+                remaining_theoretical_gain -= -cand.delta;
+
+                if (!candidate_valid(cand)) continue;
+                apply_move(cand);
+                ++round_moves;
+                if (need_next_bnd) {
+                    record_boundary(cand.u, cand.from, cand.to);
+                }
+            }
+            return round_moves;
+        }
+
+        // Whether both blocks of cand are untouched in this round, u is still in block from and the bounds hold.
+        bool candidate_valid(const WaverSmoothCandidate &cand) const {
+            const vertex_t u = cand.u;
+            const partition_t a = cand.from;
+            const partition_t best = cand.to;
+            const weight_t w = cand.weight;
+
+            // Fast conflict filter: both blocks must be untouched in this pass
+            if (block_touched_stamp[a] == current_block_stamp || block_touched_stamp[best] == current_block_stamp) {
+                return false;
+            }
+
+            // Validity check: bounds hold
+            if (p_manager.partition[u] != a) return false;
+            if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) return false;
+            if (p_manager.bweights[best] + w > p_manager.lmax[best]) return false;
+            return true;
+        }
+
+        // Moves u of cand from block from to block to: the cut table, the tracker and the partition, and marks both
+        // blocks as touched in this round.
+        void apply_move(const WaverSmoothCandidate &cand) {
+            const vertex_t u = cand.u;
+            const partition_t a = cand.from;
+            const partition_t best = cand.to;
+            auto &sc0 = t_sc[0];
+
+            // Read exact around counts directly from tracker.connections(u)
+            sc0.around.clear();
+            int64_t to_a = 0;
+            for (const auto &[c, cnt] : tracker.connections(u)) {
+                if (c == a) {
+                    to_a = static_cast<int64_t>(cnt);
+                } else {
+                    sc0.around.push_back({c, static_cast<int64_t>(cnt), 0, 0, 0, 0.0});
+                }
+            }
+
+            for (const auto &e: sc0.around) {
+                cut.add(WaverCutTable::pair_key(k, a, e.block), -e.count);
+            }
+            if (to_a > 0) {
+                cut.add(WaverCutTable::pair_key(k, best, a), to_a);
+            }
+            for (const auto &e: sc0.around) {
+                if (e.block != best) {
+                    cut.add(WaverCutTable::pair_key(k, best, e.block), e.count);
+                }
+            }
+
+            tracker.move(u, a, best);
+            p_manager.move_serial(u, cand.weight, a, best);
+            block_touched_stamp[a] = current_block_stamp;
+            block_touched_stamp[best] = current_block_stamp;
+        }
+
+        // Records u (now in block best) and its neighbors left in block a as boundary vertices for the next round.
+        void record_boundary(const vertex_t u, const partition_t a, const partition_t best) {
+            extra_bnd.emplace_back(best, u);
+            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
+                const vertex_t v = g.edges_v[j];
+                const partition_t pv = p_manager.partition[v];
+                if (pv == a) extra_bnd.emplace_back(a, v);
+            }
+        }
+
         void run() {
             using clock = std::chrono::steady_clock;
             f64 total_p1_ms = 0.0, total_sort_ms = 0.0, total_p2_ms = 0.0;
@@ -598,78 +694,7 @@ namespace HeiProMap {
                     total_sort_ms += elapsed_ms(t_sort_start);
 
                     const auto t_p2_start = clock::now();
-                    f64 total_theoretical_gain = 0.0;
-                    for (const auto &cand : all_candidates) {
-                        total_theoretical_gain += -cand.delta;
-                    }
-                    const f64 cutoff_threshold = total_theoretical_gain * config.gain_cutoff_fraction;
-                    f64 remaining_theoretical_gain = total_theoretical_gain;
-
-                    auto &sc0 = t_sc[0];
-                    const bool need_next_bnd = (round + 1 < config.max_rounds);
-
-                    // Pass 1: Greedily accept non-conflicting candidates
-                    // If a or best has already been modified in this pass, skip to avoid stale load / cut clashes
-                    for (const auto &cand : all_candidates) {
-                        if (config.gain_cutoff_fraction > 0.0 && remaining_theoretical_gain <= cutoff_threshold) {
-                            break;
-                        }
-                        remaining_theoretical_gain -= -cand.delta;
-
-                        const vertex_t u = cand.u;
-                        const partition_t a = cand.from;
-                        const partition_t best = cand.to;
-                        const weight_t w = cand.weight;
-
-                        // Fast conflict filter: both blocks must be untouched in this pass
-                        if (block_touched_stamp[a] == current_block_stamp || block_touched_stamp[best] == current_block_stamp) {
-                            continue;
-                        }
-
-                        // Validity check: bounds hold
-                        if (p_manager.partition[u] != a) continue;
-                        if (p_manager.n_vertices[a] <= 1 || p_manager.bweights[a] - w < p_manager.lmin[a]) continue;
-                        if (p_manager.bweights[best] + w > p_manager.lmax[best]) continue;
-
-                        // Read exact around counts directly from tracker.connections(u)
-                        sc0.around.clear();
-                        int64_t to_a = 0;
-                        for (const auto &[c, cnt] : tracker.connections(u)) {
-                            if (c == a) {
-                                to_a = static_cast<int64_t>(cnt);
-                            } else {
-                                sc0.around.push_back({c, static_cast<int64_t>(cnt), 0, 0, 0, 0.0});
-                            }
-                        }
-
-                        // Apply the move
-                        for (const auto &e: sc0.around) {
-                            cut.add(WaverCutTable::pair_key(k, a, e.block), -e.count);
-                        }
-                        if (to_a > 0) {
-                            cut.add(WaverCutTable::pair_key(k, best, a), to_a);
-                        }
-                        for (const auto &e: sc0.around) {
-                            if (e.block != best) {
-                                cut.add(WaverCutTable::pair_key(k, best, e.block), e.count);
-                            }
-                        }
-
-                        tracker.move(u, a, best);
-                        p_manager.move_serial(u, w, a, best);
-                        block_touched_stamp[a] = current_block_stamp;
-                        block_touched_stamp[best] = current_block_stamp;
-                        ++round_moves;
-
-                        if (need_next_bnd) {
-                            extra_bnd.emplace_back(best, u);
-                            for (size_t j = g.neighborhoods[u]; j < g.neighborhoods[u + 1]; ++j) {
-                                const vertex_t v = g.edges_v[j];
-                                const partition_t pv = p_manager.partition[v];
-                                if (pv == a) extra_bnd.emplace_back(a, v);
-                            }
-                        }
-                    }
+                    round_moves = commit_candidates(all_candidates, round);
                     total_p2_ms += elapsed_ms(t_p2_start);
                 } else {
                     total_sort_ms += elapsed_ms(t_sort_start);
