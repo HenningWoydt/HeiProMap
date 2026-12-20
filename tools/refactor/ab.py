@@ -3,7 +3,7 @@
 
 usage: ab.py <total|message|chain|profile:<Name>> <bin_a> <bin_b> [runs] [case names...]
   total:   solver time of the whole run
-  profile:<Name>: time of the profiler entry [F] <Name>, e.g. profile:WaverScatterRefinement
+  profile:<Name>: time of the profiler entry [F] or [K] <Name>, e.g. profile:WaverScatterRefinement
   message: summed time of the message refinement (--message-verbose 1)
   chain:   summed time of the chain refinement (--chain-verbose 1)
 """
@@ -29,7 +29,7 @@ def run(binp, name, graph, topo, threads):
         os.remove(part)
     if mode.startswith("profile:"):
         plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
-        ms = [float(x) for x in re.findall(r"\[F\] " + re.escape(mode[8:]) + r"\s+-\s+([0-9.]+)", plain)]
+        ms = [float(x) for x in re.findall(r"\[[FK]\] " + re.escape(mode[8:]) + r"\s+(?:-|\d+)\s+([0-9.]+)", plain)]
         return sum(ms), len(ms)
     if mode == "total":
         return rc.w.parse_waver_output(out).get("solver_time_s") * 1000, 1
