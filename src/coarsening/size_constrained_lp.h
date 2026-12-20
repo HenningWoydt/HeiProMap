@@ -536,7 +536,7 @@ namespace HeiProMap {
                     const vertex_t u = singletons[i];
                     const vertex_t cur_id = mapping.get(u);
 
-                    if (cluster_count[cur_id] != 1) { continue; }
+                    if (__atomic_load_n(&cluster_count[cur_id], __ATOMIC_RELAXED) != 1) { continue; }
 
                     const partition_t u_id = p_manager[u];
                     const weight_t u_w = t_uniform_v_weights ? 1 : g.v_weight(u);

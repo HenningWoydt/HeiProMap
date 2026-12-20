@@ -806,7 +806,7 @@ namespace HeiProMap {
                         // only the owner of x's block may touch its table; others flag it below
                         if (m_gt_enabled && __atomic_load_n(&m_gt_len[x], __ATOMIC_RELAXED) < GT_UNCACHEABLE) {
                             const partition_t xb = p_manager[x];
-                            if (m_threads == 1 || ((xb == u_id || xb == v_id) && !m_gt_dirty[x])) {
+                            if (m_threads == 1 || ((xb == u_id || xb == v_id) && !__atomic_load_n(&m_gt_dirty[x], __ATOMIC_RELAXED))) {
                                 gt_update(x, (u32) vertex_id, (u32) move_id);
                             }
                         }
